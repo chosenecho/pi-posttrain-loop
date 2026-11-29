@@ -6,6 +6,7 @@ import test from "node:test";
 import { createServer } from "node:http";
 import { spawnSync } from "node:child_process";
 import { importTestSources } from "../src/eval/source-import.js";
+import { runProbeCalibration } from "../src/eval/calibrate.js";
 import { runEvalCli } from "../src/cli/eval.js";
 import { makeEvalSuiteWorkflow, inspectEvalProbesWorkflow } from "../src/eval/workflows.js";
 import { EvalStore, type ProbeRubric } from "../src/eval/store/index.js";
@@ -44,7 +45,7 @@ test("eval migrate CLI exposes explicit dry run without constructing a write sto
     await runEvalCli(["migrate", "--eval-db", path, "--dry-run"]);
     const report = JSON.parse(logs.join("\n"));
     assert.equal(report.dryRun, true);
-    assert.equal(report.toVersion, "4");
+    assert.equal(report.toVersion, "5");
     assert.equal(report.migrated, false);
   } finally { console.log = log; await rm(dir, { recursive: true, force: true }); }
 });
@@ -62,7 +63,11 @@ test("CLI reports incomplete legacy builds without model configuration and only 
       const id = store.createProbe({ runId: origin, sourceMaterialId: source.id, slotIndex: 1, probeType: "answer", persona: "学生", targetTurns: 1, question: "旧问题？", anchor: "结构决定位置", trap: "泛化", anchorVerified: true });
       store.saveProbeTurn({ probeId: id, turnNo: 1, expectedBehavior: "answer", userContent: "旧问题？", referenceAnswer: "旧答案", rubric });
       store.setProbeStatus(id, "accepted");
-      store.setProbeDifficulty(id, "medium");
+      // Legacy build provenance does not bypass v5 calibration provenance.
+      await runProbeCalibration({ evalStore: store, probes: [store.getProbe(id)!],
+        prompts: { bareAnswer: "fixture bare", evalGrader: "fixture grader" }, skills: [],
+        bareModelId: "bare", graderModelId: "judge", runBareModel: async () => "裸答",
+        runGrader: async () => grade, concurrency: 1, callMaxAttempts: 1 });
       store.finishRun(origin, "completed");
       store.migrateLegacyBuildPlans();
     } finally { store.close(); }
@@ -80,7 +85,7 @@ test("CLI reports incomplete legacy builds without model configuration and only 
       const manifest = read.getSuite("legacy-known")!.manifest;
       assert.equal(manifest.partialBuild, true);
       assert.equal((manifest.buildOmissions as unknown[]).length, 1);
-      assert.equal(read.getSummary().agentCalls, 0);
+      assert.equal(read.getSummary().agentCalls, 2, "CLI does not repeat the persisted fixture calibration calls");
     } finally { read.close(); }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

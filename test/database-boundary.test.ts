@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { assertDistinctDatabaseFiles } from "../src/shared/database-path.js";
 import { DataMakerStore } from "../src/synth/store/index.js";
@@ -59,7 +60,18 @@ test("leaves directory paths to SQLite's original open error", () => {
   const dir = mkdtempSync(join(tmpdir(), "database-directory-"));
   try {
     assert.doesNotThrow(() => assertDistinctDatabaseFiles(dir, dir));
-    assert.throws(() => new DataMakerStore(dir, { readOnly: true }), /open database|directory/i);
+    // SQLite's directory error text varies by platform; preserve the native error contract.
+    let nativeError: Error | undefined;
+    assert.throws(() => new DatabaseSync(dir, { readOnly: true }), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      nativeError = error;
+      return true;
+    });
+    assert.ok(nativeError);
+    assert.throws(() => new DataMakerStore(dir, { readOnly: true }), {
+      code: "ERR_SQLITE_ERROR",
+      message: nativeError.message,
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

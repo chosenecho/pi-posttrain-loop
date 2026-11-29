@@ -192,7 +192,7 @@ export class ReasoningStore {
   readonly readOnly: boolean;
   private readonly task?: TaskSession;
 
-  constructor(databasePath: string, options: { readOnly?: boolean; busyTimeoutMs?: number } = {}) {
+  constructor(readonly databasePath: string, options: { readOnly?: boolean; busyTimeoutMs?: number } = {}) {
     this.readOnly = options.readOnly ?? false;
     if (!this.readOnly && databasePath !== ":memory:") {
       mkdirSync(dirname(databasePath), { recursive: true });

@@ -42,6 +42,16 @@ const COT_HELP = `脱稿思考链（CoT）逆向补写与导出命令组（npm r
 使用 npm run dm -- cot <子命令> --help 查看具体参数。
 `;
 
+const EXPORT_SELECTION_HELP = `导出筛选与完整性：
+  默认按轮展开：--tier 筛选目标轮，保留此前全部问答正文；历史 assistant 不附 CoT。
+  --no-expand-turns：--tier 按末轮答案的长度档位选择整段，入选后保留全部轮次。
+  完整模式要求轮次连续且恰为 1..turnCount，每轮都有通过质检的 CoT；有缺口则跳过整段。
+  档位按答案去空白字符数计算：short ≤430，medium 431–850，long ≥851。
+  导出摘要与 manifest：skippedTierDialogues 为档位不匹配段数，skippedIncompleteDialogues 为不完整段数；
+  skippedDialogues 为跳过总段数，skippedMissingTurns 只统计实际缺轮或缺 CoT，不计档位不匹配。
+  详见 docs/reasoning-design.md。
+`;
+
 const BACKFILL_HELP = `npm run dm -- cot backfill [选项]
 
 内置预设（--preset，显式参数可覆盖任意字段）：
@@ -77,6 +87,9 @@ ${Object.values(COT_BACKFILL_PRESETS).map((p) => `  ${p.name.padEnd(10)} ${p.des
   --system TEXT / --system-file PATH
   --db PATH                 主库路径（默认 data/data-maker.sqlite）
   --call-attempts N / --retry-delay-ms N
+
+${EXPORT_SELECTION_HELP}
+补写阶段的 --tier 仍按目标轮筛选；附带完整模式导出时，其他轮也须已有合格 CoT。
 `;
 
 const EXPORT_HELP = `npm run dm -- cot export [选项]
@@ -103,6 +116,8 @@ ${Object.values(COT_EXPORT_PRESETS).map((p) => `  ${p.name.padEnd(16)} ${p.descr
   --no-generalize-tools     关闭工具 Schema 随机泛化（固定为 web_search(query)）
   --negative-tools-ratio F  按比例（0–1）为非搜索样本挂上通用 tools 声明但不调工具
   --db PATH                 主库路径（默认 data/data-maker.sqlite）
+
+${EXPORT_SELECTION_HELP}
 `;
 
 function parseDedupPolicy(raw: string | undefined): DedupPolicy | undefined {

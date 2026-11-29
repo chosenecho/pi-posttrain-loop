@@ -1,7 +1,8 @@
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { combineSignals, throwIfAborted } from "../shared/cancellation.js";
 import { writeOutputFile } from "../shared/cli-helpers.js";
 import { DEFAULT_MAIN_DB } from "../shared/paths.js";
+import { protectedDatabaseFiles, resolveAndValidateOutputPlan } from "../shared/output-plan.js";
 import {
   DEFAULT_CALL_MAX_ATTEMPTS,
   DEFAULT_CALL_RETRY_DELAY_MS,
@@ -76,6 +77,7 @@ export async function writeReasoningReviewFile(
   reviewMdPath: string,
   reasoningRunId?: number,
 ): Promise<{ reviewMd: string; reviewRunId: number; reviewTraceCount: number }> {
+  resolveAndValidateOutputPlan({ reviewMdPath }, protectedDatabaseFiles(store.databasePath));
   const targetRunId = reasoningRunId ?? store.getLatestReasoningRunId();
   if (targetRunId === undefined) {
     throw new Error("库中尚无 reasoning_runs 记录，无法生成审阅稿");
@@ -117,6 +119,10 @@ export async function writeReasoningExportFiles(
     throw new Error("--val-out 与 --val-ratio 必须成对指定");
   }
 
+  const paths = resolveAndValidateOutputPlan({
+    outPath: input.outPath, valOutPath: input.valOutPath, manifestPath: input.manifestPath,
+  }, protectedDatabaseFiles(store.databasePath, input.dbPath));
+
   const exportResult = buildReasoningExportDataset(store, {
     ...input.queryOptions,
     reasoningRunId: input.reasoningRunId,
@@ -131,13 +137,13 @@ export async function writeReasoningExportFiles(
   });
 
   const trainJsonl = formatReasoningJsonl(exportResult.train.map((r) => r.sample));
-  const outPath = await writeOutputFile(nonEmpty(input.outPath, "--out"), trainJsonl);
+  const outPath = await writeOutputFile(paths.outPath, trainJsonl);
 
   let valOutPath: string | undefined;
   let valJsonl: string | undefined;
-  if (input.valOutPath !== undefined) {
+  if (paths.valOutPath !== undefined) {
     valJsonl = formatReasoningJsonl(exportResult.val.map((r) => r.sample));
-    valOutPath = await writeOutputFile(nonEmpty(input.valOutPath, "--val-out"), valJsonl);
+    valOutPath = await writeOutputFile(paths.valOutPath, valJsonl);
   }
 
   const manifest = buildExportManifest({
@@ -153,8 +159,8 @@ export async function writeReasoningExportFiles(
     result: exportResult,
   });
 
-  if (input.manifestPath !== undefined) {
-    await writeOutputFile(nonEmpty(input.manifestPath, "--manifest"), JSON.stringify(manifest, null, 2) + "\n");
+  if (paths.manifestPath !== undefined) {
+    await writeOutputFile(paths.manifestPath, JSON.stringify(manifest, null, 2) + "\n");
   }
   return manifest;
 }
@@ -200,6 +206,15 @@ export async function runReasoningExportWorkflow(
   }
   const dbPath = resolve(options.dbPath ?? DEFAULT_MAIN_DB);
   const queryOptions = buildQueryOptions(options);
+  if ((options.valOutPath !== undefined) !== (options.valRatio !== undefined)) {
+    throw new Error("--val-out 与 --val-ratio 必须成对指定");
+  }
+  resolveAndValidateOutputPlan({
+    outPath: options.outPath,
+    valOutPath: options.valOutPath,
+    manifestPath: options.manifestPath,
+    reviewMdPath: options.reviewMdPath,
+  }, protectedDatabaseFiles(dbPath));
   const store = new ReasoningStore(dbPath, { readOnly: true });
   try {
     const report: Record<string, unknown> = { db: dbPath, mode: "export" };
@@ -289,6 +304,18 @@ export async function runReasoningBackfillWorkflow(
   const judgeSkillPath = resolve(options.judgeSkillPath ?? DEFAULT_REASONING_JUDGE_SKILL);
   const promptsDir = resolve(options.promptsDir ?? DEFAULT_REASONING_PROMPTS_DIR);
   const useLlmJudge = !options.noLlmJudge;
+  resolveAndValidateOutputPlan({
+    outPath: options.exportOutPath,
+    valOutPath: options.valOutPath,
+    manifestPath: options.manifestPath,
+    reviewMdPath: options.reviewMdPath,
+  }, [
+    ...protectedDatabaseFiles(dbPath),
+    writerSkillPath,
+    ...(useLlmJudge ? [judgeSkillPath] : []),
+    join(promptsDir, "reasoning-writer.md"),
+    join(promptsDir, "reasoning-judge.md"),
+  ]);
 
   const [writerSkill, judgeSkill, prompts] = await Promise.all([
     readReasoningWriterSkill(writerSkillPath),

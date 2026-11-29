@@ -81,12 +81,19 @@ export function renderInspectMarkdown(
     const source = store.getSourceMaterial(p.sourceMaterialId);
     const turns = store.listProbeTurns(p.id);
     const calibrations = store.listCalibrationsForProbe(p.id);
+    const calibrationState = store.getBatchState("calibration", p.id);
 
     const diffLabel = p.difficulty ?? "未标定";
     lines.push(`## #${i + 1} · Probe ${p.id}（\`${p.probeType}\` / ${p.persona} / ${p.targetTurns} 轮 / 难度：\`${diffLabel}\`）`);
     lines.push("");
     lines.push(`- **视频**: \`${source?.videoId ?? p.sourceMaterialId}\`（slot ${p.slotIndex}，run ${p.runId}）`);
     lines.push(`- **状态**: \`${p.status}\`　｜　**锚点校验**: ${p.anchorVerified ? "通过" : "未命中"}　｜　**审题改写次数**: ${p.revisions}`);
+    lines.push(`- **标定来源**: \`${calibrationState.provenance}\`；已发布批次：${calibrationState.published ? `#${calibrationState.published.id}` : "无"}`);
+    if (calibrationState.pending) {
+      const batch = calibrationState.pending;
+      const completed = store.listBatchResults(batch.id).filter((row) => row.stage === "score" && typeof row.data.score === "number").length;
+      lines.push(`- **待完成标定批次**: #${batch.id}（\`${batch.status}\`，剩余 ${batch.targetIds.length - completed} 轮）；下方裸答来自上一完整批次。`);
+    }
     if (p.rejectReason) {
       lines.push(`- **拒绝/放弃原因**: ${p.rejectReason}`);
     }

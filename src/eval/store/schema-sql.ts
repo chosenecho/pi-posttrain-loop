@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { ensureRunOwnerColumn } from "../../shared/task-store.js";
 import { ensureProbeBuildSchema } from "./build-plan-schema.js";
 import { EVAL_SCHEMA_VERSION } from "./types.js";
+import { ensureBatchSchema } from "./batch-repo.js";
 
 /**
  * Isolated Evaluation Database Schema v3 (12 tables, fresh-only — no v1/v2 migrations).
@@ -258,9 +259,9 @@ export function ensureEvalSchema(db: DatabaseSync, readOnly: boolean): void {
       ? db.prepare("SELECT value FROM eval_meta WHERE key = 'schema_version'").get() as { value: string } | undefined
       : undefined;
     const foundVersion = row?.value ?? null;
-    if (foundVersion === EVAL_SCHEMA_VERSION || (readOnly && foundVersion === "3")) return;
-    if (foundVersion === "3") {
-      throw new Error("评测库 v3 保留只读访问；写入前请运行 npm run dm -- eval migrate 显式迁移至 v4，原有业务数据将保留。[eval_migration_required]");
+    if (foundVersion === EVAL_SCHEMA_VERSION || (readOnly && (foundVersion === "3" || foundVersion === "4"))) return;
+    if (foundVersion === "3" || foundVersion === "4") {
+      throw new Error(`评测库 v${foundVersion} 保留只读访问；写入前请运行 npm run dm -- eval migrate 显式迁移至 v5，原有业务数据将保留。[eval_migration_required]`);
     }
     const label = foundVersion ? `v${foundVersion}` : "旧版";
     throw new Error(`评测库 schema 版本不兼容（当前 ${label}，需要 v${EVAL_SCHEMA_VERSION}）。请保留原库；v1/v2 暂无跨版本迁移，请使用对应版本工具读取历史数据。`);
@@ -272,6 +273,7 @@ export function ensureEvalSchema(db: DatabaseSync, readOnly: boolean): void {
 
   db.exec(EVAL_SCHEMA_V3_SQL);
   ensureProbeBuildSchema(db);
+  ensureBatchSchema(db);
   ensureRunOwnerColumn(db, "probe_runs");
   ensureRunOwnerColumn(db, "eval_runs");
   db.prepare("INSERT INTO eval_meta (key, value) VALUES ('schema_version', ?)").run(EVAL_SCHEMA_VERSION);
