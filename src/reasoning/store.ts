@@ -1,3 +1,4 @@
+import { createMergedExportPolicy, type ExportRunCandidate } from "../synth/export-policy.js";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -510,6 +511,18 @@ export class ReasoningStore {
    * split filtering (when video_splits is populated), per-question dedup, and optional
    * --only-missing filtering against existing passed reasoning_traces.
    */
+  queryExportRuns(): ExportRunCandidate[] {
+    if (!this.hasTable("runs")) return [];
+    const rows = this.db.prepare("SELECT id, kind, status, import_key, config_json, export_policy_json FROM runs ORDER BY id").all() as Array<{ id: number; kind: string; status: string; import_key: string | null; config_json: string; export_policy_json: string }>;
+    return rows.map((row) => ({ id: Number(row.id), kind: row.kind, status: row.status, importKey: row.import_key, config: JSON.parse(row.config_json), exportPolicy: JSON.parse(row.export_policy_json) }));
+  }
+
+  getMaterialVideoAndSplitMap(): Map<number, { videoKey: string; split: DatasetSplit; splitAssigned: boolean }> {
+    const splits = this.getVideoSplitMap();
+    const rows = this.db.prepare("SELECT id, video_id FROM materials").all() as Array<{ id: number; video_id: string }>;
+    return new Map(rows.map((row) => { const videoKey = extractVideoKey(row.video_id); return [Number(row.id), { videoKey, split: splits.get(videoKey) ?? "train", splitAssigned: splits.has(videoKey) }]; }));
+  }
+
   queryCandidateTurns(options: CandidateTurnQueryOptions = {}): CandidateTurn[] {
     if (!this.hasTable("results") || !this.hasTable("runs")) {
       return [];
@@ -518,46 +531,8 @@ export class ReasoningStore {
     const targetSplit = options.split !== undefined ? validateSplit(options.split) : undefined;
     const profileFilter: ProfileFilter = parseProfileFilter(options.profile);
     const dedup: DedupPolicy = options.dedup ?? "latest";
-    const excludeSet = new Set(options.excludeRunIds ?? []);
 
-    let candidateRunIds: number[];
-    if (allFormal) {
-      const effectiveSplit = targetSplit ?? "train";
-      const runRows = effectiveSplit === "train"
-        ? (this.db
-            .prepare(
-              `SELECT id FROM runs
-               WHERE kind = 'answer_judge'
-                 AND json_extract(export_policy_json, '$.training_enabled') = 1
-                 AND COALESCE(json_extract(export_policy_json, '$.split'), 'train') = 'train'
-               ORDER BY id`,
-            )
-            .all() as Array<{ id: number }>)
-        : (this.db
-            .prepare(
-              `SELECT id FROM runs
-               WHERE kind = 'answer_judge'
-                 AND (
-                   json_extract(export_policy_json, '$.eval_enabled') = 1
-                   OR json_extract(export_policy_json, '$.training_enabled') = 1
-                   OR json_extract(export_policy_json, '$.split') = ?
-                 )
-               ORDER BY id`,
-            )
-            .all(effectiveSplit) as Array<{ id: number }>);
-      candidateRunIds = runRows.map((r) => Number(r.id)).filter((id) => !excludeSet.has(id));
-    } else {
-      const requested = [...new Set(options.runIds ?? [])];
-      for (const id of requested) {
-        if (!Number.isSafeInteger(id) || id < 1) throw new Error(`无效的 run_id：${id}`);
-        const exists = this.db.prepare("SELECT id, kind FROM runs WHERE id = ?").get(id) as
-          | { id: number; kind: string }
-          | undefined;
-        if (!exists) throw new Error(`未找到 run_id=${id}`);
-        if (exists.kind !== "answer_judge") throw new Error(`run_id=${id} 不是 answer_judge 运行（kind=${exists.kind}）`);
-      }
-      candidateRunIds = requested.filter((id) => !excludeSet.has(id));
-    }
+    const candidateRunIds = createMergedExportPolicy({ ...options, allFormal }).selectRunIds(this.queryExportRuns());
 
     if (candidateRunIds.length === 0) return [];
 
@@ -600,7 +575,7 @@ export class ReasoningStore {
 
     const rawRows = this.db.prepare(sql).all(...params) as unknown as RawResultTurnRow[];
     const videoSplits = this.getVideoSplitMap();
-    const effectiveSplitFilter: DatasetSplit | undefined = targetSplit ?? (allFormal && videoSplits.size > 0 ? "train" : undefined);
+    const effectiveSplitFilter: DatasetSplit | undefined = targetSplit ?? "train";
 
     const groupedByResult = new Map<number, RawResultTurnRow[]>();
     for (const row of rawRows) {

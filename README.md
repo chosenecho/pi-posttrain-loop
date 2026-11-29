@@ -33,11 +33,11 @@ npm run dm -- demo
 常见的后训练数据脚本通常用单轮 Prompt 直接把文稿转成 `.jsonl` 文件。一旦进入多轮迭代（SFT → CoT 补写 → On-policy DPO → 跨版本盲测），零散 JSONL 文件会迅速遇到四个棘手问题，`pi-posttrain-loop` 针对它们做了专门的架构取舍：
 
 1. **统一 SQLite 真相源，数据库触发器物理防泄漏**（[ADR 0001](docs/adr/0001-unified-sqlite-over-jsonl-files.md)）
-   所有视频按归一化 `video_key` 持久化锁定为 `train`（约 80%）、`test`（约 10%）、`dpo`（约 10%）三分区，同一多 P 视频的所有分块强制同区。`video_splits` 表与 `results` 表均挂载不可变触发器；只有 `live` 模式、`train` 分区且全员 `status: ready` 的运行才允许导出为 SFT 训练集，从根源上杜绝盲测题或半截废案混入训练集。
+   视频按归一化 `video_key` 持久化锁定为 `train`（约 80%）、`test`（约 10%）、`dpo`（约 10%）三分区，同一多 P 视频的分块同区。`video_splits` 与 `results` 使用不可变触发器；正式 SFT 导出还核验运行资格、完成状态、train 来源和独立评测库交集。生成阶段的 Skill 就绪检查折算为 `training_enabled`，手动指定 run ID 同样受资格约束。视频分区不代替跨视频语义近重复检查。
 2. **各角色独立 Pi Agent + Skill 白名单隔离**（[ADR 0002](docs/adr/0002-isolated-pi-agents-per-role.md)）
    每次模型调用均启动全新的独立 Pi Agent，不共享隐式会话历史。作答角色（`answer`）看不到质检评分细则（`quality-judge`）；第 $N$ 次返工重答时仅传入最新一版草稿与精简修改意见，不携带历史废案；多轮长度、收束时机与风格分工完全交由按预设切换的专属 Skill 与自主追问 Agent 驱动，不再堆砌脆弱的静态正则与机械配比；每次运行的系统提示词与 Skill SHA-256 指纹完整快照入库。
-3. **脱稿逆向补写 CoT，杜绝“看稿找答案”与“正文浓缩摘要”式思维链**（[ADR 0003](docs/adr/0003-blind-cot-backfill-without-source-material.md)）
-   在有稿问答阶段直接生成 `<think>` 会导致思考链充满“原文第二段提到……”的摘抄痕迹，而把 `<think>` 写成答案缩写则会诱发模型在正文两段草草收尾。`npm run dm -- cot` 在不提供 `material` 的前提下，仅凭问题、前序对话与已通过回答逆向生成第一人称开口前思考骨架；程序层仅保留极简工程安全阀（非空、禁原稿/录播/规则等硬泄漏词、禁 `<think>`/Markdown/列表格式脏污、异常超长熔断 `<= 800` 字、连续照抄熔断 `< 36` 字），将自然度、去摘要化与边界一致性交由 `reasoning-judge` 主导裁决。
+3. **脱稿逆向补写 CoT，区分原生工具思考与训练投影**（[ADR 0003](docs/adr/0003-blind-cot-backfill-without-source-material.md)）
+   `npm run dm -- cot` 在不提供 `material` 的前提下，凭问题、前序对话、已通过回答和必要的成功工具回执补写第一人称开口前思考骨架。规则检查非空、原稿指涉词、格式、极端长度与连续照抄，`reasoning-judge` 评审语义一致性；默认长度上限为 1500 字。正式 CoT 导出省略有稿阶段的原生工具前思考，保留工具参数和回执，原始思考留在数据库审计。补写通过率不等于模型能力收益，训练效果需独立消融验证；详见[CoT 导出设计](docs/reasoning-design.md)。
 4. **训练与评测双库、双 Skill 物理隔离**（[ADR 0004](docs/adr/0004-physically-isolated-eval-database-and-skills.md)）
    独立评测库 `data/eval.sqlite`（Schema v5）仅以只读方式从主库拉取 `test` 分区文稿快照，使用专属 `skills/eval/*` 生产统一 5 类考题，以完整计划和 slots 保存断点。运行时守卫（[src/synth/eval-guard.ts](src/synth/eval-guard.ts)、[src/eval/eval-prompts.ts](src/eval/eval-prompts.ts)）禁止训练与评测互读对方 Skill；套卷冻结时检查运行状态、`split = 'test'`、难度占比和训练集 2-gram 相似度，批卷采用整体语义评分（实质分与风格分独立）。
 
@@ -159,7 +159,7 @@ npm run dm -- cot export --preset train-cot --reasoning-run 2 --out output/train
 
 ### 5.3 独立评测库与盲测流水线（`npm run dm -- eval`）
 
-已有 v3/v4 评测库支持只读查询；写入前先用 `eval migrate --eval-db PATH --dry-run` 演练，再用 `--backup PATH` 显式迁移至 v5。迁移保留历史数据，缺失批次规格的标定和评分标为 `legacy_unverified`，不会自动推断为可信成绩。回滚须停全部 writer，恢复旧代码与完整迁移前备份。详见[评测批次操作说明](docs/evaluation-batches.md)。下列路径、模型名和 ID 均为占位示例，由用户替换后自行执行；本次文档任务未迁移生产库。
+已有 v3/v4 评测库支持只读查询；写入前先用 `eval migrate --eval-db PATH --dry-run` 演练，再用 `--backup PATH` 显式迁移至 v5。迁移保留历史数据，缺失批次规格的标定和评分标为 `legacy_unverified`，不会自动推断为可信成绩。回滚须停全部 writer，恢复旧代码与完整迁移前备份。详见[评测批次操作说明](docs/evaluation-batches.md)。下列路径、模型名和 ID 均为占位示例，由用户替换后自行执行；本轮仅使用合成库完成迁移恢复测试，未迁移生产库。
 
 ```powershell
 # 1. 一键造卷（导入 test 分区 → 5 类题型出题核验 → 裸答难度标定 → 冻结套卷；可断点续跑）
@@ -240,7 +240,7 @@ npm run check:ts
 npm run test:python
 ```
 
-最近一次本地完整验收（2026-11-29）：TypeScript 类型检查通过，测试 380 项通过、3 项跳过；两组 Python 共 41 项通过、1 项跳过，无失败。四个跳过均源于 Windows 符号链接权限；六项修复、v5 迁移与真实进程中断恢复证据见[本轮验收记录](docs/code-quality-remediation-validation-20261129.md)。
+最近一次本地完整验收（2026-11-29）：TypeScript 类型检查通过，431 项测试中 428 项通过、3 项跳过；两组 Python 共 41 项通过、1 项跳过，无失败。四个跳过均源于 Windows 符号链接权限；工程修复、输出校验、v5 迁移与进程恢复证据见[设计修复验收记录](docs/design-remediation-validation-20261129.md)。
 
 Python wrapper 优先使用 `PYTHON` 指定的解释器，否则依次探测 `python` / `python3`（Windows 另支持 `py -3`）；两组测试依次执行，任一非零退出即整体失败。[CI 配置](.github/workflows/check.yml) 定义 Windows / Linux、Node.js 22.19.0 / 24.x 与 Python 3.12 的检查矩阵，运行同一 `npm run check`；该配置尚未在远端 CI 实际执行，本地回归不等同于矩阵全部通过。
 
@@ -260,7 +260,8 @@ Python wrapper 优先使用 `PYTHON` 指定的解释器，否则依次探测 `py
   - [评测批次操作说明（docs/evaluation-batches.md）](docs/evaluation-batches.md)：Schema v5 迁移与离线回滚、标定/批卷续跑、不可变规格、完整发布与共同题集比较。
 - **日常操作与调研备忘**
   - [生产操作手册（docs/production-workflow.md）](docs/production-workflow.md)：多预设批量生产、进度排查 SQL、增量补跑、CoT 补写、对抗/陷阱盲测与 ModelScope 打包发布手册。
-  - [第二轮代码质量修复方案](docs/code-quality-remediation-plan-20261129.md) · [本轮验收记录](docs/code-quality-remediation-validation-20261129.md)；上一轮[修复方案](docs/code-quality-remediation-plan.md)与[验收记录](docs/code-quality-remediation-validation.md)保留历史状态。
+  - [设计修复方案](docs/design-remediation-plan-20261129.md) · [设计修复验收](docs/design-remediation-validation-20261129.md) · [训练文件发布与校验](docs/training-output-publication.md)。
+  - 历史[第二轮质量方案](docs/code-quality-remediation-plan-20261129.md)与[验收](docs/code-quality-remediation-validation-20261129.md)、[上一轮方案](docs/code-quality-remediation-plan.md)与[验收](docs/code-quality-remediation-validation.md)保留当时状态。
   - [后训练推进备忘（docs/post-training-notes.md）](docs/post-training-notes.md)：SFT 多预设与多样性策略、CoT 规格与 On-policy DPO 路线。
   - [Pi Agent 循环调研](docs/research/pi-agent-loop.md) · [同类数据合成项目对比](docs/research/related-data-generation-projects.md) · [早期单表原型归档](docs/question-database.md)。
 

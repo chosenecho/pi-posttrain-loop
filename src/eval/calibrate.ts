@@ -355,6 +355,8 @@ export async function runProbeCalibration(options: RunProbeCalibrationOptions): 
         options.onProgress?.(`${tag} -> ${result.difficulty} (bare=${result.aggregateScore})`);
       }
       catch (error) {
+        // A reporting callback may fail after publication. The completed batch is immutable.
+        if (summary.status === "completed") throw error;
         const status = workerSignal?.aborted ? "interrupted" : "failed";
         summary.status = status;
         evalStore.failBatch(batch.id, status, publicErrorMessage(error));

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -66,6 +66,41 @@ test("explicit v4 to v5 migration preserves legacy rows read-only without invent
 });
 
 for (const version of ["3", "4"] as const) {
+  test(`successful v${version} migration backup restores committed WAL data at an independent legacy path`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "eval-v5-restore-"));
+    const path = join(dir, "eval.sqlite");
+    const backupPath = join(dir, "before.sqlite");
+    const restoredPath = join(dir, "restored.sqlite");
+    const fixture = createLegacy(path, version);
+    try {
+      fixture.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
+      fixture.exec(`INSERT INTO source_materials(video_id,video_key,content,content_sha256,split_snapshot,imported_at)
+        VALUES('wal-source','wal-source','committed WAL content','wal-hash','test','now')`);
+      const before = fixture.prepare("SELECT * FROM source_materials ORDER BY id").all();
+      const report = await migrateEvalDatabase(path, { backupPath });
+      assert.equal(report.fromVersion, version);
+      assert.equal(report.toVersion, "5");
+      assert.deepEqual(report.integrityCheck, ["ok"]);
+      fixture.exec(`INSERT INTO source_materials(video_id,video_key,content,content_sha256,split_snapshot,imported_at)
+        VALUES('v5-only','v5-only','new upgraded data','v5-hash','test','now')`);
+      await copyFile(backupPath, restoredPath);
+      const restored = new DatabaseSync(restoredPath, { readOnly: true });
+      try {
+        assert.equal(restored.prepare("SELECT value FROM eval_meta WHERE key='schema_version'").get()!.value, version);
+        assert.deepEqual(restored.prepare("SELECT * FROM source_materials ORDER BY id").all(), before);
+        assert.deepEqual(restored.prepare("PRAGMA integrity_check").all().map(row => row.integrity_check), ["ok"]);
+        assert.deepEqual(restored.prepare("PRAGMA foreign_key_check").all(), []);
+        assert.equal(restored.prepare("SELECT name FROM sqlite_master WHERE name='evaluation_batches'").get(), undefined);
+      } finally { restored.close(); }
+      const legacyReader = new EvalStore(restoredPath, { readOnly: true });
+      try { assert.equal(legacyReader.getBatchState("calibration", 1).provenance, "legacy_unverified"); }
+      finally { legacyReader.close(); }
+      assert.equal(fixture.prepare("SELECT count(*) AS n FROM source_materials").get()!.n, before.length + 1);
+    } finally {
+      fixture.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
   test(`failure at v5 publication rolls the entire v${version} migration back and retains its original backup`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "eval-v5-rollback-"));
     const path = join(dir, "eval.sqlite");

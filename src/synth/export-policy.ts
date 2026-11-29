@@ -1,14 +1,11 @@
+import { assertFormalTrainingRun, isFormalTrainingRun, type TrainingExportRun } from "./training-export-policy.js";
 import { nonEmpty, validateMaxTurns, validateSplit } from "../shared/schema.js";
 import { attachNegativeToolDeclaration, buildSampleToolDefinitions, buildToolStepMessages, pickWebSearchToolVariant } from "../shared/tool-schema.js";
 import type { DatasetSplit, ToolStep, TrainingMessage, TrainingSampleLine } from "../shared/types.js";
 import { createSeededRng, shuffleInPlace } from "../shared/utils.js";
 import type { ExportOptions, MergedExportOptions, MergedExportRecord, MergedExportResult, ResultTurnRow } from "./store/schema-sql.js";
 
-export interface ExportRunCandidate {
-  id: number;
-  kind: string;
-  exportPolicy: Record<string, unknown>;
-}
+export type ExportRunCandidate = TrainingExportRun;
 
 interface ExportCandidates {
   rows: readonly ResultTurnRow[];
@@ -94,7 +91,7 @@ export function createMergedExportPolicy(options: MergedExportOptions): {
           if (candidate.kind !== "answer_judge") return false;
           const policy = candidate.exportPolicy;
           return effectiveSplit === "train"
-            ? enabled(policy.training_enabled) && (policy.split ?? "train") === "train"
+            ? isFormalTrainingRun(candidate)
             : enabled(policy.eval_enabled) || enabled(policy.training_enabled) || policy.split === effectiveSplit;
         }).map((candidate) => candidate.id).filter((id) => !excludeSet.has(id));
       }
@@ -105,6 +102,7 @@ export function createMergedExportPolicy(options: MergedExportOptions): {
         const candidate = byId.get(id);
         if (!candidate) throw new Error(`未找到 run_id=${id}`);
         if (candidate.kind !== "answer_judge") throw new Error(`run_id=${id} 不是 answer_judge 运行（kind=${candidate.kind}）`);
+        if ((targetSplit ?? "train") === "train" && !excludeSet.has(id)) assertFormalTrainingRun(candidate);
       }
       return requested.filter((id) => !excludeSet.has(id));
     },
@@ -113,7 +111,7 @@ export function createMergedExportPolicy(options: MergedExportOptions): {
       const negativeToolsRatio = options.negativeToolsRatio ?? 0;
       if (!Number.isFinite(negativeToolsRatio) || negativeToolsRatio < 0 || negativeToolsRatio > 1) throw new Error("negativeToolsRatio 必须是 [0, 1] 之间的小数");
       const toolRng = createSeededRng((options.seed ?? 42) + 1009);
-      const effectiveSplit = targetSplit ?? (allFormal ? "train" : undefined);
+      const effectiveSplit = targetSplit ?? "train";
       const filtered = rows.filter((row) => effectiveSplit === undefined || (materialInfo.get(Number(row.material_id))?.split ?? "train") === effectiveSplit);
       const byQuestion = new Map<number, MergedExportRecord[]>();
       // Projection precedes dedup deliberately: discarded versions still consume tool RNG values.

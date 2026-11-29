@@ -1,4 +1,6 @@
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { checkTrainingExport } from "../synth/eval-guard.js";
+import { publishOutputFiles } from "../shared/output-publication.js";
 import { combineSignals, throwIfAborted } from "../shared/cancellation.js";
 import { writeOutputFile } from "../shared/cli-helpers.js";
 import { DEFAULT_MAIN_DB } from "../shared/paths.js";
@@ -96,6 +98,8 @@ export async function writeReasoningExportFiles(
   store: ReasoningStore,
   input: {
     dbPath: string;
+    signal?: AbortSignal;
+    evalDbPath?: string;
     queryOptions: CandidateTurnQueryOptions;
     reasoningRunId?: number;
     outPath: string;
@@ -111,6 +115,7 @@ export async function writeReasoningExportFiles(
     negativeToolsRatio?: number;
   },
 ): Promise<Record<string, unknown>> {
+  throwIfAborted(input.signal);
   const format: ReasoningExportFormat = input.format ?? "inline";
   if (format !== "reasoning_content" && format !== "inline") {
     throw new Error("--format 必须为 reasoning_content 或 inline");
@@ -119,9 +124,10 @@ export async function writeReasoningExportFiles(
     throw new Error("--val-out 与 --val-ratio 必须成对指定");
   }
 
+  const evalDbPath = resolve(input.evalDbPath ?? join(dirname(input.dbPath), "eval.sqlite"));
   const paths = resolveAndValidateOutputPlan({
-    outPath: input.outPath, valOutPath: input.valOutPath, manifestPath: input.manifestPath,
-  }, protectedDatabaseFiles(store.databasePath, input.dbPath));
+    outPath: input.outPath, valOutPath: input.valOutPath, manifestPath: input.manifestPath ?? `${resolve(input.outPath)}.manifest.json`,
+  }, protectedDatabaseFiles(store.databasePath, input.dbPath, evalDbPath));
 
   const exportResult = buildReasoningExportDataset(store, {
     ...input.queryOptions,
@@ -136,15 +142,14 @@ export async function writeReasoningExportFiles(
     negativeToolsRatio: input.negativeToolsRatio,
   });
 
+  const records = [...exportResult.train, ...exportResult.val];
+  const eligibility = checkTrainingExport({ dbPath: input.dbPath, evalDbPath, explicitEvalDb: input.evalDbPath !== undefined,
+    split: input.queryOptions.split, records: records.map((record) => ({ runId: record.sourceRunId, materialId: record.materialId, sample: record.sample })),
+    runs: store.queryExportRuns().filter((run) => exportResult.includedSourceRunIds.includes(run.id)), materials: store.getMaterialVideoAndSplitMap() });
   const trainJsonl = formatReasoningJsonl(exportResult.train.map((r) => r.sample));
-  const outPath = await writeOutputFile(paths.outPath, trainJsonl);
-
-  let valOutPath: string | undefined;
-  let valJsonl: string | undefined;
-  if (paths.valOutPath !== undefined) {
-    valJsonl = formatReasoningJsonl(exportResult.val.map((r) => r.sample));
-    valOutPath = await writeOutputFile(paths.valOutPath, valJsonl);
-  }
+  const outPath = paths.outPath;
+  const valOutPath = paths.valOutPath;
+  const valJsonl = valOutPath === undefined ? undefined : formatReasoningJsonl(exportResult.val.map((r) => r.sample));
 
   const manifest = buildExportManifest({
     dbPath: input.dbPath,
@@ -159,10 +164,11 @@ export async function writeReasoningExportFiles(
     result: exportResult,
   });
 
-  if (paths.manifestPath !== undefined) {
-    await writeOutputFile(paths.manifestPath, JSON.stringify(manifest, null, 2) + "\n");
-  }
-  return manifest;
+  return await publishOutputFiles({
+    files: [{ path: outPath, content: trainJsonl }, ...(valOutPath !== undefined && valJsonl !== undefined ? [{ path: valOutPath, content: valJsonl }] : [])],
+    manifest: { path: paths.manifestPath, content: { ...manifest, ...eligibility } },
+    signal: input.signal,
+  });
 }
 
 export function getReasoningStatus(
@@ -182,7 +188,9 @@ export function getReasoningStatus(
 }
 
 export interface ReasoningExportWorkflowOptions extends ReasoningQueryFilterOptions {
+  signal?: AbortSignal;
   dbPath?: string;
+  evalDbPath?: string;
   reasoningRunId?: number;
   outPath?: string;
   valOutPath?: string;
@@ -201,6 +209,7 @@ export interface ReasoningExportWorkflowOptions extends ReasoningQueryFilterOpti
 export async function runReasoningExportWorkflow(
   options: ReasoningExportWorkflowOptions,
 ): Promise<Record<string, unknown>> {
+  throwIfAborted(options.signal);
   if (options.outPath === undefined && options.reviewMdPath === undefined) {
     throw new Error("至少需要指定 --out 或 --review-md");
   }
@@ -212,18 +221,17 @@ export async function runReasoningExportWorkflow(
   resolveAndValidateOutputPlan({
     outPath: options.outPath,
     valOutPath: options.valOutPath,
-    manifestPath: options.manifestPath,
+    manifestPath: options.manifestPath ?? (options.outPath !== undefined ? `${resolve(options.outPath)}.manifest.json` : undefined),
     reviewMdPath: options.reviewMdPath,
-  }, protectedDatabaseFiles(dbPath));
+  }, protectedDatabaseFiles(dbPath, resolve(options.evalDbPath ?? join(dirname(dbPath), "eval.sqlite"))));
   const store = new ReasoningStore(dbPath, { readOnly: true });
   try {
     const report: Record<string, unknown> = { db: dbPath, mode: "export" };
-    if (options.reviewMdPath !== undefined) {
-      Object.assign(report, await writeReasoningReviewFile(store, options.reviewMdPath, options.reasoningRunId));
-    }
     if (options.outPath !== undefined) {
       report.export = await writeReasoningExportFiles(store, {
         dbPath,
+        evalDbPath: options.evalDbPath,
+        signal: options.signal,
         queryOptions,
         reasoningRunId: options.reasoningRunId,
         outPath: options.outPath,
@@ -239,6 +247,9 @@ export async function runReasoningExportWorkflow(
         negativeToolsRatio: options.negativeToolsRatio,
       });
     }
+    if (options.reviewMdPath !== undefined) {
+      Object.assign(report, await writeReasoningReviewFile(store, options.reviewMdPath, options.reasoningRunId));
+    }
     return report;
   } finally {
     store.close();
@@ -248,6 +259,7 @@ export async function runReasoningExportWorkflow(
 export interface ReasoningBackfillWorkflowOptions extends ReasoningQueryFilterOptions {
   signal?: AbortSignal;
   dbPath?: string;
+  evalDbPath?: string;
   onlyMissing?: boolean;
   limit?: number;
   stratified?: boolean;
@@ -307,10 +319,10 @@ export async function runReasoningBackfillWorkflow(
   resolveAndValidateOutputPlan({
     outPath: options.exportOutPath,
     valOutPath: options.valOutPath,
-    manifestPath: options.manifestPath,
+    manifestPath: options.manifestPath ?? (options.exportOutPath !== undefined ? `${resolve(options.exportOutPath)}.manifest.json` : undefined),
     reviewMdPath: options.reviewMdPath,
   }, [
-    ...protectedDatabaseFiles(dbPath),
+    ...protectedDatabaseFiles(dbPath, resolve(options.evalDbPath ?? join(dirname(dbPath), "eval.sqlite"))),
     writerSkillPath,
     ...(useLlmJudge ? [judgeSkillPath] : []),
     join(promptsDir, "reasoning-writer.md"),
@@ -407,16 +419,12 @@ export async function runReasoningBackfillWorkflow(
       stats: backfill.stats,
     };
 
-    if (options.reviewMdPath !== undefined) {
-      const reviewInfo = await writeReasoningReviewFile(store, options.reviewMdPath, backfill.reasoningRunId);
-      throwIfAborted(taskSignal);
-      summary.reviewMd = reviewInfo.reviewMd;
-    }
-
     if (options.exportOutPath !== undefined) {
       const exportReasoningRunId = options.onlyMissing ? undefined : backfill.reasoningRunId;
       summary.export = await writeReasoningExportFiles(store, {
         dbPath,
+        evalDbPath: options.evalDbPath,
+        signal: taskSignal,
         queryOptions,
         reasoningRunId: exportReasoningRunId,
         outPath: options.exportOutPath,
@@ -431,6 +439,12 @@ export async function runReasoningBackfillWorkflow(
         generalizeTools: options.generalizeTools,
         negativeToolsRatio: options.negativeToolsRatio,
       });
+    }
+
+    if (options.reviewMdPath !== undefined) {
+      const reviewInfo = await writeReasoningReviewFile(store, options.reviewMdPath, backfill.reasoningRunId);
+      throwIfAborted(taskSignal);
+      summary.reviewMd = reviewInfo.reviewMd;
     }
 
     return summary;

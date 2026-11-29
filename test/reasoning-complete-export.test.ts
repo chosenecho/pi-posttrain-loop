@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { DataMakerStore } from "../src/synth/store/index.js";
 import { ReasoningStore } from "../src/reasoning/store.js";
-import { buildExportManifest, buildReasoningExportDataset, formatReasoningJsonl } from "../src/reasoning/export.js";
+import { buildExportManifest, buildReasoningExportDataset, formatReasoningJsonl, formatReviewMarkdown, REASONING_TRAINING_PROJECTION_VERSION } from "../src/reasoning/export.js";
 import type { ToolStep } from "../src/shared/types.js";
 import { storeConnection } from "./fixtures/store-connection.js";
 
@@ -15,7 +15,7 @@ const searchStep: ToolStep = {
   toolOutput: "固定来源", preCallThought: "先查来源",
 };
 
-async function fixture(t: TestContext, turnCount = 2, withTools = false, multipleSources = false) {
+async function fixture(t: TestContext, turnCount = 2, withTools = false, multipleSources = false, toolSteps = [searchStep]) {
   const dir = await mkdtemp(join(tmpdir(), "reasoning-complete-export-"));
   const path = join(dir, "test.sqlite");
   const synth = new DataMakerStore(path);
@@ -34,7 +34,7 @@ async function fixture(t: TestContext, turnCount = 2, withTools = false, multipl
       const turnId = synth.createTurn({ runItemId: itemId, turnNo, ...(turnNo > 1 ? { userContent: `问题${turnNo}` } : {}) });
       const attemptId = synth.startAttempt({ turnId, attemptNo: 1 });
       synth.recordAttemptAnswer(attemptId, label + answers[turnNo - 1]);
-      if (withTools && turnNo === 1) synth.recordAttemptToolSteps(attemptId, [searchStep]);
+      if (withTools && turnNo === 1) synth.recordAttemptToolSteps(attemptId, toolSteps);
       const judgeCallId = synth.startModelCall({ runId, role: "judge", turnId, attemptId, inputRefs: {} });
       synth.commitJudgeOutcome({
         runItemId: itemId, turnId, turnNo, attemptId, judgeCallId,
@@ -175,6 +175,52 @@ test("complete three-turn tool dialogue preserves system prompt and seeded bytes
         `<think>\n思考3\n</think>\n\n${answers[2]}`,
       ] : ["思考1", "思考2", "思考3"]);
   }
+});
+
+test("CoT tool projections omit native thoughts in both formats and modes while preserving audit", async (t) => {
+  const steps: ToolStep[] = [
+    { ...searchStep, preCallThought: "原稿泄漏_NATIVE_SECRET_1" },
+    { stepNo: 2, toolName: "todo", arguments: { action: "list" }, toolOutput: "真实回执2", preCallThought: "原文_NATIVE_SECRET_2" },
+    { stepNo: 3, toolName: "todo", arguments: { action: "clear" }, toolOutput: "真实回执3", preCallThought: "  " },
+  ];
+  const { store, reasoningRunId } = await fixture(t, 2, true, false, steps);
+  const originalAuditSteps = store.queryRunTracesWithContext(reasoningRunId)[0].toolSteps;
+  for (const format of ["inline", "reasoning_content"] as const) {
+    for (const expandTurns of [true, false]) {
+      const result = buildReasoningExportDataset(store, { format, expandTurns, generalizeTools: false });
+      assert.equal(result.omittedNativeToolThoughts, 2);
+      assert.equal(result.replacementToolThoughts, 0);
+      const jsonl = formatReasoningJsonl(result.train.map((record) => record.sample));
+      assert.doesNotMatch(jsonl, /NATIVE_SECRET/);
+      const toolMessages = result.train.flatMap((record) => record.sample.messages).filter((message) => message.tool_calls);
+      assert.equal(toolMessages.length, 3);
+      for (const [index, message] of toolMessages.entries()) {
+        assert.equal(message.content, "");
+        assert.equal(message.reasoning_content, undefined);
+        assert.equal(message.tool_calls![0].function.name, steps[index].toolName);
+        assert.deepEqual(JSON.parse(message.tool_calls![0].function.arguments), steps[index].arguments);
+      }
+      const receipts = result.train.flatMap((record) => record.sample.messages).filter((message) => message.role === "tool");
+      assert.deepEqual(receipts.map((message) => message.content), steps.map((step) => step.toolOutput));
+      assert.match(jsonl, /思考1/);
+      assert.match(jsonl, /思考2/);
+      const manifest = buildExportManifest({
+        dbPath: "fixture.sqlite", outPath: "fixture.jsonl", trainJsonl: jsonl,
+        hasSystemPrompt: false, shuffled: false, result,
+      });
+      assert.equal(manifest.toolThoughtPolicy, "omit");
+      assert.equal(manifest.omittedNativeToolThoughts, 2);
+      assert.equal(manifest.replacementToolThoughts, 0);
+      assert.equal(manifest.trainingProjectionVersion, REASONING_TRAINING_PROJECTION_VERSION);
+    }
+  }
+  const excluded = buildReasoningExportDataset(store, { expandTurns: false, tiers: ["short"] });
+  assert.equal(excluded.omittedNativeToolThoughts, 0, "excluded dialogues do not contribute projection counts");
+  const traces = store.queryRunTracesWithContext(reasoningRunId);
+  assert.deepEqual(traces[0].toolSteps, originalAuditSteps);
+  const audit = formatReviewMarkdown(store.getReasoningRun(reasoningRunId)!, traces);
+  assert.match(audit, /原稿泄漏_NATIVE_SECRET_1/);
+  assert.match(audit, /原文_NATIVE_SECRET_2/);
 });
 
 test("complete dialogue dedup selects one source run and never repairs it with older turns", async (t) => {

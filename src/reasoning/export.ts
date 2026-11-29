@@ -33,6 +33,9 @@ import {
 
 export type ReasoningExportFormat = "reasoning_content" | "inline";
 
+export const REASONING_TRAINING_PROJECTION_VERSION = "cot-tools-omit-native-v1";
+const TOOL_THOUGHT_POLICY = "omit" as const;
+
 export type ReasoningTrainingMessage = TrainingMessage;
 
 export interface ReasoningTrainingSampleLine {
@@ -99,6 +102,11 @@ export interface ReasoningExportResult {
   valVideoCount: number;
   expandTurns: boolean;
   format: ReasoningExportFormat;
+  toolThoughtPolicy: "omit";
+  /** Nonblank native thoughts on steps actually included in the training projection. */
+  omittedNativeToolThoughts: number;
+  replacementToolThoughts: number;
+  trainingProjectionVersion: string;
 }
 
 export function formatAssistantWithReasoning(
@@ -178,6 +186,7 @@ export function buildReasoningExportDataset(
   let skippedDialogues = 0;
   let skippedTierDialogues = 0;
   let skippedIncompleteDialogues = 0;
+  let omittedNativeToolThoughts = 0;
 
   if (expandTurns) {
     for (const turn of turns) {
@@ -198,8 +207,10 @@ export function buildReasoningExportDataset(
       }
       messages.push({ role: "user", content: turn.question });
       if (hasTools && variant && turn.toolSteps) {
+        omittedNativeToolThoughts += turn.toolSteps.filter((step) => step.preCallThought?.trim()).length;
         messages.push(...buildToolStepMessages(turn.toolSteps, variant, {
           format,
+          thoughtPolicy: TOOL_THOUGHT_POLICY,
           callIdPrefix: `t${turn.turnNo}`,
         }));
       }
@@ -273,8 +284,10 @@ export function buildReasoningExportDataset(
         const trace = traces[i]!;
         messages.push({ role: "user", content: turn.question });
         if (turn.toolSteps && turn.toolSteps.length > 0 && variant) {
+          omittedNativeToolThoughts += turn.toolSteps.filter((step) => step.preCallThought?.trim()).length;
           messages.push(...buildToolStepMessages(turn.toolSteps, variant, {
             format,
+            thoughtPolicy: TOOL_THOUGHT_POLICY,
             callIdPrefix: `t${turn.turnNo}`,
           }));
         }
@@ -372,6 +385,10 @@ export function buildReasoningExportDataset(
     valVideoCount: new Set(val.map((r) => r.videoKey)).size,
     expandTurns,
     format,
+    toolThoughtPolicy: TOOL_THOUGHT_POLICY,
+    omittedNativeToolThoughts,
+    replacementToolThoughts: 0,
+    trainingProjectionVersion: REASONING_TRAINING_PROJECTION_VERSION,
   };
 }
 
@@ -559,6 +576,10 @@ export function buildExportManifest(input: {
     ...(input.reasoningRunId !== undefined ? { reasoningRunId: input.reasoningRunId } : { reasoningRunId: "latest-any" }),
     format: input.result.format,
     expandTurns: input.result.expandTurns,
+    toolThoughtPolicy: input.result.toolThoughtPolicy,
+    omittedNativeToolThoughts: input.result.omittedNativeToolThoughts,
+    replacementToolThoughts: input.result.replacementToolThoughts,
+    trainingProjectionVersion: input.result.trainingProjectionVersion,
     recommendedMsSwiftArgs: input.result.format === "inline"
       ? [
           "--model_type",

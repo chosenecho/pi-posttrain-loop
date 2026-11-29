@@ -49,7 +49,9 @@ const EXPORT_SELECTION_HELP = `导出筛选与完整性：
   档位按答案去空白字符数计算：short ≤430，medium 431–850，long ≥851。
   导出摘要与 manifest：skippedTierDialogues 为档位不匹配段数，skippedIncompleteDialogues 为不完整段数；
   skippedDialogues 为跳过总段数，skippedMissingTurns 只统计实际缺轮或缺 CoT，不计档位不匹配。
-  详见 docs/reasoning-design.md。
+  正式训练导出统一检查来源资格、持久 train 分区与评测库交集；默认保存 <out>.manifest.json。
+  工具前原生思考省略，参数/回执保留；manifest 记录工具思考策略与省略计数。
+  详见 docs/reasoning-design.md 及 docs/training-output-publication.md。
 `;
 
 const BACKFILL_HELP = `npm run dm -- cot backfill [选项]
@@ -86,6 +88,7 @@ ${Object.values(COT_BACKFILL_PRESETS).map((p) => `  ${p.name.padEnd(10)} ${p.des
   --shuffle                 导出时打乱样本顺序
   --system TEXT / --system-file PATH
   --db PATH                 主库路径（默认 data/data-maker.sqlite）
+  --eval-db PATH            训练导出评测隔离检查（默认同目录 eval.sqlite）
   --call-attempts N / --retry-delay-ms N
 
 ${EXPORT_SELECTION_HELP}
@@ -102,7 +105,7 @@ ${Object.values(COT_EXPORT_PRESETS).map((p) => `  ${p.name.padEnd(16)} ${p.descr
   --out PATH                必填：输出 JSONL 路径
   --val-out PATH            验证集 JSONL 路径（搭配 --val-ratio，或使用 --preset train-cot-val）
   --val-ratio FLOAT         验证集按视频切分比例，如 0.1
-  --manifest PATH           审计清单 JSON 路径
+  --manifest PATH           审计清单 JSON 路径（默认 <out>.manifest.json）
   --review-md PATH          可选：同步生成审阅稿 Markdown
   --reasoning-run ID        仅导出指定 reasoning_run_id
   --format FORMAT           导出格式：inline（默认）| reasoning_content
@@ -116,6 +119,7 @@ ${Object.values(COT_EXPORT_PRESETS).map((p) => `  ${p.name.padEnd(16)} ${p.descr
   --no-generalize-tools     关闭工具 Schema 随机泛化（固定为 web_search(query)）
   --negative-tools-ratio F  按比例（0–1）为非搜索样本挂上通用 tools 声明但不调工具
   --db PATH                 主库路径（默认 data/data-maker.sqlite）
+  --eval-db PATH            训练导出评测隔离检查（默认同目录 eval.sqlite）
 
 ${EXPORT_SELECTION_HELP}
 `;
@@ -152,6 +156,7 @@ export async function runCotCli(args: string[]): Promise<void> {
       args: rest,
       options: {
         db: { type: "string" },
+        "eval-db": { type: "string" },
         split: { type: "string" },
         profile: { type: "string" },
         tier: { type: "string" },
@@ -190,6 +195,7 @@ export async function runCotCli(args: string[]): Promise<void> {
       options: {
         preset: { type: "string" },
         db: { type: "string" },
+        "eval-db": { type: "string" },
         split: { type: "string" },
         profile: { type: "string" },
         tier: { type: "string" },
@@ -241,6 +247,7 @@ export async function runCotCli(args: string[]): Promise<void> {
     });
     const summary = await runReasoningBackfillWorkflow({
       dbPath: values.db,
+      evalDbPath: values["eval-db"],
       split: values.split !== undefined ? validateSplit(values.split, "--split") : undefined,
       profile: values.profile !== undefined ? parseProfileFilter(values.profile, "--profile") : preset?.profile,
       tiers: values.tier !== undefined ? parseTierFilter(values.tier, "--tier") : undefined,
@@ -285,6 +292,7 @@ export async function runCotCli(args: string[]): Promise<void> {
       args: rest,
       options: {
         db: { type: "string" },
+        "eval-db": { type: "string" },
         "reasoning-run": { type: "string" },
         out: { type: "string" },
         help: { type: "boolean", short: "h", default: false },
@@ -298,6 +306,7 @@ export async function runCotCli(args: string[]): Promise<void> {
     }
     const report = await runReasoningExportWorkflow({
       dbPath: values.db,
+      evalDbPath: values["eval-db"],
       reasoningRunId: parsePositiveInt(values["reasoning-run"], "--reasoning-run"),
       reviewMdPath: nonEmpty(values.out, "--out"),
     });
@@ -311,6 +320,7 @@ export async function runCotCli(args: string[]): Promise<void> {
       options: {
         preset: { type: "string" },
         db: { type: "string" },
+        "eval-db": { type: "string" },
         "reasoning-run": { type: "string" },
         split: { type: "string" },
         profile: { type: "string" },
@@ -353,6 +363,7 @@ export async function runCotCli(args: string[]): Promise<void> {
 
     const report = await runReasoningExportWorkflow({
       dbPath: values.db,
+      evalDbPath: values["eval-db"],
       reasoningRunId: parsePositiveInt(values["reasoning-run"], "--reasoning-run"),
       split: values.split !== undefined ? validateSplit(values.split, "--split") : preset?.split,
       profile: values.profile !== undefined ? parseProfileFilter(values.profile, "--profile") : undefined,

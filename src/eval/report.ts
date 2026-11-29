@@ -1,6 +1,6 @@
 import { nowIso } from "../shared/utils.js";
 import { extractSuiteDialogueTurns } from "./eval-runner.js";
-import { readEvaluationSpec, type ResolvedEvaluationSpec } from "./evaluation-spec.js";
+import { EvaluationSpecError, readEvaluationSpec, type ResolvedEvaluationSpec } from "./evaluation-spec.js";
 import {
   EvalStore,
   PROBE_TYPES,
@@ -171,6 +171,15 @@ function aggregateItems(items: readonly ItemScoreSummary[]) {
 function computeCandidateMetrics(evalStore: EvalStore, run: EvalRunRecord): CandidateSuiteMetrics {
   const suiteItems = evalStore.listSuiteItems(run.suiteId);
   const spec = readEvaluationSpec(run);
+  if (spec) {
+    const suite = evalStore.getSuite(run.suiteName);
+    const availableIds = new Set(suiteItems.map(item => item.id));
+    if (!suite || suite.id !== run.suiteId || spec.suiteId !== run.suiteId || spec.suiteSha256 !== suite.sha256
+      || spec.candidate !== run.candidate || spec.modelId !== run.model || spec.historyMode !== run.historyMode
+      || spec.systemPrompt !== run.systemPrompt || spec.itemIds.some(id => !availableIds.has(id))) {
+      throw new EvaluationSpecError("evaluation_spec_invalid", `评测运行 #${run.id}、套卷与保存的规格身份不一致`);
+    }
+  }
   const selectedIds = spec ? new Set(spec.itemIds) : null;
   const selectedItems = selectedIds ? suiteItems.filter(item => selectedIds.has(item.id)) : suiteItems;
   const predictions = evalStore.listEvalPredictions(run.id);
@@ -438,18 +447,40 @@ export function buildEvalReport(options: BuildEvalReportOptions): EvalComparison
     historyMode: options.historyMode,
   });
 
-  // When runIds aren't pinned, pick the latest run with grading history or a pending batch.
+  // Only repeated runs of the same saved conditions have an unambiguous latest result.
+  // Model identity may differ across candidates, but must not silently change within one candidate.
   const selectedRuns: EvalRunRecord[] = [];
   if (options.runIds && options.runIds.length > 0) {
     selectedRuns.push(...allRuns);
   } else {
     const latestByKey = new Map<string, EvalRunRecord>();
+    const graderHashByKey = new Map<string, string>();
     for (const run of allRuns) {
       const grading = evalStore.getBatchState("grading", run.id);
       if (evalStore.listEvalScores(run.id).length === 0 && !grading.pending && !grading.invalidated) continue;
-      latestByKey.set(`${run.suiteName}\0${run.candidate}`, run);
+      const key = `${run.suiteName}\0${run.candidate}`;
+      const previous = latestByKey.get(key);
+      const previousGraderHash = graderHashByKey.get(key);
+      if (previous && (previous.historyMode !== run.historyMode || !readEvaluationSpec(previous) || !readEvaluationSpec(run)
+        || readEvaluationSpec(previous)?.hash !== readEvaluationSpec(run)?.hash
+        || (previousGraderHash && grading.published && previousGraderHash !== grading.published.specHash))) {
+        throw new Error(`套卷 ${run.suiteName}、候选 ${run.candidate} 存在多种评测条件（#${previous.id}, #${run.id}）；请固定 run ID 或筛选历史模式 [comparison_selection_ambiguous]`);
+      }
+      if (grading.published) graderHashByKey.set(key, grading.published.specHash);
+      // Do not rely on the repository's iteration order to define "latest".
+      if (!previous || run.id > previous.id) latestByKey.set(key, run);
     }
     selectedRuns.push(...latestByKey.values());
+  }
+  if (options.baselineCandidate) {
+    const seen = new Set<string>();
+    for (const run of selectedRuns) {
+      const key = `${run.suiteName}\0${run.candidate}`;
+      if (seen.has(key)) {
+        throw new Error(`套卷 ${run.suiteName}、候选 ${run.candidate} 选中多个运行；每个候选请固定一个 run ID [comparison_selection_ambiguous]`);
+      }
+      seen.add(key);
+    }
   }
 
   const entries = selectedRuns.map((run) => computeCandidateMetrics(evalStore, run));
@@ -510,6 +541,25 @@ export function renderEvalReportMarkdown(report: EvalComparisonReport, topFailur
       );
     }
     lines.push("");
+
+    lines.push("### 候选作答条件");
+    lines.push("");
+    for (const e of suiteEntries) {
+      lines.push(`- Run #${e.evalRunId}（${e.candidate}）：`);
+      if (!e.evaluationSpec) {
+        lines.push("  历史作答条件未知。");
+      } else {
+        const spec = e.evaluationSpec;
+        // JSON escaping keeps multiline prompts and Markdown syntax readable as literal data.
+        lines.push("```json");
+        lines.push(JSON.stringify({ modelId: spec.modelId, endpoint: spec.endpoint, historyMode: spec.historyMode,
+          systemPrompt: spec.systemPrompt, temperature: spec.temperature, maxTokens: spec.maxTokens,
+          stripThinkTags: spec.stripThinkTags, adapterContractVersion: spec.adapterContractVersion }, null, 2)
+          .replace(/`/g, "\\u0060"));
+        lines.push("```");
+      }
+      lines.push("");
+    }
 
     // Per 5-type breakdown
     lines.push("### 按题型分布（5 类）");
