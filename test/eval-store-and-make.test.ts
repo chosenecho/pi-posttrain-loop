@@ -37,10 +37,10 @@ function makeRubric(expectedBehavior: ProbeRubric["expectedBehavior"]): ProbeRub
   };
 }
 
-test("Schema v4 initializes business and coordination tables, enforces immutability, and retains legacy v1/v2 DBs", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "eval-schema-v4-"));
+test("Schema v5 initializes business and coordination tables, enforces immutability, and retains legacy v1/v2 DBs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "eval-schema-v5-"));
   try {
-    // 1. Fresh v4 DB
+    // 1. Fresh v5 DB
     const dbPath = join(dir, "eval.sqlite");
     const store = new EvalStore(dbPath);
     try {
@@ -56,6 +56,9 @@ test("Schema v4 initializes business and coordination tables, enforces immutabil
         "eval_predictions",
         "eval_runs",
         "eval_scores",
+        "evaluation_batch_results",
+        "evaluation_batch_state",
+        "evaluation_batches",
         "probe_build_executions",
         "probe_build_plans",
         "probe_build_slots",
@@ -122,14 +125,14 @@ test("Schema v4 initializes business and coordination tables, enforces immutabil
     const raw = new DatabaseSync(legacyPath);
     raw.exec("CREATE TABLE eval_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO eval_meta VALUES ('schema_version', '2');");
     raw.close();
-    assert.throws(() => new EvalStore(legacyPath), /schema 版本不兼容（当前 v2，需要 v4）.*请保留原库/);
+    assert.throws(() => new EvalStore(legacyPath), /schema 版本不兼容（当前 v2，需要 v5）.*请保留原库/);
 
     // 3. Reject legacy DB without eval_meta
     const ancientPath = join(dir, "ancient.sqlite");
     const raw2 = new DatabaseSync(ancientPath);
     raw2.exec("CREATE TABLE probe_specs (id INTEGER PRIMARY KEY);");
     raw2.close();
-    assert.throws(() => new EvalStore(ancientPath), /schema 版本不兼容（当前 旧版，需要 v4）.*请保留原库/);
+    assert.throws(() => new EvalStore(ancientPath), /schema 版本不兼容（当前 旧版，需要 v5）.*请保留原库/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -1,6 +1,50 @@
 import type { EvalRole } from "../../shared/types.js";
 
-export const EVAL_SCHEMA_VERSION = "4";
+export const EVAL_SCHEMA_VERSION = "5";
+export type BatchKind = "calibration" | "grading";
+export type BatchStatus = "pending" | "running" | "failed" | "interrupted" | "completed" | "abandoned";
+
+export interface BatchRecord {
+  id: number;
+  kind: BatchKind;
+  objectId: number;
+  spec: Record<string, unknown>;
+  specHash: string;
+  inputHash: string;
+  targetIds: number[];
+  status: BatchStatus;
+  error: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface BatchResultRecord {
+  targetId: number;
+  stage: "bare" | "score";
+  data: Record<string, unknown>;
+  callId: number | null;
+  raw: string | null;
+}
+
+export interface BeginBatchInput {
+  kind: BatchKind;
+  objectId: number;
+  spec: Record<string, unknown>;
+  specHash: string;
+  inputHash: string;
+  targetIds: number[];
+}
+
+export interface SaveBatchResultInput extends BatchResultRecord {
+  batchId: number;
+}
+
+export interface BatchState {
+  pending: BatchRecord | null;
+  published: BatchRecord | null;
+  provenance: "verified" | "legacy_unverified" | "unavailable";
+  invalidated?: boolean;
+}
 
 export const PROBE_TYPES = [
   "answer",

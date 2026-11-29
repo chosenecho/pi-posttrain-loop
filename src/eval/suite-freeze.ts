@@ -234,6 +234,16 @@ export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<Free
       throw new Error("未找到任何已通过（accepted）的考题，无法冻结套卷");
     }
 
+    const calibrationBatches: Array<{ probeId: number; batchId: number; specHash: string }> = [];
+    for (const probe of accepted) {
+      const state = evalStore.getBatchState("calibration", probe.id);
+      if (state.pending) throw new Error(`calibration_incomplete: probe #${probe.id} 存在待完成批次 #${state.pending.id}`);
+      if (probe.difficulty !== null && (!state.published || state.provenance !== "verified")) {
+        throw new Error(`calibration_incomplete: probe #${probe.id} 历史标定来源未验证，请完成新标定`);
+      }
+      if (state.published) calibrationBatches.push({ probeId: probe.id, batchId: state.published.id, specHash: state.published.specHash });
+    }
+
     if (!options.allowUncalibrated) {
       const uncalibrated = accepted.filter((p) => p.difficulty === null);
       if (uncalibrated.length > 0) {
@@ -378,6 +388,7 @@ export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<Free
       executionRunIds,
       buildPlanIds,
       probeIds: selected.map((probe) => probe.id),
+      calibrationBatches: calibrationBatches.filter((batch) => selectedIds.has(batch.probeId)),
       buildOmissions,
       partialBuild: buildOmissions.length > 0,
       sourceMaterialIds: usedSources.map((source) => source.id).sort((a, b) => a - b),

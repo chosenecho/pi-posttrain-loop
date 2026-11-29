@@ -6,6 +6,7 @@ import {
   writeOutputFile,
 } from "../shared/cli-helpers.js";
 import { DEFAULT_CORPUS_DIR, DEFAULT_MAIN_DB } from "../shared/paths.js";
+import { protectedDatabaseFiles, resolveAndValidateOutputPlan } from "../shared/output-plan.js";
 import { readPiConfig, type PiConfig } from "../shared/pi-runner.js";
 import type { WebSearchRunner } from "../shared/web-search.js";
 import { assertSynthSplit, resolveSynthPlan, resolveSynthQuestionPlan } from "./plan.js";
@@ -151,6 +152,13 @@ export interface SynthBatchWorkflowOptions {
 
 export async function runSynthBatchWorkflow(options: SynthBatchWorkflowOptions): Promise<Record<string, unknown>> {
   throwIfAborted(options.signal);
+  if (options.exportPath !== undefined) {
+    const dbPath = resolve(options.dbPath ?? DEFAULT_MAIN_DB);
+    const evalDbPath = resolve(options.evalDbPath ?? join(dirname(dbPath), "eval.sqlite"));
+    resolveAndValidateOutputPlan({ exportPath: options.exportPath }, protectedDatabaseFiles(
+      dbPath, ...((options.split ?? "train") === "train" ? [evalDbPath] : []),
+    ));
+  }
   const plan = await resolveSynthPlan({ ...options, mode: "batch" });
   throwIfAborted(options.signal);
   const {
@@ -552,6 +560,10 @@ export interface SynthJudgeWorkflowOptions {
 
 export async function runSynthJudgeWorkflow(options: SynthJudgeWorkflowOptions): Promise<Record<string, unknown>> {
   throwIfAborted(options.signal);
+  if (options.exportPath !== undefined) {
+    resolveAndValidateOutputPlan({ exportPath: options.exportPath },
+      protectedDatabaseFiles(resolve(options.dbPath ?? DEFAULT_MAIN_DB)));
+  }
   const plan = await resolveSynthPlan({ ...options, mode: "judge" });
   throwIfAborted(options.signal);
   const {
@@ -680,6 +692,14 @@ export async function runSynthExportWorkflow(options: SynthExportWorkflowOptions
   const outPath = resolveExportPath(nonEmpty(options.outPath, "--out"));
   const dbPath = resolve(options.dbPath ?? DEFAULT_MAIN_DB);
   const dedup: DedupPolicy = options.dedup ?? "latest";
+  const valOutPath = options.valOutPath === undefined ? undefined
+    : resolveExportPath(nonEmpty(options.valOutPath, "--val-out"));
+  const manifestPath = options.manifestPath === undefined ? undefined
+    : resolveExportPath(nonEmpty(options.manifestPath, "--manifest"));
+  const isTrainingExport = targetSplit === undefined || targetSplit === "train";
+  const evalDbPath = resolve(options.evalDbPath ?? join(dirname(dbPath), "eval.sqlite"));
+  resolveAndValidateOutputPlan({ outPath, valOutPath, manifestPath },
+    protectedDatabaseFiles(dbPath, ...(isTrainingExport ? [evalDbPath] : [])));
 
   const store = new DataMakerStore(dbPath, { readOnly: true });
   try {
@@ -699,9 +719,7 @@ export async function runSynthExportWorkflow(options: SynthExportWorkflowOptions
       negativeToolsRatio: options.negativeToolsRatio,
     });
 
-    const isTrainingExport = targetSplit === undefined || targetSplit === "train";
     if (isTrainingExport) {
-      const evalDbPath = resolve(options.evalDbPath ?? join(dirname(dbPath), "eval.sqlite"));
       const evalVideoKeys = readEvalVideoKeys(evalDbPath);
       if (evalVideoKeys.size > 0) {
         const materialInfo = store.getMaterialVideoAndSplitMap();
@@ -717,19 +735,13 @@ export async function runSynthExportWorkflow(options: SynthExportWorkflowOptions
     await writeOutputFile(outPath, trainJsonl);
     throwIfAborted(options.signal);
 
-    let valOutPath: string | undefined;
     let valSha256: string | undefined;
-    if (options.valOutPath !== undefined) {
-      valOutPath = resolveExportPath(nonEmpty(options.valOutPath, "--val-out"));
+    if (valOutPath !== undefined) {
       const valJsonl = formatSamplesJsonl(merged.val.map((r) => r.sample));
       await writeOutputFile(valOutPath, valJsonl);
       throwIfAborted(options.signal);
       valSha256 = sha256Hex(valJsonl);
     }
-
-    const manifestPath = options.manifestPath !== undefined
-      ? resolveExportPath(nonEmpty(options.manifestPath, "--manifest"))
-      : undefined;
 
     const report: Record<string, unknown> = {
       exportedAt: new Date().toISOString(),

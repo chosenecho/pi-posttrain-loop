@@ -95,7 +95,7 @@ export function readPiConfig(env: NodeJS.ProcessEnv = process.env): PiConfig {
 /** Evaluation roles may inherit credentials only for the same API root. */
 export function readEvalPiConfig(env: NodeJS.ProcessEnv = process.env): PiConfig {
   const endpoint = resolveApiEndpoint({
-    baseUrl: env.EVAL_LLM_BASE_URL?.trim() || env.LLM_BASE_URL,
+    baseUrl: env.EVAL_LLM_BASE_URL ?? env.LLM_BASE_URL,
     apiKey: env.EVAL_LLM_API_KEY,
     fallbacks: [{ baseUrl: env.LLM_BASE_URL, apiKey: env.LLM_API_KEY }],
     baseUrlLabel: "EVAL_LLM_BASE_URL / LLM_BASE_URL",
@@ -105,7 +105,9 @@ export function readEvalPiConfig(env: NodeJS.ProcessEnv = process.env): PiConfig
     ...env,
     LLM_BASE_URL: endpoint.baseUrl,
     LLM_API_KEY: endpoint.apiKey,
-    LLM_MODEL: env.EVAL_LLM_MODEL?.trim() || env.LLM_MODEL,
+    LLM_MODEL: env.EVAL_LLM_MODEL ?? env.LLM_MODEL,
+    LLM_TIMEOUT_MS: env.EVAL_LLM_TIMEOUT_MS ?? env.LLM_TIMEOUT_MS,
+    LLM_THINKING_LEVEL: env.EVAL_LLM_THINKING_LEVEL ?? env.LLM_THINKING_LEVEL,
   });
 }
 

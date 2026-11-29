@@ -31,7 +31,7 @@ const EVAL_HELP = `独立评测库与盲测流水线（npm run dm -- eval <子�
   compare    对比两个候选模型（--baseline vs --target）分数 Δ 与逐题胜负
   inspect    抽检考题详情与评分卡（--run 按创建者；--execution-run <id|latest> 按执行关联）
   suites     只读查看评测库状态、所有已冻结套卷及最近评测记录
-  migrate    显式升级评测库 v3→v4（--eval-db PATH --dry-run 或 --backup PATH）
+  migrate    显式升级评测库 v3/v4→v5（--eval-db PATH --dry-run 或 --backup PATH）
 
 常用示例：
   npm run dm -- eval make --suite eval-v1
@@ -50,7 +50,12 @@ const EVAL_HELP = `独立评测库与盲测流水线（npm run dm -- eval <子�
   --resume-build <originRunId> 使用持久化模型与提示词；--rebuild 创建新 generation。
   未完成计划默认停止标定/冻结并返回非零；--allow-partial-build 显式冻结完整 accepted 子集并记录遗漏。
   --allow-active-runs 不绕过数据库写会话。数据库 busy 时请等待当前任务退出。
-  evaluate 续跑省略选项沿用原规格；legacy 缺失规格只读，使用 --parent-run 新建关联评测。
+  evaluate --resume-run 恢复候选作答；--resume-grade <batchId> 仅恢复批卷，复用已保存规格。
+  make --resume-calibration <batchId> 仅恢复标定，不重新导入或造题；--no-freeze 可只续跑。
+  --recalibrate / --regrade 创建替换批次，未完成批次先续跑；更换规格先 --abandon-calibration / --abandon-grade <batchId>。
+  标定/批卷未完成返回非零，正式结果保留上一完整批次；首次未完成的正式指标为空。
+  legacy 缺失规格只读；旧标定须重新验证；候选缺失规格可用 --parent-run 新建关联评测。
+  compare 仅比较共同完整题目；historyMode 不同报错；裁判规格不同需显式 --allow-grader-mismatch（研究口径）。
   report / compare / inspect / suites 均为只读查询；迁移请先 --dry-run，再 --backup PATH。
 `;
 
@@ -99,6 +104,8 @@ export async function runEvalCli(args: string[]): Promise<void> {
         "resume-build": { type: "string" },
         "allow-partial-build": { type: "boolean", default: false },
         recalibrate: { type: "boolean", default: false },
+        "resume-calibration": { type: "string" },
+        "abandon-calibration": { type: "string" },
         "bare-model": { type: "string" },
         "grader-model": { type: "string" },
         "max-easy-ratio": { type: "string" },
@@ -139,6 +146,8 @@ export async function runEvalCli(args: string[]): Promise<void> {
       resumeBuildRunId: parsePositiveInt(values["resume-build"], "--resume-build"),
       allowPartialBuild: values["allow-partial-build"],
       recalibrate: values.recalibrate,
+      resumeCalibrationBatchId: parsePositiveInt(values["resume-calibration"], "--resume-calibration"),
+      abandonCalibrationBatchId: parsePositiveInt(values["abandon-calibration"], "--abandon-calibration"),
       bareModel: values["bare-model"],
       graderModel: values["grader-model"],
       maxEasyRatio: parseFloatOpt(values["max-easy-ratio"], "--max-easy-ratio"),
@@ -180,6 +189,8 @@ export async function runEvalCli(args: string[]): Promise<void> {
         "grader-model": { type: "string" },
         "allow-same-model": { type: "boolean", default: false },
         regrade: { type: "boolean", default: false },
+        "resume-grade": { type: "string" },
+        "abandon-grade": { type: "string" },
         concurrency: { type: "string" },
         "call-attempts": { type: "string" },
         "retry-delay-ms": { type: "string" },
@@ -215,6 +226,8 @@ export async function runEvalCli(args: string[]): Promise<void> {
       graderModel: values["grader-model"],
       allowSameModel: values["allow-same-model"],
       regrade: values.regrade,
+      resumeGradeBatchId: parsePositiveInt(values["resume-grade"], "--resume-grade"),
+      abandonGradeBatchId: parsePositiveInt(values["abandon-grade"], "--abandon-grade"),
       concurrency: parsePositiveInt(values.concurrency, "--concurrency"),
       callMaxAttempts: parsePositiveInt(values["call-attempts"], "--call-attempts"),
       callRetryDelayMs: parseIntOpt(values["retry-delay-ms"], "--retry-delay-ms"),
@@ -223,6 +236,7 @@ export async function runEvalCli(args: string[]): Promise<void> {
       onProgress: (msg) => console.error(msg),
     });
     console.log(JSON.stringify(result, null, 2));
+    if (result.grade.errors > 0 || result.grade.remaining > 0 || result.run.errorTurns > 0 || result.grade.status === "unavailable") process.exitCode = 1;
     return;
   }
 
@@ -239,6 +253,7 @@ export async function runEvalCli(args: string[]): Promise<void> {
         target: { type: "string" },
         "history-mode": { type: "string" },
         "top-failures": { type: "string" },
+        "allow-grader-mismatch": { type: "boolean", default: false },
         out: { type: "string" },
         "json-out": { type: "string" },
         help: { type: "boolean", short: "h", default: false },
@@ -267,6 +282,7 @@ export async function runEvalCli(args: string[]): Promise<void> {
       baselineCandidate,
       historyMode: values["history-mode"] !== undefined ? parseEvalHistoryMode(values["history-mode"]) : undefined,
       topFailures: parsePositiveInt(values["top-failures"], "--top-failures"),
+      allowGraderMismatch: values["allow-grader-mismatch"],
       outPath: values.out,
       jsonOutPath: values["json-out"],
     });

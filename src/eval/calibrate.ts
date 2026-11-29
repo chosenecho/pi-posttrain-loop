@@ -10,16 +10,11 @@ import {
 } from "../shared/retry.js";
 import { nonEmpty, validateConcurrency } from "../shared/schema.js";
 import type { RoleRunner } from "../shared/types.js";
+import { batchSpecHash, type BatchRunnerBehavior } from "./batch-spec.js";
 import type { CalibrationPrompts, EvalSkillSnapshot } from "./eval-prompts.js";
 import { classifyProbeDifficulty, scoreGradedTurn, type ScoredTurn } from "./grader-core.js";
 import { parseGradeResult } from "./probe-schema.js";
-import {
-  EvalStore,
-  type DifficultyLevel,
-  type ProbeRecord,
-  type ProbeTurnRecord,
-} from "./store/index.js";
-
+import { EvalStore, type DifficultyLevel, type ProbeRecord } from "./store/index.js";
 export interface RunProbeCalibrationOptions {
   evalStore: EvalStore;
   probes: ProbeRecord[];
@@ -29,6 +24,12 @@ export interface RunProbeCalibrationOptions {
   graderModelId: string;
   runBareModel: RoleRunner;
   runGrader: RoleRunner;
+  runnerBehaviors?: {
+    bare?: BatchRunnerBehavior;
+    grader?: BatchRunnerBehavior;
+  };
+  resumeCalibrationBatchId?: number;
+  abandonCalibrationBatchId?: number;
   recalibrate?: boolean;
   concurrency?: number;
   callMaxAttempts?: number;
@@ -37,7 +38,14 @@ export interface RunProbeCalibrationOptions {
   signal?: AbortSignal;
   onProgress?: (message: string) => void;
 }
-
+export interface CalibrationBatchSummary {
+  probeId: number;
+  batchId: number;
+  status: string;
+  reused: number;
+  remaining: number;
+  publishedBatchId: number | null;
+}
 export interface RunProbeCalibrationSummary {
   runId: number;
   totalProbes: number;
@@ -48,254 +56,320 @@ export interface RunProbeCalibrationSummary {
   easyRatio: number;
   meanBareScore: number;
   totalAgentCalls: number;
+  batches: CalibrationBatchSummary[];
+  reused: number;
+  remaining: number;
 }
-
-/**
- * Calibrates accepted probes by running a transcript-free generic model (`bare_answer`)
- * and grading its output (`eval_grader`) to classify difficulty (`easy` / `medium` / `hard`).
- */
-export async function runProbeCalibration(
-  options: RunProbeCalibrationOptions,
-): Promise<RunProbeCalibrationSummary> {
-  const { evalStore, probes, prompts, skills, bareModelId, graderModelId, runBareModel, runGrader } = options;
+/** Each probe owns one immutable calibration batch; only a complete batch publishes difficulty. */
+export async function runProbeCalibration(options: RunProbeCalibrationOptions): Promise<RunProbeCalibrationSummary> {
+  const { evalStore, probes } = options;
   const concurrency = validateConcurrency(options.concurrency ?? 4);
   const callMaxAttempts = validateCallMaxAttempts(options.callMaxAttempts ?? DEFAULT_CALL_MAX_ATTEMPTS);
   const callRetryDelayMs = validateCallRetryDelayMs(options.callRetryDelayMs ?? DEFAULT_CALL_RETRY_DELAY_MS);
-
   const signal = combineSignals(evalStore.signal, options.signal);
   throwIfAborted(signal);
-
   evalStore.ensureRecovered();
+  if (options.resumeCalibrationBatchId !== undefined && options.abandonCalibrationBatchId !== undefined)
+    throw new Error("calibration_spec_conflict: resume 与 abandon 互斥");
+  for (const id of [options.resumeCalibrationBatchId, options.abandonCalibrationBatchId]) {
+    if (id === undefined)
+      continue;
+    const batch = evalStore.getBatch(id);
+    if (!batch || batch.kind !== "calibration" || !probes.some((probe) => probe.id === batch.objectId))
+      throw new Error("calibration_spec_conflict: 批次不属于所选 probe");
+  }
+  if (options.abandonCalibrationBatchId !== undefined)
+    evalStore.abandonBatch(options.abandonCalibrationBatchId);
+  const plans = probes.map((probe) => {
+    const turns = evalStore.listProbeTurns(probe.id);
+    const targetIds = turns.map((turn) => turn.turnNo);
+    if (turns.length !== probe.targetTurns || turns.some((turn, index) => turn.turnNo !== index + 1))
+      throw new Error(`calibration_incomplete: probe #${probe.id} 缺少参考对话轮`);
+    const state = evalStore.getBatchState("calibration", probe.id);
+    const spec: Record<string, unknown> = {
+      contractVersion: 1,
+      bareModelId: options.bareModelId,
+      graderModelId: options.graderModelId,
+      prompts: options.prompts,
+      skills: options.skills,
+      runnerBehaviors: options.runnerBehaviors ?? {}
+    };
+    const specHash = batchSpecHash(spec);
+    const inputHash = evalStore.getBatchInputHash("calibration", probe.id, targetIds);
+    const explicit = options.resumeCalibrationBatchId !== undefined ? evalStore.getBatch(options.resumeCalibrationBatchId)! : undefined;
+    if (explicit && explicit.objectId !== probe.id)
+      throw new Error("calibration_spec_conflict: 显式恢复只接受所属 probe");
+    if (state.pending && !explicit && (state.pending.specHash !== specHash || state.pending.inputHash !== inputHash))
+      throw new Error(`calibration_spec_conflict: pending batch #${state.pending.id}`);
+    if (explicit && explicit.specHash !== specHash)
+      throw new Error(`calibration_spec_conflict: batch #${explicit.id} 行为规格已改变`);
+    if (explicit && explicit.inputHash !== inputHash)
+      throw new Error(`calibration_spec_conflict: batch #${explicit.id} 输入已改变`);
+    return {
+      probe,
+      turns,
+      state,
+      spec,
+      specHash,
+      inputHash,
+      targetIds,
+      explicit
+    };
+  });
   const runId = evalStore.createRun({
     kind: "calibrate",
     config: {
-      bareModelId,
-      graderModelId,
-      recalibrate: Boolean(options.recalibrate),
-      concurrency,
       ...(options.configSnapshot ?? {}),
+      bareModelId: options.bareModelId,
+      graderModelId: options.graderModelId,
+      recalibrate: Boolean(options.recalibrate),
+      concurrency
     },
-    prompts: {
-      bareAnswer: prompts.bareAnswer,
-      evalGrader: prompts.evalGrader,
-    },
-    skills,
+    prompts: { ...options.prompts },
+    skills: options.skills
   });
   const runRef = `calibrate:${runId}`;
-  const warmupGate = createWarmupGate();
-
-  let calibrated = 0;
-  let skippedExisting = 0;
-  let errors = 0;
-  const byDifficulty: Record<DifficultyLevel, number> = { easy: 0, medium: 0, hard: 0 };
-  const probeScores: number[] = [];
-
+  const warmup = createWarmupGate();
+  let calibrated = 0, skippedExisting = 0, errors = 0;
+  const byDifficulty: Record<DifficultyLevel, number> = {
+    easy: 0,
+    medium: 0,
+    hard: 0
+  };
+  const scores: number[] = [], batches: CalibrationBatchSummary[] = [];
   try {
-    await runConcurrentPool(probes, concurrency, async (probe, idx, workerSignal) => {
-      throwIfAborted(workerSignal);
+    await runConcurrentPool(plans, concurrency, async (plan, idx, workerSignal) => {
+      const { probe, turns, state } = plan;
       const tag = `[calibrate ${idx + 1}/${probes.length} probe#${probe.id}]`;
-
-      if (!options.recalibrate && probe.difficulty !== null) {
+      if (!plan.explicit && !state.pending && state.published && !options.recalibrate) {
         skippedExisting++;
-        byDifficulty[probe.difficulty]++;
+        if (probe.difficulty)
+          byDifficulty[probe.difficulty]++;
         return;
       }
-
-      const turns: ProbeTurnRecord[] = evalStore.listProbeTurns(probe.id);
-      if (turns.length === 0) {
-        errors++;
-        options.onProgress?.(`${tag} 缺少参考对话轮次，跳过`);
+      const batch = plan.explicit ?? state.pending ?? evalStore.beginBatch({
+        kind: "calibration",
+        objectId: probe.id,
+        spec: plan.spec,
+        specHash: plan.specHash,
+        inputHash: plan.inputHash,
+        targetIds: plan.targetIds
+      });
+      const summary: CalibrationBatchSummary = {
+        probeId: probe.id,
+        batchId: batch.id,
+        status: batch.status,
+        reused: 0,
+        remaining: turns.length,
+        publishedBatchId: state.published?.id ?? null
+      };
+      batches.push(summary);
+      if (batch.status === "completed") {
+        summary.remaining = 0;
+        summary.reused = turns.length;
+        skippedExisting++;
+        if (probe.difficulty)
+          byDifficulty[probe.difficulty]++;
         return;
       }
-
-      const existingMap = new Map<number, { bareAnswer: string; score: number; behaviorOk: boolean; scored: ScoredTurn }>();
-      if (!options.recalibrate) {
-        for (const cal of evalStore.listCalibrationsForProbe(probe.id, { bareModel: bareModelId, graderModel: graderModelId })) {
-          const scored = cal.detail.scored as ScoredTurn | undefined;
-          if (scored) {
-            existingMap.set(cal.turnNo, { bareAnswer: cal.bareAnswer, score: cal.score, behaviorOk: cal.behaviorOk, scored });
-          }
-        }
-      }
-
+      evalStore.resumeBatch(batch.id, { specHash: plan.specHash, inputHash: plan.inputHash });
+      const stored = batch.spec;
+      const prompts = stored.prompts as unknown as CalibrationPrompts;
+      const bareModelId = String(stored.bareModelId), graderModelId = String(stored.graderModelId);
+      const checkpoints = evalStore.listBatchResults(batch.id);
       const turnScores: ScoredTurn[] = [];
-      const history: Array<{ role: "user" | "assistant"; content: string }> = [];
-
-      for (const turn of turns) {
-        throwIfAborted(workerSignal);
-        const cached = existingMap.get(turn.turnNo);
-        if (cached) {
-          turnScores.push(cached.scored);
-          history.push({ role: "user", content: turn.userContent });
-          history.push({ role: "assistant", content: turn.referenceAnswer });
-          continue;
-        }
-
-        let bareAnswer: string;
-        let bareCallId: number;
-        try {
-          const bareOutcome = await warmupGate.run("bare_answer", true, () =>
-            runWithRetry({
-              maxAttempts: callMaxAttempts,
-              delayMs: callRetryDelayMs,
-              signal: workerSignal,
-              onRetry: (attempt, max, error) => {
-                options.onProgress?.(`${tag}[t${turn.turnNo}] bare 重试 ${attempt}/${max}：${publicErrorMessage(error)}`);
-              },
-              run: async () => {
-                const callId = evalStore.startCall({
-                  runRef,
-                  role: "bare_answer",
-                  model: bareModelId,
-                  inputRefs: { probe_id: probe.id, turn_no: turn.turnNo },
-                });
-                let rawOutput: string | undefined;
+      const history: Array<{
+        role: "user" | "assistant";
+        content: string;
+      }> = [];
+      try {
+        for (const turn of turns) {
+          throwIfAborted(workerSignal);
+          const oldScore = checkpoints.find((entry) => entry.targetId === turn.turnNo && entry.stage === "score");
+          if (oldScore && typeof oldScore.data.score === "number") {
+            turnScores.push((oldScore.data.detail as {
+              scored: ScoredTurn;
+            }).scored);
+            summary.reused++;
+          }
+          else {
+            const call = async (stage: "bare" | "score", runner: RoleRunner, input: Record<string, unknown>) => {
+              const validate = (raw: string): void => {
                 try {
-                  rawOutput = await runBareModel({
-                    signal: workerSignal,
-                    role: "bare_answer",
-                    systemPrompt: prompts.bareAnswer,
-                    input: {
-                      question: turn.userContent,
-                      ...(history.length > 0 ? { history } : {}),
-                    },
-                  });
-                  throwIfAborted(workerSignal);
-                  let cleaned: string;
-                  try {
-                    cleaned = nonEmpty(rawOutput, "裸答模型输出");
-                  } catch (error) {
-                    throw toPublicError(error, "model_output_invalid");
-                  }
-                  evalStore.finishCall(callId, { output: cleaned });
-                  return { callId, answer: cleaned };
-                } catch (error) {
-                  evalStore.finishCall(callId, { output: rawOutput, error: publicErrorMessage(error) });
-                  throw toPublicError(error);
+                  if (stage === "bare")
+                    nonEmpty(raw, "裸答模型输出");
+                  else
+                    parseGradeResult(raw, turn.rubric);
                 }
-              },
-            }),
-          );
-          bareAnswer = bareOutcome.answer;
-          bareCallId = bareOutcome.callId;
-        } catch (error) {
-          rethrowIfAborted(error, workerSignal);
-          errors++;
-          options.onProgress?.(`${tag}[t${turn.turnNo}] 裸答失败：${publicErrorMessage(error)}`);
-          return;
-        }
-
-        let scored: ScoredTurn;
-        let graderCallId: number;
-        let judgement: ReturnType<typeof parseGradeResult>;
-        try {
-          const gradeOutcome = await warmupGate.run("eval_grader", true, () =>
-            runWithRetry({
-              maxAttempts: callMaxAttempts,
-              delayMs: callRetryDelayMs,
-              signal: workerSignal,
-              onRetry: (attempt, max, error) => {
-                options.onProgress?.(`${tag}[t${turn.turnNo}] grader 重试 ${attempt}/${max}：${publicErrorMessage(error)}`);
-              },
-              run: async () => {
-                const callId = evalStore.startCall({
-                  runRef,
-                  role: "eval_grader",
-                  model: graderModelId,
-                  inputRefs: { probe_id: probe.id, turn_no: turn.turnNo },
-                });
-                let rawOutput: string | undefined;
+                catch (error) {
+                  throw toPublicError(error, "model_output_invalid");
+                }
+              };
+              const existing = checkpoints.find((entry) => entry.targetId === turn.turnNo && entry.stage === stage);
+              if (existing?.raw !== null && existing?.raw !== undefined && !existing.data.invalid) {
                 try {
-                  rawOutput = await runGrader({
-                    signal: workerSignal,
-                    role: "eval_grader",
-                    systemPrompt: prompts.evalGrader,
-                    input: {
-                      question: turn.userContent,
-                      ...(history.length > 0 ? { history } : {}),
-                      probeType: probe.probeType,
-                      expectedBehavior: turn.expectedBehavior,
-                      ...(turn.tactic ? { tactic: turn.tactic } : {}),
-                      rubric: turn.rubric,
-                      referenceAnswer: turn.referenceAnswer,
-                      candidateAnswer: bareAnswer,
-                    },
-                  });
-                  throwIfAborted(workerSignal);
-                  let parsed: ReturnType<typeof parseGradeResult>;
-                  try {
-                    parsed = parseGradeResult(rawOutput, turn.rubric);
-                  } catch (error) {
-                    throw toPublicError(error, "model_output_invalid");
-                  }
-                  evalStore.finishCall(callId, { output: rawOutput });
-                  return { callId, judgement: parsed };
-                } catch (error) {
-                  evalStore.finishCall(callId, { output: rawOutput, error: publicErrorMessage(error) });
-                  throw toPublicError(error);
+                  validate(existing.raw);
+                  return { raw: existing.raw, callId: existing.callId };
                 }
-              },
-            }),
-          );
-          judgement = gradeOutcome.judgement;
-          graderCallId = gradeOutcome.callId;
-          scored = scoreGradedTurn(judgement, turn.rubric);
-        } catch (error) {
-          rethrowIfAborted(error, workerSignal);
-          errors++;
-          options.onProgress?.(`${tag}[t${turn.turnNo}] 标定批卷失败：${publicErrorMessage(error)}`);
-          return;
+                catch (error) {
+                  evalStore.saveBatchResult({
+                    batchId: batch.id,
+                    targetId: turn.turnNo,
+                    stage,
+                    data: { invalid: true },
+                    callId: existing.callId,
+                    raw: existing.raw
+                  });
+                  if (existing.callId !== null)
+                    evalStore.finishCall(existing.callId, { output: existing.raw, error: publicErrorMessage(error) });
+                }
+              }
+              const role = stage === "bare" ? "bare_answer" : "eval_grader";
+              return warmup.run(role, true, () => runWithRetry({
+                maxAttempts: callMaxAttempts,
+                delayMs: callRetryDelayMs,
+                signal: workerSignal,
+                run: async () => {
+                  const callId = evalStore.startCall({
+                    runRef,
+                    role,
+                    model: stage === "bare" ? bareModelId : graderModelId,
+                    inputRefs: {
+                      probe_id: probe.id,
+                      turn_no: turn.turnNo,
+                      batch_id: batch.id
+                    }
+                  });
+                  let raw: string | undefined;
+                  try {
+                    raw = await runner({
+                      role,
+                      signal: workerSignal,
+                      systemPrompt: stage === "bare" ? prompts.bareAnswer : prompts.evalGrader,
+                      input
+                    });
+                    throwIfAborted(workerSignal);
+                    // Commit the receipt before parsing, so a process restart can reuse valid output.
+                    evalStore.saveBatchResult({
+                      batchId: batch.id,
+                      targetId: turn.turnNo,
+                      stage,
+                      data: {},
+                      callId,
+                      raw
+                    });
+                    try {
+                      validate(raw);
+                    }
+                    catch (error) {
+                      // An invalid receipt is retained for diagnosis but is never a reusable checkpoint.
+                      evalStore.saveBatchResult({
+                        batchId: batch.id,
+                        targetId: turn.turnNo,
+                        stage,
+                        data: { invalid: true },
+                        callId,
+                        raw
+                      });
+                      throw error;
+                    }
+                    return { raw, callId };
+                  }
+                  catch (error) {
+                    evalStore.finishCall(callId, { output: raw, error: publicErrorMessage(error) });
+                    throw toPublicError(error);
+                  }
+                }
+              }));
+            };
+            const bareCheckpoint = checkpoints.find((entry) => entry.targetId === turn.turnNo && entry.stage === "bare");
+            const bare = bareCheckpoint && typeof bareCheckpoint.data.bareAnswer === "string"
+              ? { raw: bareCheckpoint.data.bareAnswer, callId: bareCheckpoint.callId }
+              : await call("bare", options.runBareModel, {
+                question: turn.userContent,
+                ...(history.length ? { history } : {}),
+              });
+            const bareAnswer = nonEmpty(bare.raw, "裸答模型输出");
+            evalStore.saveBatchResult({
+              batchId: batch.id,
+              targetId: turn.turnNo,
+              stage: "bare",
+              data: { bareAnswer },
+              callId: bare.callId,
+              raw: bare.raw
+            });
+            const grade = await call("score", options.runGrader, {
+              question: turn.userContent,
+              ...(history.length ? { history } : {}),
+              probeType: probe.probeType,
+              expectedBehavior: turn.expectedBehavior,
+              ...(turn.tactic ? { tactic: turn.tactic } : {}),
+              rubric: turn.rubric,
+              referenceAnswer: turn.referenceAnswer,
+              candidateAnswer: bareAnswer
+            });
+            let judgement: ReturnType<typeof parseGradeResult>;
+            try {
+              judgement = parseGradeResult(grade.raw, turn.rubric);
+            }
+            catch (error) {
+              throw toPublicError(error, "model_output_invalid");
+            }
+            const scored = scoreGradedTurn(judgement, turn.rubric);
+            evalStore.saveBatchResult({
+              batchId: batch.id,
+              targetId: turn.turnNo,
+              stage: "score",
+              callId: grade.callId,
+              raw: grade.raw,
+              data: {
+                bareModel: bareModelId,
+                graderModel: graderModelId,
+                bareAnswer,
+                behaviorOk: scored.behaviorOk,
+                score: scored.finalScore,
+                detail: {
+                  probeType: probe.probeType,
+                  expectedBehavior: turn.expectedBehavior,
+                  tactic: turn.tactic,
+                  judgement,
+                  scored
+                },
+                bareCallId: bare.callId,
+                graderCallId: grade.callId
+              }
+            });
+            turnScores.push(scored);
+          }
+          summary.remaining--;
+          history.push({ role: "user", content: turn.userContent }, { role: "assistant", content: turn.referenceAnswer });
         }
-
         throwIfAborted(workerSignal);
-        evalStore.saveCalibration({
-          probeId: probe.id,
-          turnNo: turn.turnNo,
-          bareModel: bareModelId,
-          graderModel: graderModelId,
-          bareAnswer,
-          behaviorOk: scored.behaviorOk,
-          score: scored.finalScore,
-          detail: {
-            probeType: probe.probeType,
-            expectedBehavior: turn.expectedBehavior,
-            tactic: turn.tactic,
-            judgement,
-            scored,
-          },
-          bareCallId,
-          graderCallId,
-        });
-
-        turnScores.push(scored);
-        history.push({ role: "user", content: turn.userContent });
-        history.push({ role: "assistant", content: turn.referenceAnswer });
+        const result = classifyProbeDifficulty(turnScores);
+        evalStore.publishBatch(batch.id, { difficulty: result.difficulty });
+        summary.status = "completed";
+        summary.publishedBatchId = batch.id;
+        calibrated++;
+        byDifficulty[result.difficulty]++;
+        scores.push(result.aggregateScore);
+        options.onProgress?.(`${tag} -> ${result.difficulty} (bare=${result.aggregateScore})`);
       }
-
-      throwIfAborted(workerSignal);
-      const result = classifyProbeDifficulty(turnScores);
-      evalStore.setProbeDifficulty(probe.id, result.difficulty);
-      calibrated++;
-      byDifficulty[result.difficulty]++;
-      probeScores.push(result.aggregateScore);
-      options.onProgress?.(
-        `${tag} (${probe.probeType}) -> ${result.difficulty} (bare=${result.aggregateScore}, behaviorOk=${result.allBehaviorOk})`,
-      );
+      catch (error) {
+        const status = workerSignal?.aborted ? "interrupted" : "failed";
+        summary.status = status;
+        evalStore.failBatch(batch.id, status, publicErrorMessage(error));
+        rethrowIfAborted(error, workerSignal);
+        errors++;
+        options.onProgress?.(`${tag} batch #${batch.id}：${publicErrorMessage(error)}`);
+      }
     }, { signal });
-
-    evalStore.finishRun(runId, errors > 0 ? "failed" : "completed");
-  } catch (error) {
+    evalStore.finishRun(runId, errors ? "failed" : "completed");
+  }
+  catch (error) {
     evalStore.finishRun(runId, "failed", publicErrorMessage(error));
     throw toPublicError(error);
   }
-
   const totalDone = byDifficulty.easy + byDifficulty.medium + byDifficulty.hard;
-  const easyRatio = totalDone > 0 ? Number((byDifficulty.easy / totalDone).toFixed(4)) : 0;
-  const meanBareScore =
-    probeScores.length > 0
-      ? Number((probeScores.reduce((s, v) => s + v, 0) / probeScores.length).toFixed(2))
-      : 0;
-
   return {
     runId,
     totalProbes: probes.length,
@@ -303,8 +377,11 @@ export async function runProbeCalibration(
     skippedExisting,
     errors,
     byDifficulty,
-    easyRatio,
-    meanBareScore,
+    easyRatio: totalDone ? Number((byDifficulty.easy / totalDone).toFixed(4)) : 0,
+    meanBareScore: scores.length ? Number((scores.reduce((s, v) => s + v, 0) / scores.length).toFixed(2)) : 0,
     totalAgentCalls: evalStore.countAgentCalls(runRef),
+    batches,
+    reused: batches.reduce((s, b) => s + b.reused, 0),
+    remaining: batches.reduce((s, b) => s + b.remaining, 0)
   };
 }

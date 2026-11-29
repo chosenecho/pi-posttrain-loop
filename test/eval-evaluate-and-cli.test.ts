@@ -143,13 +143,14 @@ test("evaluate workflow supports gold/self history modes, same-model guard, repo
       store.close();
     }
 
-    // Evaluate baseline candidate (weak)
+    // Compare candidates under the same history mode; the guard run below also exercises default gold.
     const baseOut = join(dir, "base.md");
     const baseRes = await evaluateEvalCandidateWorkflow({
       evalDbPath: evalDb,
       suiteName: "suite-v1",
       candidate: "base",
       modelId: "qwen-base",
+      historyMode: "self",
       graderModel: "judge-model",
       noSystemPrompt: true,
       outPath: baseOut,
@@ -219,6 +220,7 @@ test("evaluate workflow supports gold/self history modes, same-model guard, repo
         candidateFactory: (spec) => bindCandidate(spec, async () => "回答"),
         callMaxAttempts: 1,
       });
+      assert.equal(sameRun.historyMode, "gold");
       await assert.rejects(
         gradeEvalRun({
           evalStore: store2,
