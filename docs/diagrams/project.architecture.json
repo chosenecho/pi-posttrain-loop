@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "pi-posttrain-loop · 核心组件与数据边界",
+    "locale": "zh-CN",
+    "output": "docs/diagrams/project-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/chosenecho/pi-posttrain-loop.git",
+      "revision": "9899505d8365bc5ce3957665a28af9a63526b9d0"
+    }
+  },
+  "layout": { "mode": "auto" },
+  "components": [
+    {
+      "id": "cli", "type": "frontend", "label": "统一 CLI", "sublabel": "npm run dm",
+      "sources": [{ "path": "src/cli/index.ts", "line": 50, "end_line": 74 }]
+    },
+    {
+      "id": "synth", "type": "backend", "label": "问答合成 synth", "sublabel": "出题 · 质检返工 · 追问",
+      "href": "synth-sequence.html",
+      "sources": [
+        { "path": "src/synth/workflows.ts", "line": 152, "end_line": 203 },
+        { "path": "src/synth/workflows.ts", "line": 236, "end_line": 278 },
+        { "path": "src/synth/tool-runner.ts", "line": 16, "end_line": 60 }
+      ]
+    },
+    {
+      "id": "cot", "type": "backend", "label": "脱稿补写 reasoning", "sublabel": "Writer · 工程检查 · Judge",
+      "href": "cot-sequence.html",
+      "sources": [
+        { "path": "src/reasoning/workflows.ts", "line": 270, "end_line": 402 },
+        { "path": "src/reasoning/store.ts", "line": 513, "end_line": 601 },
+        { "path": "src/reasoning/workflows.ts", "line": 93, "end_line": 159 }
+      ]
+    },
+    {
+      "id": "eval", "type": "backend", "label": "隔离评测 eval", "sublabel": "造卷 · 标定 · 冻结 · 盲测",
+      "drilldowns": [
+        { "href": "eval-build-sequence.html", "label": "造卷、标定与冻结", "diagram_type": "sequence" },
+        { "href": "eval-run-sequence.html", "label": "候选盲测与批卷", "diagram_type": "sequence" }
+      ],
+      "sources": [
+        { "path": "src/eval/workflows.ts", "line": 151, "end_line": 241 },
+        { "path": "src/eval/workflows.ts", "line": 245, "end_line": 317 },
+        { "path": "src/eval/source-import.ts", "line": 43, "end_line": 184 }
+      ]
+    },
+    {
+      "id": "main", "type": "database", "label": "主库 SQLite", "sublabel": "data-maker.sqlite",
+      "explanation": "synth 与 reasoning 写入同一物理文件，各自通过 store facade 和 TaskSession 取得单库写所有权。video_splits 固定视频级 train/test/dpo 归属；主库保存问答、过程审计及 reasoning 记录。",
+      "sources": [
+        { "path": "src/synth/store/index.ts", "line": 77, "end_line": 125 },
+        { "path": "src/reasoning/store.ts", "line": 195, "end_line": 224 },
+        { "path": "src/shared/task-store.ts", "line": 57, "end_line": 111 }
+      ]
+    },
+    {
+      "id": "evaldb", "type": "database", "label": "独立评测库", "sublabel": "eval.sqlite · Schema v4",
+      "sources": [
+        { "path": "src/eval/store/index.ts", "line": 44, "end_line": 95 },
+        { "path": "src/eval/workflows.ts", "line": 151, "end_line": 178 },
+        { "path": "src/eval/store/build-plan-schema.ts", "line": 3, "end_line": 68 }
+      ]
+    },
+    {
+      "id": "pi", "type": "backend", "label": "共享 Pi 运行时", "sublabel": "独立 Agent · 取消 · 工具审计",
+      "explanation": "shared 是业务域依赖的通用底座。普通角色调用与带工具回答调用分别创建新 Agent；可选 web_search 经 Magpie CLI 执行，todo/question/questionnaire 按 profile 装配。取消后等待 Agent 和工具收尾。",
+      "sources": [
+        { "path": "src/shared/pi-runner.ts", "line": 113, "end_line": 205 },
+        { "path": "src/shared/pi-runner.ts", "line": 317, "end_line": 449 },
+        { "path": "src/shared/web-search.ts", "line": 27, "end_line": 43 }
+      ]
+    },
+    {
+      "id": "provider", "type": "cloud", "label": "角色模型接口", "sublabel": "OpenAI 兼容 · 按角色配置",
+      "sources": [{ "path": "src/shared/pi-runner.ts", "line": 113, "end_line": 168 }]
+    },
+    {
+      "id": "candidate", "type": "cloud", "label": "被测候选模型", "sublabel": "独立 HTTP 客户端 · 无原稿",
+      "sources": [
+        { "path": "src/eval/candidate-client.ts", "line": 80, "end_line": 90 },
+        { "path": "src/eval/candidate-client.ts", "line": 205, "end_line": 240 }
+      ]
+    },
+    {
+      "id": "corpus", "type": "external", "label": "清洗后文稿", "sublabel": "视频目录 / 材料分块",
+      "sources": [
+        { "path": "src/synth/workflows.ts", "line": 170, "end_line": 203 },
+        { "path": "src/eval/source-import.ts", "line": 81, "end_line": 123 }
+      ]
+    },
+    {
+      "id": "exports", "type": "database", "label": "文件产物", "sublabel": "训练 JSONL / 评测集 / 报告",
+      "sources": [
+        { "path": "src/synth/workflows.ts", "line": 702, "end_line": 765 },
+        { "path": "src/reasoning/workflows.ts", "line": 120, "end_line": 157 },
+        { "path": "src/eval/workflows.ts", "line": 303, "end_line": 317 }
+      ]
+    }
+  ],
+  "connections": [
+    { "id": "dispatch-synth", "from": "cli", "to": "synth", "label": "synth" },
+    { "id": "dispatch-cot", "from": "cli", "to": "cot", "label": "cot" },
+    { "id": "dispatch-eval", "from": "cli", "to": "eval", "label": "eval" },
+    { "id": "read-corpus", "from": "corpus", "to": "synth", "label": "扫描材料" },
+    { "id": "eval-corpus", "from": "corpus", "to": "eval", "label": "可选目录来源" },
+    { "id": "synth-main", "from": "synth", "to": "main", "label": "分区 / 问答 / 审计", "variant": "emphasis" },
+    { "id": "cot-main", "from": "cot", "to": "main", "label": "读已通过轮 / 写补链" },
+    { "id": "eval-main", "from": "eval", "to": "main", "label": "只读 test / 防泄漏", "variant": "security" },
+    { "id": "eval-store", "from": "eval", "to": "evaldb", "label": "计划 / 套卷 / 成绩", "variant": "emphasis" },
+    { "id": "synth-pi", "from": "synth", "to": "pi", "label": "合成角色" },
+    { "id": "cot-pi", "from": "cot", "to": "pi", "label": "补写与盲审" },
+    { "id": "eval-pi", "from": "eval", "to": "pi", "label": "造题 / 核验 / 批卷" },
+    { "id": "pi-model", "from": "pi", "to": "provider", "label": "流式请求" },
+    { "id": "eval-candidate", "from": "eval", "to": "candidate", "label": "脱稿盲测" },
+    { "id": "synth-output", "from": "synth", "to": "exports", "label": "SFT 导出" },
+    { "id": "cot-output", "from": "cot", "to": "exports", "label": "CoT 导出" },
+    { "id": "eval-output", "from": "eval", "to": "exports", "label": "套卷 / 报告" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "阅读方式", "items": ["这是组件与 I/O 总览；箭头标签说明调用、读取或写入。各领域节点可进入对应时序图。", "CLI 与业务模块运行在 Node.js 进程中；模型服务地址可配置，图中不假定机器部署位置。"] },
+    { "dot": "emerald", "title": "持久化与隔离", "items": ["synth / cot 共用主库单写所有权；eval 在另一个物理 SQLite 文件中持有自己的写所有权。", "评测来源可为主库材料快照，或经主库 test 分区校验后的文稿目录；冻结时再次检查分区及训练集相似度。"] },
+    { "dot": "violet", "title": "模型与输出边界", "items": ["CoT writer / judge 不接收原稿；候选模型只接收问题、系统提示词和所选历史。", "Pi 负责生成与评审角色，candidate-client 直接请求候选模型。JSONL 交给外部训练器；本项目未内置模型训练。", "工具装配、细分表结构、数据清洗及发布脚本在此作为领域内部或外围能力，未逐项展开。"] }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "506e288f-af73-44e8-beed-4684658d2443",
+  "status": "current",
+  "command": "deliver",
+  "type": "sequence",
+  "input": "C:\\WorkSpace\\project\\pi-posttrain-loop\\.agents\\worktrees\\dsh-e58e5933-0f4b\\docs\\diagrams\\eval-build.sequence.json",
+  "output": "C:\\WorkSpace\\project\\pi-posttrain-loop\\.agents\\worktrees\\dsh-e58e5933-0f4b\\docs\\diagrams\\eval-build-sequence.html",
+  "specification": {
+    "sha256": "17ee39950cb3c844bd3fa1bc80fde39341bd9a78bed92936a0a68c250c531805",
+    "bytes": 6821
+  },
+  "artifact": {
+    "sha256": "86c311a4a097ccc789585a884671c4ca36f698db6973a16f88bae61e91a82ad2",
+    "bytes": 937786
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "synth run · 出题与多轮问答质检",
+    "locale": "zh-CN",
+    "output": "docs/diagrams/synth-sequence.html",
+    "parentHref": "project-architecture.html",
+    "quality_profile": "showcase",
+    "repository": { "url": "https://github.com/chosenecho/pi-posttrain-loop.git", "revision": "9899505d8365bc5ce3957665a28af9a63526b9d0" }
+  },
+  "participants": [
+    {
+      "id": "flow", "type": "backend", "label": "合成编排", "sublabel": "workflow / dialogue-loop",
+      "sources": [
+        { "path": "src/synth/workflows.ts", "line": 152, "end_line": 262 },
+        { "path": "src/synth/dialogue-loop.ts", "line": 201, "end_line": 248 },
+        { "path": "src/synth/dialogue-loop.ts", "line": 348, "end_line": 487 }
+      ]
+    },
+    {
+      "id": "db", "type": "database", "label": "主库与 Store", "sublabel": "单库写所有权",
+      "sources": [
+        { "path": "src/synth/store/index.ts", "line": 85, "end_line": 125 },
+        { "path": "src/synth/store/run-repo.ts", "line": 236, "end_line": 292 },
+        { "path": "src/synth/question-store.ts", "line": 254, "end_line": 276 }
+      ]
+    },
+    {
+      "id": "question", "type": "backend", "label": "Question Agent", "sublabel": "Pi + save_questions",
+      "sources": [{ "path": "src/synth/corpus-questions.ts", "line": 126, "end_line": 208 }]
+    },
+    {
+      "id": "answer", "type": "backend", "label": "Answer Agent", "sublabel": "Pi / 可选工具循环",
+      "sources": [
+        { "path": "src/synth/dialogue-loop.ts", "line": 243, "end_line": 348 },
+        { "path": "src/synth/tool-runner.ts", "line": 22, "end_line": 55 }
+      ]
+    },
+    {
+      "id": "judge", "type": "backend", "label": "Judge Agent", "sublabel": "独立质检 Skill",
+      "sources": [{ "path": "src/synth/dialogue-loop.ts", "line": 348, "end_line": 435 }]
+    },
+    {
+      "id": "followup", "type": "backend", "label": "Followup Agent", "sublabel": "追问或提前收束",
+      "sources": [{ "path": "src/synth/dialogue-loop.ts", "line": 439, "end_line": 487 }]
+    }
+  ],
+  "messages": [
+    { "id": "open", "from": "flow", "to": "db", "y": 160, "label": "计划解析后取得写所有权", "note": "扫描语料并持久化视频分区；synth 禁止 test。" },
+    { "id": "generate", "from": "flow", "to": "question", "y": 235, "label": "文稿分块 + profile + 题量上限", "variant": "emphasis" },
+    { "id": "save", "from": "question", "to": "db", "y": 275, "label": "save_questions 工具事务入库" },
+    { "id": "receipt", "from": "db", "to": "question", "y": 315, "label": "保存回执", "variant": "return" },
+    { "id": "saved", "from": "question", "to": "flow", "y": 355, "label": "保存回执（数量与 video_id）", "variant": "return" },
+    { "id": "query-ids", "from": "flow", "to": "db", "y": 395, "label": "查询本 material / run 的新增问题 ID" },
+    { "id": "questions", "from": "db", "to": "flow", "y": 435, "label": "本批新增问题 ID", "variant": "return" },
+    { "id": "start", "from": "flow", "to": "db", "y": 475, "label": "建立 run / item / turn / attempt" },
+    { "id": "draft", "from": "flow", "to": "answer", "y": 515, "label": "material + history + question", "variant": "emphasis", "note": "返工另带最新草稿与反馈；隐藏 taskSpec 不进入回答输入。" },
+    { "id": "draft-return", "from": "answer", "to": "flow", "y": 595, "label": "answer + 可选工具轨迹", "variant": "return" },
+    { "id": "review", "from": "flow", "to": "judge", "y": 635, "label": "原稿 + 问答 + 工具输入输出" },
+    { "id": "decision", "from": "judge", "to": "flow", "y": 675, "label": "pass / revise / drop + 反馈", "variant": "return" },
+    { "id": "persist-review", "from": "flow", "to": "db", "y": 715, "label": "原子保存判决、尝试与 turn 状态", "note": "末轮 pass 在此事务内生成完整 result，然后才决定返工或退出。" },
+    { "id": "rewrite", "from": "flow", "to": "answer", "y": 795, "label": "[revise 且有预算] 重答后再质检", "note": "drop 或耗尽终止整题；调用异常记 error。" },
+    { "id": "next", "from": "flow", "to": "followup", "y": 875, "label": "[pass 且未达轮数上限] material + history" },
+    { "id": "followup-result", "from": "followup", "to": "flow", "y": 920, "label": "stop 或下一轮 user 问题", "variant": "return", "note": "继续时返回 Answer → Judge；history 只累积已通过轮。" },
+    { "id": "finalize", "from": "flow", "to": "db", "y": 1000, "label": "[followup stop] 提前完成并保存 result", "variant": "emphasis" },
+    { "id": "close", "from": "flow", "to": "db", "y": 1045, "label": "工作收尾后释放所有权并关闭" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "顺序与循环", "items": ["图按一个问题展开；不同问题可并发，每题内轮次与质量返工串行。条件箭头不是无条件执行。", "Question Agent 提供保存回执，编排层再向 Store 查询本批新增 ID；includeUnjudged 可额外合并历史待质检问题。"] },
+    { "dot": "emerald", "title": "接受条件", "items": ["每一轮通过后才进入 history；达到轮数上限或 Followup 提前 stop 时完成 result。后续轮 drop / exhausted / error 的题不产生完整 result。", "可选批次导出在 workflow 内投影本次结果；train 导出先核对 eval 视频集合，再写 JSONL。"] },
+    { "dot": "violet", "title": "两类预算", "items": ["maxAttempts 限制质量返工；callMaxAttempts 限制单次模型调用与解析重试，两者独立。", "所有 Agent 调用经共享 Pi 运行时；工具策略按 profile 装配，不把隐藏用户画像发给回答模型。"] }
+  ]
+}

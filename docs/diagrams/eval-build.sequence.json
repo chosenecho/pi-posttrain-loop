@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "eval make · 隔离造题、标定与冻结",
+    "locale": "zh-CN",
+    "output": "docs/diagrams/eval-build-sequence.html",
+    "parentHref": "project-architecture.html",
+    "quality_profile": "showcase",
+    "repository": { "url": "https://github.com/chosenecho/pi-posttrain-loop.git", "revision": "9899505d8365bc5ce3957665a28af9a63526b9d0" }
+  },
+  "participants": [
+    {
+      "id": "flow", "type": "backend", "label": "Make 编排", "sublabel": "workflow / probe-loop",
+      "sources": [
+        { "path": "src/eval/workflows.ts", "line": 196, "end_line": 242 },
+        { "path": "src/eval/probe-loop.ts", "line": 124, "end_line": 155 },
+        { "path": "src/eval/probe-loop.ts", "line": 190, "end_line": 268 }
+      ]
+    },
+    {
+      "id": "main", "type": "database", "label": "主库只读快照", "sublabel": "分区 / 材料 / train 问题",
+      "sources": [
+        { "path": "src/eval/source-import.ts", "line": 52, "end_line": 89 },
+        { "path": "src/eval/source-import.ts", "line": 147, "end_line": 193 },
+        { "path": "src/eval/source-import.ts", "line": 216, "end_line": 244 }
+      ]
+    },
+    {
+      "id": "db", "type": "database", "label": "评测库与 Store", "sublabel": "plans / slots / checkpoints",
+      "sources": [
+        { "path": "src/eval/store/source-repo.ts", "line": 47, "end_line": 81 },
+        { "path": "src/eval/store/index.ts", "line": 265, "end_line": 292 },
+        { "path": "src/eval/store/build-plan-repo.ts", "line": 52, "end_line": 94 }
+      ]
+    },
+    {
+      "id": "roles", "type": "backend", "label": "造题角色 · Pi", "sublabel": "独立调用 / 共用 runRole",
+      "sources": [
+        { "path": "src/eval/probe-loop.ts", "line": 124, "end_line": 155 },
+        { "path": "src/eval/probe-loop.ts", "line": 190, "end_line": 268 },
+        { "path": "src/shared/pi-runner.ts", "line": 145, "end_line": 174 }
+      ]
+    },
+    {
+      "id": "cal", "type": "backend", "label": "难度标定", "sublabel": "bare + grader · Pi",
+      "sources": [
+        { "path": "src/eval/calibrate.ts", "line": 124, "end_line": 171 },
+        { "path": "src/eval/calibrate.ts", "line": 209, "end_line": 280 },
+        { "path": "src/eval/workflows.ts", "line": 245, "end_line": 292 }
+      ]
+    },
+    {
+      "id": "freeze", "type": "security", "label": "套卷冻结", "sublabel": "守卫 / manifest / SHA",
+      "sources": [
+        { "path": "src/eval/suite-freeze.ts", "line": 209, "end_line": 249 },
+        { "path": "src/eval/suite-freeze.ts", "line": 297, "end_line": 357 },
+        { "path": "src/eval/suite-freeze.ts", "line": 359, "end_line": 407 }
+      ]
+    }
+  ],
+  "messages": [
+    { "id": "guard", "from": "flow", "to": "main", "y": 160, "label": "主库 / 评测库文件隔离后读取 test 快照", "variant": "security" },
+    { "id": "sources", "from": "main", "to": "flow", "y": 205, "label": "分区归属 + 材料内容 / SHA", "variant": "return", "note": "可选改从文稿目录取内容；仍用主库 test 分区校验。" },
+    { "id": "import", "from": "flow", "to": "db", "y": 285, "label": "幂等保存 test source_materials" },
+    { "id": "plan", "from": "flow", "to": "db", "y": 330, "label": "恢复最新计划 / origin 计划或创建 generation" },
+    { "id": "writer", "from": "flow", "to": "roles", "y": 375, "label": "[缺少完整批次] writer(draft)" },
+    { "id": "drafts", "from": "roles", "to": "flow", "y": 420, "label": "完整候选题批次", "variant": "return" },
+    { "id": "batch", "from": "flow", "to": "db", "y": 465, "label": "整批提交计划 / probes / 初始 slots", "variant": "emphasis" },
+    { "id": "critic", "from": "flow", "to": "roles", "y": 510, "label": "[checkpoint=critic/revision] 审题与有限返工", "note": "accept 进入参考作答；revise 有限返工；reject / 耗尽记 rejected。" },
+    { "id": "solve", "from": "flow", "to": "roles", "y": 590, "label": "[checkpoint 指向阶段] reference / verifier / adversary", "note": "pass 提交本轮；未达目标轮数则 adversary 追问，再作答与核验。" },
+    { "id": "checks", "from": "roles", "to": "flow", "y": 670, "label": "阶段结果 / 答案 / 判决 / rubric", "variant": "return" },
+    { "id": "checkpoint", "from": "flow", "to": "db", "y": 715, "label": "原子提交轮次、预算与下一 checkpoint", "note": "续跑从保存的 stage 继续；错误标 retryable，终态与完整调用输出可复用。" },
+    { "id": "calibrate", "from": "flow", "to": "cal", "y": 795, "label": "[构建完整或允许部分] accepted 待标定题", "variant": "emphasis", "note": "默认 partial 退出 1 并跳过标定和冻结；recalibrate 才纳入已标定题。" },
+    { "id": "difficulty", "from": "cal", "to": "db", "y": 875, "label": "保存逐轮裸答评分，再更新 difficulty", "note": "bare 只见问题与参考历史；grader 另见 reference / rubric。" },
+    { "id": "freeze", "from": "flow", "to": "freeze", "y": 955, "label": "[未指定 no-freeze] 检查状态 / 难度 / 完整轮次", "variant": "security" },
+    { "id": "recheck", "from": "freeze", "to": "main", "y": 1000, "label": "复核 test / 内容 SHA，审计 train 题相似度", "note": "相似度超阈值只有启用 fail-on-train-sim 才因此中止。" },
+    { "id": "persist-suite", "from": "freeze", "to": "db", "y": 1080, "label": "保存不可变 suite_versions / suite_items / SHA", "variant": "emphasis" },
+    { "id": "result", "from": "freeze", "to": "flow", "y": 1125, "label": "套卷摘要；可选 JSONL / manifest 在事务后写出", "variant": "return" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "角色与执行位置", "items": ["writer / critic / reference / verifier / adversary 是编排器调用的五种角色；各次调用新建 Pi Agent，不代表五个独立常驻服务。", "verifier drop 或答案预算耗尽记 dropped；末轮通过才 accepted。图中压缩重复阶段，条件决定实际下一步。"] },
+    { "dot": "emerald", "title": "恢复与物理隔离", "items": ["默认接续最新 generation；resume-build 沿用保存的模型与完整提示词 / Skill 规格；rebuild 新建 generation。", "主库仅以短只读快照提供数据。评测库负责计划、题目、逐轮检查点与冻结套卷，两个库之间没有原子事务。"] },
+    { "dot": "violet", "title": "冻结资格", "items": ["默认拦截活动造题 / 标定、未完成计划、未标定题及不完整轮次；按 easy 比例上限筛选入卷题目，筛选为空时停止冻结。显式允许选项按各自作用放宽检查。", "同名同内容的套卷幂等复用，同名不同内容报错；suite 与条目通过数据库触发器保持不可变。"] }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "7e3dc399-b89c-4fc0-af60-50cc19e04b06",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "C:\\WorkSpace\\project\\pi-posttrain-loop\\.agents\\worktrees\\dsh-e58e5933-0f4b\\docs\\diagrams\\project.architecture.json",
+  "output": "C:\\WorkSpace\\project\\pi-posttrain-loop\\.agents\\worktrees\\dsh-e58e5933-0f4b\\docs\\diagrams\\project-architecture.html",
+  "specification": {
+    "sha256": "3dad45cdc5aa00ea6fc579ac19e65b3995118a0a6611150f57a85c4c5f1ca305",
+    "bytes": 7686
+  },
+  "artifact": {
+    "sha256": "7ad34bf8d8e5023208555301a91d8759495c44e8eb1a1e44ae3134d252e46309",
+    "bytes": 962900
+  }
+}
