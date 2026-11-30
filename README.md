@@ -254,6 +254,7 @@ Python wrapper 优先使用 `PYTHON` 指定的解释器，否则依次探测 `py
   - [ADR 0004](docs/adr/0004-physically-isolated-eval-database-and-skills.md)：独立评测库 `data/eval.sqlite` 与训练侧双向物理隔离。
 - **架构与设计规范**
   - [当前模块架构](docs/architecture.md)：领域边界、写会话与取消生命周期、执行规格、profile 默认值和测试入口。
+  - [架构图与关键时序图](docs/diagrams/README.md)：组件总览、synth、CoT、评测造卷和盲测；附 JSON 源稿、HTML / SVG 与重建命令。
   - [SQLite 统一存储设计（docs/sqlite-design.md）](docs/sqlite-design.md)：主库、CoT、工具审计与协调表，触发器、owner 恢复和 JSONL 导出规范。
   - [测试集与评测流水线设计（docs/test-and-eval-pipeline.md）](docs/test-and-eval-pipeline.md)：`train` / `test` / `dpo` 持久化三分区规则（旧主库 `test-v1` 链路已归档退役）。
   - [独立评测库设计（docs/eval-probe-pipeline.md）](docs/eval-probe-pipeline.md)：完整造题计划与 slots、执行关联、显式迁移、legacy 只读和不可变候选评测规格。

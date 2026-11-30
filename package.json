@@ -8,6 +8,7 @@
   "engines": { "node": ">=22.19.0" },
   "scripts": {
     "dm": "node --env-file-if-exists=.env --import tsx src/cli/index.ts",
+    "docs:diagrams": "node scripts/render-architecture.mjs",
     "verify:publication": "node --import tsx scripts/verify-output-publication.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts",

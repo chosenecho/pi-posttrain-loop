@@ -4,6 +4,10 @@
 
 运行基线为 TypeScript ESM、Node.js `>=22.19.0`、`node:sqlite` 与 Pi SDK `1.6.0`。研究文档中的 Pi `1.7.0` 工具 Schema 属于外部参考，不代表本项目依赖已升级。
 
+可视化入口见[架构图与关键时序图](diagrams/README.md)：[组件总览](diagrams/project-architecture.html)、[合成](diagrams/synth-sequence.html)、[CoT 补写](diagrams/cot-sequence.html)、[评测造卷](diagrams/eval-build-sequence.html)与[候选盲测](diagrams/eval-run-sequence.html)。文档图片、可编辑源稿和重建流程集中维护在该目录。
+
+![核心组件与数据边界](diagrams/project-architecture.svg)
+
 ## 1. 模块职责与依赖方向
 
 | 模块 | 拥有的职责 | 对外边界 |

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "3de27911-7a7a-45a7-8623-27ca571005fe",
+  "status": "current",
+  "command": "deliver",
+  "type": "sequence",
+  "input": "C:\\WorkSpace\\project\\pi-posttrain-loop\\.agents\\worktrees\\dsh-e58e5933-0f4b\\docs\\diagrams\\cot.sequence.json",
+  "output": "C:\\WorkSpace\\project\\pi-posttrain-loop\\.agents\\worktrees\\dsh-e58e5933-0f4b\\docs\\diagrams\\cot-sequence.html",
+  "specification": {
+    "sha256": "ef3155ce4c4993087d1d9b5654aea2b2c483f31036713c4097868ebddd3feb58",
+    "bytes": 8583
+  },
+  "artifact": {
+    "sha256": "19c85e21fe268ffd11a8a6acb8d66cf1530f9df25b4815f29ed0187c23324b57",
+    "bytes": 944578
+  }
+}
