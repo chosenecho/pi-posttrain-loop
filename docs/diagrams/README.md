@@ -2,7 +2,7 @@
 
 这里长期维护 `pi-posttrain-loop` 的组件总览和四条核心时序。先看[架构总览](project-architecture.html)，再进入对应流水线；代码职责与运行契约见[模块架构文档](../architecture.md)。
 
-本轮核对基线为源码提交 [`9899505d8365bc5ce3957665a28af9a63526b9d0`](https://github.com/chosenecho/pi-posttrain-loop/tree/9899505d8365bc5ce3957665a28af9a63526b9d0)，核对日期为 2026-11-30。图内源码链接固定到该提交，后续修改须重新核实受影响链路。
+本轮核对基线为源码提交 [`4c92ca03c4570b98b33b341c1a433b7ac1d47c08`](https://github.com/chosenecho/pi-posttrain-loop/tree/4c92ca03c4570b98b33b341c1a433b7ac1d47c08)，核对日期为 2026-11-30。图内源码链接固定到该提交，后续修改须重新核实受影响链路。
 
 ## 阅读入口
 
@@ -16,7 +16,7 @@
 
 ![核心组件与数据边界](project-architecture.svg)
 
-HTML 可直接用浏览器打开，支持明暗主题、缩放、节点源码引用及关联时序图。代码托管平台通常只显示 HTML 源码；在仓库页面阅读时使用 SVG。HTML 与其同目录的 delivery receipt 一起保留。
+HTML 可直接用浏览器打开，支持明暗主题、缩放、节点源码引用及关联时序图。代码托管平台通常只显示 HTML 源码；在仓库页面阅读时使用 SVG。HTML 与其同目录的 delivery receipt 一起保留。仓库属性固定本目录为 LF 换行，以保留源稿和产物的字节摘要；HTML / SVG 标为生成文件，其模板空白由 Archify 管理。
 
 ## 图中必须保持的边界
 
@@ -25,6 +25,8 @@ HTML 可直接用浏览器打开，支持明暗主题、缩放、节点源码引
 - 生成、核验、补写、标定和批卷角色通过共享 Pi 运行时调用；每次角色调用创建新 Agent。候选模型走独立 HTTP 客户端。
 - CoT writer / judge 不接收 material / transcript；候选模型不接收原文或当前轮参考答案。两者仍可接收各自允许的历史与上下文，不能据此推断答案或工具输出中没有来源信息。
 - `completed` 表示工作池结束；CoT trace、评测 prediction 仍可能包含局部错误。训练导出只选通过记录，审阅稿可包含失败记录。
+- Schema v5 的标定 / 批卷固定 batch spec 与输入，保存逐项回执；只有完整批次才切换发布指针，失败保留旧完整结果。成对报告按共同完整题集计算差值。
+- 正式训练导出先检查输出路径、train / rubric-ready 来源与评测隔离，再暂存数据并最后发布 manifest。多个 rename 不组成事务；消费者须核验全部成员摘要。独立审阅稿不自动加入训练发布集合。
 
 总览展示组件调用与 I/O，不表示机器部署。时序图按一题或一轮展开，条件箭头只在标签中的条件成立时执行；重复阶段压缩展示，实际预算和持久状态以源码为准。
 
@@ -54,7 +56,7 @@ npm run docs:diagrams -- --archify /absolute/path/to/archify/bin/archify.mjs
 
 `--only` 支持 `architecture`、`synth`、`cot`、`eval-build`、`eval-run`。已有完整产物后可局部重建；首次生成应执行全部图，以使总览与子图链接都存在。
 
-每张图执行完整 `finalize`：验证 JSON 和固定提交的源码范围、交付 HTML、严格检查、浏览器检查。四项全部通过后才导出 SVG。所有图串行构建，因为同目录交付共用锁；请勿对这个输出目录同时启动两次重建。
+每张图执行完整 `finalize`：验证 JSON 和固定提交的源码范围、交付 HTML、严格检查、浏览器检查。四项全部通过后才将 SVG 导出到本次证据目录，导出成功再替换文档图片，支持重复重建。所有图串行构建，因为同目录交付共用锁；请勿对这个输出目录同时启动两次重建。
 
 每次执行在已忽略的 `.archify/docs-diagrams/<时间戳>-<PID>/` 下保存新验收证据，不覆盖旧截图。`--visual` 生成截图，不代替人工审图。脚本不调用业务模型、不改源码引用和版本 pin，也不提交 Git。
 

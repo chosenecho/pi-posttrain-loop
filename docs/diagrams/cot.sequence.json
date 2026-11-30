@@ -2,28 +2,28 @@
   "schema_version": 1,
   "diagram_type": "sequence",
   "meta": {
-    "title": "cot backfill · 脱稿补写与导出",
+    "title": "cot backfill · 脱稿补写与训练发布",
     "locale": "zh-CN",
     "output": "docs/diagrams/cot-sequence.html",
     "parentHref": "project-architecture.html",
     "quality_profile": "showcase",
-    "repository": { "url": "https://github.com/chosenecho/pi-posttrain-loop.git", "revision": "9899505d8365bc5ce3957665a28af9a63526b9d0" }
+    "repository": { "url": "https://github.com/chosenecho/pi-posttrain-loop.git", "revision": "4c92ca03c4570b98b33b341c1a433b7ac1d47c08" }
   },
   "participants": [
     {
       "id": "flow", "type": "backend", "label": "CoT 编排", "sublabel": "workflow / engine",
       "sources": [
-        { "path": "src/reasoning/workflows.ts", "line": 278, "end_line": 348 },
-        { "path": "src/reasoning/engine.ts", "line": 353, "end_line": 428 },
-        { "path": "src/reasoning/engine.ts", "line": 431, "end_line": 550 }
+        { "path": "src/reasoning/workflows.ts", "line": 294, "end_line": 409 },
+        { "path": "src/reasoning/engine.ts", "line": 353, "end_line": 550 },
+        { "path": "src/reasoning/workflows.ts", "line": 422, "end_line": 452 }
       ]
     },
     {
-      "id": "db", "type": "database", "label": "主库与 Store", "sublabel": "results / reasoning_traces",
+      "id": "db", "type": "database", "label": "主库与 Store", "sublabel": "问答 / 推理审计",
       "sources": [
-        { "path": "src/reasoning/store.ts", "line": 195, "end_line": 228 },
-        { "path": "src/reasoning/store.ts", "line": 513, "end_line": 585 },
-        { "path": "src/reasoning/store.ts", "line": 451, "end_line": 491 }
+        { "path": "src/reasoning/store.ts", "line": 196, "end_line": 229 },
+        { "path": "src/reasoning/store.ts", "line": 452, "end_line": 660 },
+        { "path": "src/reasoning/store.ts", "line": 664, "end_line": 746 }
       ]
     },
     {
@@ -31,7 +31,7 @@
       "sources": [{ "path": "src/reasoning/engine.ts", "line": 378, "end_line": 408 }]
     },
     {
-      "id": "checks", "type": "security", "label": "工程检查", "sublabel": "纯本地规则函数",
+      "id": "checks", "type": "security", "label": "推理工程检查", "sublabel": "纯本地规则函数",
       "sources": [
         { "path": "src/reasoning/checks.ts", "line": 45, "end_line": 55 },
         { "path": "src/reasoning/checks.ts", "line": 216, "end_line": 270 }
@@ -39,41 +39,51 @@
     },
     {
       "id": "judge", "type": "backend", "label": "Judge Agent", "sublabel": "可选脱稿盲审 · Pi",
-      "sources": [{ "path": "src/reasoning/engine.ts", "line": 431, "end_line": 480 }]
+      "sources": [{ "path": "src/reasoning/engine.ts", "line": 431, "end_line": 505 }]
+    },
+    {
+      "id": "export-checks", "type": "security", "label": "导出工程检查", "sublabel": "路径 / 资格 / eval",
+      "sources": [
+        { "path": "src/shared/output-plan.ts", "line": 60, "end_line": 88 },
+        { "path": "src/synth/training-export-policy.ts", "line": 14, "end_line": 46 },
+        { "path": "src/synth/eval-guard.ts", "line": 8, "end_line": 46 }
+      ]
     },
     {
       "id": "files", "type": "database", "label": "文件产物", "sublabel": "CoT JSONL / 审阅稿",
       "sources": [
-        { "path": "src/reasoning/workflows.ts", "line": 74, "end_line": 159 },
-        { "path": "src/reasoning/workflows.ts", "line": 383, "end_line": 406 },
-        { "path": "src/reasoning/export.ts", "line": 176, "end_line": 263 }
+        { "path": "src/reasoning/workflows.ts", "line": 77, "end_line": 171 },
+        { "path": "src/reasoning/export.ts", "line": 191, "end_line": 325 },
+        { "path": "src/shared/output-publication.ts", "line": 25, "end_line": 82 }
       ]
     }
   ],
   "messages": [
-    { "id": "select", "from": "flow", "to": "db", "y": 160, "label": "取得写所有权 / 选择已通过问答轮" },
-    { "id": "turns", "from": "db", "to": "flow", "y": 205, "label": "question + answer + history + toolSteps", "variant": "return" },
-    { "id": "start", "from": "flow", "to": "db", "y": 250, "label": "保存 run 快照并开始 trace" },
-    { "id": "write", "from": "flow", "to": "writer", "y": 295, "label": "问题 / 已通过答案 / 历史 / 工具结果", "variant": "emphasis", "note": "writerInput 不含 material / transcript，也不含工具 preCallThought。" },
-    { "id": "reasoning", "from": "writer", "to": "flow", "y": 375, "label": "候选 reasoning", "variant": "return" },
-    { "id": "check", "from": "flow", "to": "checks", "y": 420, "label": "runRuleChecks(reasoning, answer)" },
-    { "id": "metrics", "from": "checks", "to": "flow", "y": 465, "label": "passed / issues / metrics", "variant": "return" },
-    { "id": "rule-rewrite", "from": "flow", "to": "writer", "y": 510, "label": "[规则失败且有预算] 前稿 + 规则反馈", "note": "此分支跳过本次 LLM Judge，重写后重新检查。" },
-    { "id": "judge", "from": "flow", "to": "judge", "y": 590, "label": "[规则通过且启用盲审] 问答 + reasoning + metrics", "variant": "security" },
-    { "id": "review", "from": "judge", "to": "flow", "y": 635, "label": "pass / revise / drop + 反馈", "variant": "return" },
-    { "id": "judge-rewrite", "from": "flow", "to": "writer", "y": 680, "label": "[revise 且有预算] 前稿 + 盲审反馈" },
-    { "id": "persist", "from": "flow", "to": "db", "y": 725, "label": "保存最终判决、原始输出与尝试审计", "note": "pass 保存 reasoning；drop / 预算耗尽保留审计；异常记 trace error。" },
-    { "id": "load-review", "from": "flow", "to": "db", "y": 805, "label": "[reviewMdPath] 读取本 run 全部 trace" },
-    { "id": "review-traces", "from": "db", "to": "flow", "y": 850, "label": "通过 / drop / error 与审计", "variant": "return" },
-    { "id": "review-file", "from": "flow", "to": "files", "y": 895, "label": "[reviewMdPath] 写审阅 Markdown" },
-    { "id": "load-passed", "from": "flow", "to": "db", "y": 940, "label": "[exportOutPath] 读取问答与通过的 trace" },
-    { "id": "passed", "from": "db", "to": "flow", "y": 985, "label": "completed + pass + reasoning 非空", "variant": "return" },
-    { "id": "export", "from": "flow", "to": "files", "y": 1030, "label": "[exportOutPath] 写 JSONL / val / manifest", "variant": "emphasis" },
-    { "id": "close", "from": "flow", "to": "db", "y": 1075, "label": "释放写所有权并关闭" }
+    { "id": "preflight", "from": "flow", "to": "export-checks", "y": 160, "label": "打开写库前预检完整输出计划", "note": "输出路径互异；保护主 / eval 库及伴随文件、所用 Skill 与提示词。" },
+    { "id": "select", "from": "flow", "to": "db", "y": 240, "label": "取得写所有权 / 恢复 / 选择候选轮" },
+    { "id": "turns", "from": "db", "to": "flow", "y": 285, "label": "问答 + 前序纯问答 + 本轮 toolSteps", "variant": "return", "note": "来源 run / split / 同题去重；onlyMissing / tier 仅筛目标，历史仍累积已存通过轮。" },
+    { "id": "start", "from": "flow", "to": "db", "y": 365, "label": "保存 run 快照并开始 trace" },
+    { "id": "write", "from": "flow", "to": "writer", "y": 410, "label": "问题 / 已通过答案 / 历史 / 工具结果", "variant": "emphasis", "note": "writerInput 不含 material / transcript；工具投影省略 preCallThought。" },
+    { "id": "reasoning", "from": "writer", "to": "flow", "y": 490, "label": "候选 reasoning", "variant": "return" },
+    { "id": "check", "from": "flow", "to": "checks", "y": 535, "label": "runRuleChecks(reasoning, answer)" },
+    { "id": "metrics", "from": "checks", "to": "flow", "y": 580, "label": "passed / issues / metrics", "variant": "return" },
+    { "id": "rule-rewrite", "from": "flow", "to": "writer", "y": 625, "label": "[规则失败且有预算] 前稿 + 规则反馈", "note": "此分支跳过本次 LLM Judge，重写后重新检查。" },
+    { "id": "judge", "from": "flow", "to": "judge", "y": 705, "label": "[规则通过且盲审可用] 问答 + reasoning", "variant": "security", "note": "另带 history、工具结果与参考 metrics；同样省略原文及工具前思考。" },
+    { "id": "review", "from": "judge", "to": "flow", "y": 785, "label": "pass / revise / drop + 反馈", "variant": "return" },
+    { "id": "judge-rewrite", "from": "flow", "to": "writer", "y": 830, "label": "[revise 且有预算] 前稿 + 盲审反馈" },
+    { "id": "persist", "from": "flow", "to": "db", "y": 875, "label": "保存最终判决、原始输出与尝试审计", "note": "pass 保存 reasoning；drop / 耗尽保留审计；异常记 trace error。" },
+    { "id": "load-passed", "from": "flow", "to": "db", "y": 955, "label": "[exportOutPath] 读取候选问答与通过 trace", "note": "onlyMissing 配套导出使用历次通过版本；否则限本次 reasoning run。" },
+    { "id": "passed", "from": "db", "to": "flow", "y": 1035, "label": "目标轮 + 历史 + completed / pass trace", "variant": "return" },
+    { "id": "eligibility", "from": "flow", "to": "export-checks", "y": 1080, "label": "[SFT 导出] 验正式来源、持久分区与 eval", "note": "编排先投影 expand / 完整样本；检查覆盖 train 与 val 的全部输出记录。" },
+    { "id": "export", "from": "flow", "to": "files", "y": 1160, "label": "[exportOutPath 且检查通过] 暂存后发布", "variant": "emphasis", "note": "JSONL / val 与 manifest 全套暂存校验；依次替换，manifest 最后。" },
+    { "id": "load-review", "from": "flow", "to": "db", "y": 1240, "label": "[reviewMdPath] 读取本 run trace 与 context", "note": "导出与 review 同开时，先完成导出；导出报错则本次不继续写 review。" },
+    { "id": "review-traces", "from": "db", "to": "flow", "y": 1320, "label": "可关联目标轮的 pass / drop / error 与审计", "variant": "return" },
+    { "id": "review-file", "from": "flow", "to": "files", "y": 1365, "label": "[reviewMdPath] 单独写审阅 Markdown", "note": "审阅稿包含前序问答、工具轨迹及原始 preCallThought；独立于训练文件发布集。" },
+    { "id": "close", "from": "flow", "to": "db", "y": 1445, "label": "释放写所有权并关闭" }
   ],
   "cards": [
-    { "dot": "cyan", "title": "输入边界", "items": ["脱稿指 wire input 不携带原文；writer / judge 可见问题、已通过答案、前序纯问答与工具结果。答案及工具输出仍可能包含来源信息。", "每次 writer / judge 调用创建独立 Pi Agent。工具轨迹投影省略原工具前思考。"] },
-    { "dot": "emerald", "title": "重写与接受", "items": ["最多 maxRewrites + 1 次写作；工程规则先行，规则失败不调用本次盲审。关闭 LLM judge 时，规则通过直接接受。", "judge drop 立即结束；revise 重写；预算耗尽记 drop。completed run 仍可能含 error / drop trace。"] },
-    { "dot": "violet", "title": "导出方式", "items": ["默认 expandTurns：K 轮可展开为 K 条，只有当前目标轮附 CoT；完整对话模式要求所选各轮均有通过 trace。", "支持 inline <think> 与 reasoning_content；onlyMissing 补写时，配套导出可合并历次通过版本。"] }
+    { "dot": "cyan", "title": "输入与审阅边界", "items": ["脱稿指 writer / judge 的 wire input 不携带原文，也不携带原工具前思考；仍可见问题、已通过答案、前序纯问答与工具结果，其中可能含来源信息。", "Store 的 review context 按 result 读取前序已存通过轮，独立于补写目标的 onlyMissing / tier 筛选；缺失目标轮关联的 trace 会被跳过。", "审阅稿保留原始 preCallThought 供审计；正式训练投影的工具调用消息明确使用 omit，保留工具名、参数、结果与调用配对。"] },
+    { "dot": "emerald", "title": "重写与接受", "items": ["最多 maxRewrites + 1 次写作；工程规则先行，规则失败跳过本次盲审。盲审关闭或所需 runner / prompt 缺失时，规则通过直接接受。", "Judge 只返回判决；编排据此 pass、立即 drop 或 revise 重写，耗尽记 drop。completed reasoning run 仍可包含 error / drop trace。", "候选查询基于已有 result 与通过轮，不自动修复缺失轮次。完整对话导出另检查 1..turnCount 连续、计数一致且每轮 reasoning 非空；不完整对话跳过并计数。"] },
+    { "dot": "violet", "title": "训练投影与发布", "items": ["默认 expandTurns：K 轮最多展开 K 条，仅目标轮附 CoT，前序 assistant 保留纯正文；完整模式按最终回答的 tier 筛整段，并为各轮附通过的 CoT。两模式均剥离原生工具前思考，manifest 记录 omit 策略、数量与投影版本。", "默认或 train 输出共用 SFT 资格检查：正式 completed 源 run、training_enabled、持久 train 分区且与 eval 视频无交集。dpo / review 输出标记相应 artifactType 与 not_applicable。默认 eval 库缺失为 not_configured，显式缺失报错；跨库仍是独立快照。", "支持 inline <think> 与 reasoning_content。数据与 manifest 全套暂存、同步和回读校验后再发布；多次 rename 非事务，消费者须验证 publication 摘要。review Markdown 仍由 writeOutputFile 单独写入。"] }
   ]
 }

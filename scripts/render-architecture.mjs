@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** Rebuild tracked diagrams from their editable Archify JSON sources. */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -91,7 +91,10 @@ for (const { id, type, source, output } of selected) {
   if (receipt.repositoryReferences?.status !== 'verified') {
     fail(`${id}: repository source references were not verified.`);
   }
-  run(exporter, [htmlPath, svgPath, 'light']);
+  // The exporter requires a new destination; replace the tracked SVG only after success.
+  const stagedSvgPath = join(evidencePath, `${output}.svg`);
+  run(exporter, [htmlPath, stagedSvgPath, 'light']);
+  renameSync(stagedSvgPath, svgPath);
   if (visual) {
     run(cli, ['visual-check', htmlPath, '--summary', '--require-provenance',
       '--out-dir', join(evidencePath, 'visual-check')]);

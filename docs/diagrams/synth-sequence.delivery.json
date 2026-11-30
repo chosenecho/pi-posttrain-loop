@@ -1,17 +1,17 @@
 {
   "schemaVersion": 1,
-  "receiptId": "f09ee4fe-9782-4e66-9956-4b86941b6bc8",
+  "receiptId": "822e94c1-26ff-43c2-a52d-406ed825906b",
   "status": "current",
   "command": "deliver",
   "type": "sequence",
   "input": "C:\\WorkSpace\\project\\pi-posttrain-loop\\.agents\\worktrees\\dsh-e58e5933-0f4b\\docs\\diagrams\\synth.sequence.json",
   "output": "C:\\WorkSpace\\project\\pi-posttrain-loop\\.agents\\worktrees\\dsh-e58e5933-0f4b\\docs\\diagrams\\synth-sequence.html",
   "specification": {
-    "sha256": "1394787d05918588560cbeeb26e3f06040528af6d406b86371c0604f25d885bd",
-    "bytes": 5775
+    "sha256": "5c9e148e63ded3994a9853c7c39cb6ca41e758bbd5f37d2b63694e951cabf6a9",
+    "bytes": 8390
   },
   "artifact": {
-    "sha256": "c24f317ce5f530f65cb0455d7d085f7a50ed208cbdbf9719933fba851bbd4f53",
-    "bytes": 935321
+    "sha256": "679dc7045c268deae78744262f84c150a1f9053c8898f850d6fa1acaa36bc4a9",
+    "bytes": 945829
   }
 }

@@ -7,31 +7,31 @@
     "output": "docs/diagrams/eval-run-sequence.html",
     "parentHref": "project-architecture.html",
     "quality_profile": "showcase",
-    "repository": { "url": "https://github.com/chosenecho/pi-posttrain-loop.git", "revision": "9899505d8365bc5ce3957665a28af9a63526b9d0" }
+    "repository": { "url": "https://github.com/chosenecho/pi-posttrain-loop.git", "revision": "4c92ca03c4570b98b33b341c1a433b7ac1d47c08" }
   },
   "participants": [
     {
       "id": "flow", "type": "backend", "label": "盲测编排", "sublabel": "workflow / eval-runner",
       "sources": [
-        { "path": "src/eval/eval-runner.ts", "line": 97, "end_line": 139 },
-        { "path": "src/eval/eval-runner.ts", "line": 163, "end_line": 205 },
-        { "path": "src/eval/workflows.ts", "line": 439, "end_line": 464 }
+        { "path": "src/eval/eval-runner.ts", "line": 97, "end_line": 149 },
+        { "path": "src/eval/eval-runner.ts", "line": 163, "end_line": 294 },
+        { "path": "src/eval/workflows.ts", "line": 428, "end_line": 510 }
       ]
     },
     {
-      "id": "db", "type": "database", "label": "评测库与 Store", "sublabel": "suite / prediction / score",
+      "id": "db", "type": "database", "label": "评测库与 Store", "sublabel": "v5 prediction / batch / state",
       "sources": [
-        { "path": "src/eval/store/suite-eval-repo.ts", "line": 173, "end_line": 196 },
-        { "path": "src/eval/store/suite-eval-repo.ts", "line": 272, "end_line": 303 },
-        { "path": "src/eval/store/suite-eval-repo.ts", "line": 313, "end_line": 362 }
+        { "path": "src/eval/store/suite-eval-repo.ts", "line": 173, "end_line": 303 },
+        { "path": "src/eval/store/batch-repo.ts", "line": 112, "end_line": 324 },
+        { "path": "src/eval/store/index.ts", "line": 591, "end_line": 612 }
       ]
     },
     {
       "id": "spec", "type": "security", "label": "Evaluation Spec", "sublabel": "身份冻结 / hash 校验",
       "sources": [
-        { "path": "src/eval/evaluation-spec.ts", "line": 9, "end_line": 65 },
+        { "path": "src/eval/evaluation-spec.ts", "line": 9, "end_line": 109 },
         { "path": "src/eval/evaluation-spec.ts", "line": 120, "end_line": 163 },
-        { "path": "src/eval/eval-runner.ts", "line": 253, "end_line": 294 }
+        { "path": "src/eval/eval-runner.ts", "line": 109, "end_line": 127 }
       ]
     },
     {
@@ -45,41 +45,43 @@
     {
       "id": "grader", "type": "backend", "label": "批卷器 + Pi", "sublabel": "语义评审 / 程序计分",
       "sources": [
-        { "path": "src/eval/eval-grader.ts", "line": 91, "end_line": 154 },
-        { "path": "src/eval/eval-grader.ts", "line": 176, "end_line": 257 },
+        { "path": "src/eval/eval-grader.ts", "line": 101, "end_line": 187 },
+        { "path": "src/eval/eval-grader.ts", "line": 209, "end_line": 355 },
         { "path": "src/eval/grader-core.ts", "line": 31, "end_line": 45 }
       ]
     },
     {
       "id": "report", "type": "backend", "label": "报告构建器", "sublabel": "report / 文件输出",
       "sources": [
-        { "path": "src/eval/report.ts", "line": 143, "end_line": 185 },
-        { "path": "src/eval/report.ts", "line": 362, "end_line": 407 },
-        { "path": "src/eval/workflows.ts", "line": 439, "end_line": 464 }
+        { "path": "src/eval/report.ts", "line": 171, "end_line": 369 },
+        { "path": "src/eval/report.ts", "line": 372, "end_line": 498 },
+        { "path": "src/eval/workflows.ts", "line": 514, "end_line": 565 }
       ]
     }
   ],
   "messages": [
-    { "id": "load", "from": "flow", "to": "db", "y": 160, "label": "读取冻结 suite / 有序 items / 旧 run" },
+    { "id": "load", "from": "flow", "to": "db", "y": 160, "label": "[盲测路径] 读取冻结 suite / 有序 items / 旧 run" },
     { "id": "validate", "from": "flow", "to": "spec", "y": 205, "label": "解析身份；resume 校验显式参数一致", "variant": "security", "note": "套卷、条目、endpoint/model、history、system、采样与 adapter 版本进入 hash。" },
     { "id": "resolved", "from": "spec", "to": "flow", "y": 285, "label": "不可变规格与 specHash", "variant": "return", "note": "冲突或历史规格缺失在恢复变更和候选请求之前失败。" },
     { "id": "run", "from": "flow", "to": "db", "y": 365, "label": "新建 / reopen run；保存 spec 与执行参数" },
-    { "id": "predict", "from": "flow", "to": "candidate", "y": 410, "label": "[该轮无成功 prediction] POST chat/completions", "variant": "emphasis", "note": "只发 system + priorHistory + 当前 user；stream:false，无原稿和当前参考答案。" },
+    { "id": "predict", "from": "flow", "to": "candidate", "y": 410, "label": "[盲测且该轮无成功 prediction] POST chat/completions", "variant": "emphasis", "note": "只发 system + priorHistory + 当前 user；stream:false，无原稿和当前参考答案。" },
     { "id": "answer", "from": "candidate", "to": "flow", "y": 490, "label": "候选答案或请求错误", "variant": "return" },
     { "id": "persist-prediction", "from": "flow", "to": "db", "y": 535, "label": "保存 input 快照、specHash、答案 / 错误", "note": "gold 历史用参考答案；self 用候选答案。成功预测可在续跑时复用。" },
     { "id": "next-turn", "from": "flow", "to": "candidate", "y": 615, "label": "[还有可作答轮次] 按 historyMode 请求下一轮", "note": "self 前轮失败则后续轮记错误；gold 可用参考历史继续。" },
     { "id": "completed", "from": "flow", "to": "db", "y": 695, "label": "工作池结束后标记评测 run 完成" },
-    { "id": "grade", "from": "flow", "to": "grader", "y": 740, "label": "校验 spec 并开始批卷", "variant": "security", "note": "默认拦截 candidate / grader 同模型；显式允许时放行。" },
-    { "id": "read-grade", "from": "grader", "to": "db", "y": 820, "label": "读取真实输入历史、reference、rubric 与预测", "note": "跳过错误预测；默认跳过已有 score，regrade 才覆盖。" },
-    { "id": "scores", "from": "grader", "to": "db", "y": 900, "label": "Pi 语义评审后程序计分，保存 eval_scores", "variant": "emphasis" },
-    { "id": "grade-return", "from": "grader", "to": "flow", "y": 945, "label": "评分汇总", "variant": "return" },
-    { "id": "report", "from": "flow", "to": "report", "y": 990, "label": "[指定 out / json-out] 构建本次 run 报告" },
-    { "id": "report-read", "from": "report", "to": "db", "y": 1035, "label": "读取 suite / predictions / scores" },
-    { "id": "report-return", "from": "report", "to": "flow", "y": 1080, "label": "输出 Markdown / JSON 与摘要", "variant": "return" }
+    { "id": "grade", "from": "flow", "to": "grader", "y": 740, "label": "[候选完成 / 显式批卷操作] 校验 spec 后批卷", "variant": "security", "note": "resume/abandon-grade 跳过候选作答；有成功预测时默认拦截同模型，allow-same-model 放行。" },
+    { "id": "read-grade", "from": "grader", "to": "db", "y": 820, "label": "读取真实输入历史 / reference / rubric / 预测", "note": "只派发成功预测；调用裁判前验证所有目标均属规格选题和有效对话轮。" },
+    { "id": "grading-batch", "from": "grader", "to": "db", "y": 900, "label": "恢复或新建批次；校验规格与完整预测输入指纹", "variant": "security", "note": "pending 须规格与输入一致；无 pending、非 regrade 且输入未变时复用发布批次。" },
+    { "id": "scores", "from": "grader", "to": "db", "y": 980, "label": "[缺少有效 score] Pi 评审、程序计分并写检查点", "variant": "emphasis", "note": "先存 raw 再解析；恢复复用有效 raw / score；无 pending 时 regrade 新建批次。" },
+    { "id": "publish-grade", "from": "grader", "to": "db", "y": 1060, "label": "[有批次且目标评分完整] 原子完成并切发布指针", "variant": "emphasis", "note": "失败保留 pending 与旧发布；Store 读取经指纹验证的发布批次，输入变化使旧发布失效。" },
+    { "id": "grade-return", "from": "grader", "to": "flow", "y": 1140, "label": "已发布评分汇总 + pending 状态 / 剩余目标", "variant": "return" },
+    { "id": "report", "from": "flow", "to": "report", "y": 1185, "label": "[指定 out / json-out] 构建本次 run 报告" },
+    { "id": "report-read", "from": "report", "to": "db", "y": 1230, "label": "按 spec.itemIds 读取选题、预测与发布评分", "note": "指标仅含完整评分题；compare 须同历史、选题规格可验证、双方 verified、裁判规格兼容。" },
+    { "id": "report-return", "from": "report", "to": "flow", "y": 1310, "label": "输出报告；合格 compare 仅比较共同完整题集", "variant": "return" }
   ],
   "cards": [
     { "dot": "cyan", "title": "请求身份与传输", "items": ["生产候选请求由 node:http / node:https 发出，参数从 Evaluation Spec 获取；候选作答路径不经过 Pi Agent。", "API key、并发、timeout 与传输重试是本次执行设置，独立于规格 hash。parent-run 创建同套卷的新关联运行。"] },
-    { "dot": "emerald", "title": "历史与断点", "items": ["同一道题逐轮顺序执行，不同条目可并发。gold / self 决定前序 assistant 历史，并在续跑时保持同样语义。", "completed 表示工作池结束，仍可能有错误轮次；批卷只处理成功 prediction。"] },
-    { "dot": "violet", "title": "报告的读取口径", "items": ["本图展示 evaluate 后的可选报告；独立 report / compare 通过只读 EvalStore 查询已存成绩。", "报告从套卷、预测与分数汇总；limit 选取部分条目时，图不承诺报告分母已按规格子集重算。"] }
+    { "dot": "emerald", "title": "历史与批次断点", "items": ["同一道题逐轮顺序执行，不同条目可并发。gold / self 决定前序 assistant 历史；候选 run 的 completed 仅表示工作池结束，仍可能有错误轮次。", "批卷规格固定模型行为、完整提示词、Skill 与计分契约；显式 resume-grade 使用保存规格，abandon 清除 pending 后才可换规格。completed / abandoned 批次与结果不可再修改。", "新批次完成才切发布指针；pending 分数不混入报告。输入未变时旧发布仍可读，完整预测指纹变化后旧发布失效。"] },
+    { "dot": "violet", "title": "报告的读取口径", "items": ["本图展示 evaluate 后的可选报告；独立 report / compare 通过只读 EvalStore 查询。limit 的分母来自保存的 spec.itemIds，同时披露整卷规模、完整 / 部分评分题数；部分题不进入聚合指标。", "compare 在相同历史模式、选题规格可验证、双方批卷来源 verified 且裁判 specHash 一致时，只比较共同完整评分题；allow-grader-mismatch 可显式放宽裁判规格。无共同完整题时差值为 null。", "未固定 run ID 时，同一候选存在多种保存条件会报选择歧义；legacy_unverified 可展示历史分数，legacy / unavailable 不参与可比结果。"] }
   ]
 }
