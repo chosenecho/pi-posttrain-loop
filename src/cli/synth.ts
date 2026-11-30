@@ -147,8 +147,11 @@ const JUDGE_HELP = `npm run dm -- synth judge [选项]
   --prompts DIR             覆盖提示词目录
   --followup-skill / --answer-style / --quality-judge PATH
   --db PATH                 主库路径（默认 data/data-maker.sqlite）
+  --eval-db PATH            附带训练导出的评测库（默认同目录 eval.sqlite）
   --call-attempts N         单次调用最大尝试次数（默认 3）
   --retry-delay-ms N        重试间隔毫秒数（默认 ${DEFAULT_CALL_RETRY_DELAY_MS}）
+
+附带导出默认写入 <export>.manifest.json；正式导出统一核验运行资格和持久分区。
 `;
 
 const EXPORT_HELP = `npm run dm -- synth export [选项]
@@ -161,7 +164,7 @@ ${Object.values(SYNTH_EXPORT_PRESETS).map((p) => `  ${p.name.padEnd(16)} ${p.des
   --out PATH                必填：输出 JSONL 路径
   --val-out PATH            验证集 JSONL 路径（搭配 --val-ratio，或使用 --preset train-val）
   --val-ratio FLOAT         验证集按视频切分比例，如 0.1
-  --manifest PATH           导出审计清单 JSON 路径
+  --manifest PATH           导出审计清单 JSON 路径（默认 <out>.manifest.json）
   --run ID / --runs ID1,ID2 导出指定单/多个 run_id
   --all-formal              汇总全库指定分区正式样本（未指定 run 时默认开启）
   --split SPLIT             分区过滤：train | dpo（test 仅供 eval 流水线）
@@ -458,6 +461,7 @@ export async function runSynthCli(args: string[]): Promise<void> {
       args: rest,
       options: {
         db: { type: "string" },
+        "eval-db": { type: "string" },
         split: { type: "string" },
         profile: { type: "string" },
         "video-id": { type: "string" },
@@ -493,6 +497,7 @@ export async function runSynthCli(args: string[]): Promise<void> {
     });
     const summary = await runSynthJudgeWorkflow({
       dbPath: values.db,
+      evalDbPath: values["eval-db"],
       split: values.split !== undefined ? validateSplit(values.split, "--split") : undefined,
       profile: parseOptionalSynthProfile(values.profile),
       videoId: values["video-id"],

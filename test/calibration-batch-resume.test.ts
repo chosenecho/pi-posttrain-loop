@@ -157,6 +157,32 @@ for (const change of ["model", "prompt", "behavior", "skills"] as const) {
   });
 }
 
+test("a failing publication notification does not try to fail an immutable completed calibration", async () => {
+  class ObservedStore extends EvalStore {
+    failedBatches = 0;
+    override failBatch(...args: Parameters<EvalStore["failBatch"]>): void {
+      this.failedBatches++;
+      super.failBatch(...args);
+    }
+  }
+  const store = new ObservedStore(":memory:");
+  try {
+    const probe = seed(store);
+    await assert.rejects(runProbeCalibration({
+      evalStore: store, probes: [probe], prompts: { bareAnswer: "bare", evalGrader: "grade" }, skills: [],
+      bareModelId: "bare", graderModelId: "judge", callMaxAttempts: 1,
+      runBareModel: async () => "answer", runGrader: async () => grade(90),
+      onProgress: line => { if (line.includes(" -> ")) throw new Error("notification unavailable"); },
+    }));
+    assert.equal(store.failedBatches, 0);
+    const state = store.getBatchState("calibration", probe.id);
+    assert.equal(state.pending, null);
+    assert.equal(state.published?.status, "completed");
+    assert.equal(store.listCalibrationsForProbe(probe.id).length, 2);
+    assert.equal(store.getProbe(probe.id)?.difficulty, "easy");
+  } finally { store.close(); }
+});
+
 test("new freeze does not treat complete legacy calibration as verified", async () => {
   const store = new EvalStore(":memory:");
   try {

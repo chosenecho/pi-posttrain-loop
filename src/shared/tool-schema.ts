@@ -297,16 +297,22 @@ export function formatToolCallThinking(
   return { content: "", reasoning_content: clean };
 }
 
+/** Native thoughts are only available through an explicit audit projection. */
+export type ToolThoughtPolicy = "omit" | "reviewed-only" | "native";
+
 export function buildToolStepMessages(
   steps: ToolStep[],
   variant: WebSearchToolVariant,
   options: {
     format?: "inline" | "reasoning_content" | "plain";
+    /** Defaults to omit. reviewed-only trusts only the explicitly supplied reviewed mapping. */
+    thoughtPolicy?: ToolThoughtPolicy;
     preCallThoughts?: ReadonlyMap<number, string> | readonly (string | null | undefined)[];
     callIdPrefix?: string;
   } = {},
 ): TrainingMessage[] {
   const format = options.format ?? "plain";
+  const thoughtPolicy = options.thoughtPolicy ?? "omit";
   const prefix = options.callIdPrefix ?? "call";
   const messages: TrainingMessage[] = [];
 
@@ -315,12 +321,18 @@ export function buildToolStepMessages(
     const toolName = resolveExportToolName(step, variant);
     const mappedArgs = remapToolArguments(step, variant);
     const callId = `${prefix}_${step.stepNo}`;
-    const overrideThought = Array.isArray(options.preCallThoughts)
-      ? options.preCallThoughts[i]
-      : options.preCallThoughts instanceof Map
-        ? options.preCallThoughts.get(step.stepNo)
+    const reviewedThoughts = options.preCallThoughts;
+    const reviewedThought = reviewedThoughts === undefined
+      ? undefined
+      : "get" in reviewedThoughts
+        ? reviewedThoughts.get(step.stepNo)
+        : reviewedThoughts[i];
+    // Missing, null and blank reviewed values all mean omission, never native fallback.
+    const thought = thoughtPolicy === "native"
+      ? step.preCallThought
+      : thoughtPolicy === "reviewed-only"
+        ? reviewedThought
         : undefined;
-    const thought = overrideThought ?? step.preCallThought ?? undefined;
     const thoughtFields = formatToolCallThinking(thought, format);
 
     messages.push({

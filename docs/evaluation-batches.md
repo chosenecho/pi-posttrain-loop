@@ -126,6 +126,8 @@ npm run dm -- eval report --eval-db data/example-eval.sqlite --runs 12,13 --out 
 npm run dm -- eval compare --eval-db data/example-eval.sqlite --suites example-v1 --baseline example-base --target example-sft --out output/eval/example-compare.md
 ```
 
+默认自动选择运行时，同一套卷/候选仅在候选行为规格与裁判条件一致时选取最大 run ID。多个历史模式、提示词、采样、选题或裁判条件存在歧义时返回 `comparison_selection_ambiguous`，应使用 `--runs` 固定运行；固定多个同名候选运行只作展示时允许，参与基线比较时仍需消除重复。Markdown 与 JSON 均展示实际候选条件，候选模型本身不同不妨碍成对比较。
+
 正式新成绩只读取已完整发布且输入仍匹配的批卷批次。预测内容或输入发生变化后，旧批次会失效，不因 prediction ID 相同而复用成绩。报告同时呈现待完成批次；尚未发布的评分不会加入旧批次统计。`legacy_unverified` 成绩仅供历史展示，不参与正式成对比较。
 
 单模型统计区分 `suiteTotalItems` / `suiteTotalTurns`（整卷规模）与 `totalItems` / `totalTurns`（本次固定选题范围）。旧运行缺少选题规格时，范围字段为 `null`、`selectionStatus` 为 `legacy_unknown`；不会从预测记录倒推完整范围。一道题只有全部预期轮次都有合法成功预测和有效评分，才计入 `completeScoredItems`；部分评分题由 `partialScoredItems` 单独记录，不进入完整题指标。

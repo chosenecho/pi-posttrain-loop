@@ -53,6 +53,7 @@ test("reasoning store cancellation drains a late writer without judging, retryin
       maxAttempts: 1,
       maxTurns: 1,
       config: {},
+      exportPolicy: { training_enabled: true, split: "train" },
     });
     runId = summary.runId;
   } finally { source.close(); }

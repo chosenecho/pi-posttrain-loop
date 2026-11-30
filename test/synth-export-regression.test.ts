@@ -19,6 +19,10 @@ test("public export preserves captured formal filtering, dedup, tool projection 
   try {
     populateSynthExportFixture(store);
     for (const [mode, expected] of Object.entries(oracle)) {
+      if (mode === "explicit") {
+        assert.throws(() => store.exportMergedDataset(expected.options), /正式训练导出资格/);
+        continue;
+      }
       const merged = store.exportMergedDataset(expected.options);
       assert.deepEqual(merged, expected.merged, mode);
       assert.equal(formatSamplesJsonl(merged.train.map((r) => r.sample)), expected.trainJsonl, mode);

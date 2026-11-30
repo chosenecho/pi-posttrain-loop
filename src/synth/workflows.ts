@@ -3,7 +3,6 @@ import { combineSignals, throwIfAborted } from "../shared/cancellation.js";
 import {
   appendTimestampToPath,
   formatLocalTimestamp,
-  writeOutputFile,
 } from "../shared/cli-helpers.js";
 import { DEFAULT_CORPUS_DIR, DEFAULT_MAIN_DB } from "../shared/paths.js";
 import { protectedDatabaseFiles, resolveAndValidateOutputPlan } from "../shared/output-plan.js";
@@ -40,9 +39,10 @@ import {
 } from "./corpus.js";
 import { runCorpusQuestionGeneration, type RunCorpusQuestionsSummary } from "./corpus-questions.js";
 import { loadTargetQuestions, runDialogueBatch, type RunDialogueBatchSummary } from "./dialogue-loop.js";
-import { assertNoEvalLeak, readEvalVideoKeys } from "./eval-guard.js";
+import { checkTrainingExport } from "./eval-guard.js";
+import { publishOutputFiles } from "../shared/output-publication.js";
 import type { SynthSkillOverrides } from "./skills.js";
-import { summarizeSplitCounts, syncCorpusSplits, type SplitBreakdown } from "./splits.js";
+import { ensureVideoSplit, summarizeSplitCounts, syncCorpusSplits, type SplitBreakdown } from "./splits.js";
 import { DataMakerStore, formatSamplesJsonl, type DedupPolicy } from "./store/index.js";
 
 export interface SynthStatusReport {
@@ -155,7 +155,7 @@ export async function runSynthBatchWorkflow(options: SynthBatchWorkflowOptions):
   if (options.exportPath !== undefined) {
     const dbPath = resolve(options.dbPath ?? DEFAULT_MAIN_DB);
     const evalDbPath = resolve(options.evalDbPath ?? join(dirname(dbPath), "eval.sqlite"));
-    resolveAndValidateOutputPlan({ exportPath: options.exportPath }, protectedDatabaseFiles(
+    resolveAndValidateOutputPlan({ exportPath: options.exportPath, manifestPath: `${resolve(options.exportPath)}.manifest.json` }, protectedDatabaseFiles(
       dbPath, ...((options.split ?? "train") === "train" ? [evalDbPath] : []),
     ));
   }
@@ -271,19 +271,16 @@ export async function runSynthBatchWorkflow(options: SynthBatchWorkflowOptions):
 
     throwIfAborted(signal);
     let exportedPath: string | undefined;
+    let exportManifest: Record<string, unknown> | undefined;
     if (options.exportPath !== undefined) {
-      if (targetSplit === "train") {
-        const evalDbPath = resolve(options.evalDbPath ?? join(dirname(dbPath), "eval.sqlite"));
-        const evalVideoKeys = readEvalVideoKeys(evalDbPath);
-        if (evalVideoKeys.size > 0) {
-          const exported = store.exportMergedDataset({ runIds: [dialogueSummary.runId], split: "train" });
-          const materialInfo = store.getMaterialVideoAndSplitMap();
-          const videoKeys = exported.train.map((r) => materialInfo.get(r.materialId)?.videoKey ?? String(r.materialId));
-          assertNoEvalLeak(videoKeys, evalVideoKeys, "批次训练导出");
-        }
+      if (trainingEnabled || targetSplit === "dpo") {
+        const report = await runSynthExportWorkflow({ dbPath, evalDbPath: options.evalDbPath, runIds: [dialogueSummary.runId], split: targetSplit, outPath: options.exportPath, systemPrompt: options.exportSystemPrompt, signal });
+        exportedPath = String(report.out);
+        exportManifest = report;
+      } else {
+        exportedPath = resolve(options.exportPath);
+        exportManifest = await publishOutputFiles({ files: [{ path: exportedPath, content: store.exportRunJsonl(dialogueSummary.runId, { systemPrompt: options.exportSystemPrompt }) }], manifest: { path: `${exportedPath}.manifest.json`, content: { artifactType: "review_dataset", evalGuard: "not_applicable" } }, signal });
       }
-      const jsonl = store.exportRunJsonl(dialogueSummary.runId, { systemPrompt: options.exportSystemPrompt });
-      exportedPath = await writeOutputFile(nonEmpty(options.exportPath, "--export"), jsonl);
       throwIfAborted(signal);
     }
 
@@ -312,7 +309,7 @@ export async function runSynthBatchWorkflow(options: SynthBatchWorkflowOptions):
       ...(targetSplit !== "train" ? { evalEnabled } : {}),
       integrityOk,
       errors: totalErrors,
-      ...(exportedPath ? { exportedPath } : {}),
+      ...(exportedPath ? { exportedPath, export: exportManifest } : {}),
     };
   } finally {
     store.close();
@@ -548,6 +545,7 @@ export interface SynthJudgeWorkflowOptions {
   skillOverrides?: SynthSkillOverrides;
   exportPath?: string;
   exportSystemPrompt?: string;
+  evalDbPath?: string;
   /** Default true when using default Skill-driven profiles (false when custom prompts/skills or noSkill are used). */
   enableSearch?: boolean;
   config?: PiConfig;
@@ -561,8 +559,8 @@ export interface SynthJudgeWorkflowOptions {
 export async function runSynthJudgeWorkflow(options: SynthJudgeWorkflowOptions): Promise<Record<string, unknown>> {
   throwIfAborted(options.signal);
   if (options.exportPath !== undefined) {
-    resolveAndValidateOutputPlan({ exportPath: options.exportPath },
-      protectedDatabaseFiles(resolve(options.dbPath ?? DEFAULT_MAIN_DB)));
+    resolveAndValidateOutputPlan({ exportPath: options.exportPath, manifestPath: `${resolve(options.exportPath)}.manifest.json` },
+      protectedDatabaseFiles(resolve(options.dbPath ?? DEFAULT_MAIN_DB), resolve(options.evalDbPath ?? join(dirname(resolve(options.dbPath ?? DEFAULT_MAIN_DB)), "eval.sqlite"))));
   }
   const plan = await resolveSynthPlan({ ...options, mode: "judge" });
   throwIfAborted(options.signal);
@@ -600,6 +598,18 @@ export async function runSynthJudgeWorkflow(options: SynthJudgeWorkflowOptions):
       }
     }
 
+    // The judge writer owns partition assignment for legacy/manual question sources.
+    // Existing assignments stay immutable; an omitted split never reclassifies test/dpo.
+    const judgeTargets = loadTargetQuestions(store, {
+      videoId: options.videoId, questionIds: options.questionIds, onlyUnjudged,
+      maxTurns, split: targetSplit,
+    });
+    store.transaction(() => {
+      for (const target of judgeTargets) {
+        if (!store.getVideoSplit(target.videoId)) ensureVideoSplit(store, target.videoId, { preferredSplit: targetSplit ?? "train", method: "manual" });
+      }
+    });
+
     const summary = await runDialogueBatch({
       store,
       signal,
@@ -630,16 +640,23 @@ export async function runSynthJudgeWorkflow(options: SynthJudgeWorkflowOptions):
 
     throwIfAborted(signal);
     let exportedPath: string | undefined;
+    let exportManifest: Record<string, unknown> | undefined;
     if (options.exportPath !== undefined) {
-      const jsonl = store.exportRunJsonl(summary.runId, { systemPrompt: options.exportSystemPrompt });
-      exportedPath = await writeOutputFile(nonEmpty(options.exportPath, "--export"), jsonl);
+      if (trainingEnabled || targetSplit === "dpo") {
+        const report = await runSynthExportWorkflow({ dbPath, evalDbPath: options.evalDbPath, runIds: [summary.runId], split: targetSplit, outPath: options.exportPath, systemPrompt: options.exportSystemPrompt, signal });
+        exportedPath = String(report.out);
+        exportManifest = report;
+      } else {
+        exportedPath = resolve(options.exportPath);
+        exportManifest = await publishOutputFiles({ files: [{ path: exportedPath, content: store.exportRunJsonl(summary.runId, { systemPrompt: options.exportSystemPrompt }) }], manifest: { path: `${exportedPath}.manifest.json`, content: { artifactType: "review_dataset", evalGuard: "not_applicable" } }, signal });
+      }
       throwIfAborted(signal);
     }
 
     return {
       ...summary,
       trainingEnabled,
-      ...(exportedPath ? { exportedPath } : {}),
+      ...(exportedPath ? { exportedPath, export: exportManifest } : {}),
     };
   } finally {
     store.close();
@@ -694,7 +711,7 @@ export async function runSynthExportWorkflow(options: SynthExportWorkflowOptions
   const dedup: DedupPolicy = options.dedup ?? "latest";
   const valOutPath = options.valOutPath === undefined ? undefined
     : resolveExportPath(nonEmpty(options.valOutPath, "--val-out"));
-  const manifestPath = options.manifestPath === undefined ? undefined
+  const manifestPath = options.manifestPath === undefined ? `${outPath}.manifest.json`
     : resolveExportPath(nonEmpty(options.manifestPath, "--manifest"));
   const isTrainingExport = targetSplit === undefined || targetSplit === "train";
   const evalDbPath = resolve(options.evalDbPath ?? join(dirname(dbPath), "eval.sqlite"));
@@ -719,31 +736,15 @@ export async function runSynthExportWorkflow(options: SynthExportWorkflowOptions
       negativeToolsRatio: options.negativeToolsRatio,
     });
 
-    if (isTrainingExport) {
-      const evalVideoKeys = readEvalVideoKeys(evalDbPath);
-      if (evalVideoKeys.size > 0) {
-        const materialInfo = store.getMaterialVideoAndSplitMap();
-        const exportedVideoKeys = [...merged.train, ...merged.val].map(
-          (r) => materialInfo.get(r.materialId)?.videoKey ?? String(r.materialId),
-        );
-        assertNoEvalLeak(exportedVideoKeys, evalVideoKeys, "训练导出");
-      }
-    }
-
+    const records = [...merged.train, ...merged.val];
+    const eligibility = checkTrainingExport({ dbPath, evalDbPath, explicitEvalDb: options.evalDbPath !== undefined, split: targetSplit,
+      records, materials: store.getMaterialVideoAndSplitMap(), runs: store.queryExportRuns({ runIds: merged.includedRunIds }) });
     const trainJsonl = formatSamplesJsonl(merged.train.map((r) => r.sample));
-    throwIfAborted(options.signal);
-    await writeOutputFile(outPath, trainJsonl);
-    throwIfAborted(options.signal);
-
-    let valSha256: string | undefined;
-    if (valOutPath !== undefined) {
-      const valJsonl = formatSamplesJsonl(merged.val.map((r) => r.sample));
-      await writeOutputFile(valOutPath, valJsonl);
-      throwIfAborted(options.signal);
-      valSha256 = sha256Hex(valJsonl);
-    }
+    const valJsonl = valOutPath === undefined ? undefined : formatSamplesJsonl(merged.val.map((r) => r.sample));
+    const valSha256 = valJsonl === undefined ? undefined : sha256Hex(valJsonl);
 
     const report: Record<string, unknown> = {
+      ...eligibility,
       exportedAt: new Date().toISOString(),
       ...(exportTimestamp ? { timestamp: exportTimestamp } : {}),
       db: dbPath,
@@ -773,12 +774,10 @@ export async function runSynthExportWorkflow(options: SynthExportWorkflowOptions
       ...(manifestPath ? { manifest: manifestPath } : {}),
     };
 
-    if (manifestPath !== undefined) {
-      await writeOutputFile(manifestPath, JSON.stringify(report, null, 2) + "\n");
-      throwIfAborted(options.signal);
-    }
-
-    return report;
+    return await publishOutputFiles({
+      files: [{ path: outPath, content: trainJsonl }, ...(valOutPath !== undefined && valJsonl !== undefined ? [{ path: valOutPath, content: valJsonl }] : [])],
+      manifest: { path: manifestPath, content: report }, signal: options.signal,
+    });
   } finally {
     store.close();
   }

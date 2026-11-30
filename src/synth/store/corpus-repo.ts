@@ -57,7 +57,7 @@ export class CorpusRepository {
     return record;
   }
 
-  getMaterialVideoAndSplitMap(): Map<number, { videoKey: string; videoId: string; split: DatasetSplit }> {
+  getMaterialVideoAndSplitMap(): Map<number, { videoKey: string; videoId: string; split: DatasetSplit; splitAssigned: boolean }> {
     const splitByVideoKey = new Map<string, DatasetSplit>();
     if (this.hasTable("video_splits")) {
       const splitRows = this.db.prepare("SELECT video_key, split FROM video_splits").all() as Array<{
@@ -72,11 +72,11 @@ export class CorpusRepository {
       id: number;
       video_id: string;
     }>;
-    const map = new Map<number, { videoKey: string; videoId: string; split: DatasetSplit }>();
+    const map = new Map<number, { videoKey: string; videoId: string; split: DatasetSplit; splitAssigned: boolean }>();
     for (const row of matRows) {
       const videoKey = extractVideoKey(row.video_id);
       const split = splitByVideoKey.get(videoKey) ?? "train";
-      map.set(Number(row.id), { videoKey, videoId: row.video_id, split });
+      map.set(Number(row.id), { videoKey, videoId: row.video_id, split, splitAssigned: splitByVideoKey.has(videoKey) });
     }
     return map;
   }
