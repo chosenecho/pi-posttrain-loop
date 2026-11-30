@@ -16,6 +16,7 @@ import { createSeededRng, sha256Hex, shuffleInPlace } from "../shared/utils.js";
 import {
   computeBatchStats,
   countContentChars,
+  inferThinkTier,
   type ProfileFilter,
   type ReasoningBatchStats,
   type RuleCheckMetrics,
@@ -31,6 +32,9 @@ import {
 } from "./store.js";
 
 export type ReasoningExportFormat = "reasoning_content" | "inline";
+
+export const REASONING_TRAINING_PROJECTION_VERSION = "cot-tools-omit-native-v1";
+const TOOL_THOUGHT_POLICY = "omit" as const;
 
 export type ReasoningTrainingMessage = TrainingMessage;
 
@@ -62,6 +66,7 @@ export interface ReasoningExportOptions {
   excludeRunIds?: number[];
   split?: DatasetSplit;
   profile?: ProfileFilter;
+  /** Expanded mode selects target turns; complete mode selects dialogues by the final answer's tier. */
   tiers?: ThinkTier[];
   dedup?: DedupPolicy;
   minTurns?: number;
@@ -85,6 +90,8 @@ export interface ReasoningExportResult {
   val: ReasoningExportRecord[];
   skippedMissingTurns: number;
   skippedDialogues: number;
+  skippedTierDialogues: number;
+  skippedIncompleteDialogues: number;
   includedSourceRunIds: number[];
   includedReasoningRunIds: number[];
   profileDistribution: Record<SourceProfile, number>;
@@ -95,6 +102,11 @@ export interface ReasoningExportResult {
   valVideoCount: number;
   expandTurns: boolean;
   format: ReasoningExportFormat;
+  toolThoughtPolicy: "omit";
+  /** Nonblank native thoughts on steps actually included in the training projection. */
+  omittedNativeToolThoughts: number;
+  replacementToolThoughts: number;
+  trainingProjectionVersion: string;
 }
 
 export function formatAssistantWithReasoning(
@@ -155,7 +167,7 @@ export function buildReasoningExportDataset(
     excludeRunIds: options.excludeRunIds,
     split: options.split,
     profile: options.profile,
-    tiers: options.tiers,
+    tiers: expandTurns ? options.tiers : undefined,
     dedup: options.dedup,
     minTurns: options.minTurns,
     maxTurns: options.maxTurns,
@@ -172,6 +184,9 @@ export function buildReasoningExportDataset(
   const records: ReasoningExportRecord[] = [];
   let skippedMissingTurns = 0;
   let skippedDialogues = 0;
+  let skippedTierDialogues = 0;
+  let skippedIncompleteDialogues = 0;
+  let omittedNativeToolThoughts = 0;
 
   if (expandTurns) {
     for (const turn of turns) {
@@ -192,8 +207,10 @@ export function buildReasoningExportDataset(
       }
       messages.push({ role: "user", content: turn.question });
       if (hasTools && variant && turn.toolSteps) {
+        omittedNativeToolThoughts += turn.toolSteps.filter((step) => step.preCallThought?.trim()).length;
         messages.push(...buildToolStepMessages(turn.toolSteps, variant, {
           format,
+          thoughtPolicy: TOOL_THOUGHT_POLICY,
           callIdPrefix: `t${turn.turnNo}`,
         }));
       }
@@ -237,11 +254,23 @@ export function buildReasoningExportDataset(
     }
     for (const dialogue of byResult.values()) {
       dialogue.sort((a, b) => a.turnNo - b.turnNo);
+      const turnCount = dialogue[0].turnCount;
       const traces = dialogue.map((t) => passedMap.get(t.attemptId));
-      const missingCount = traces.filter((t) => !t).length;
-      if (missingCount > 0) {
+      const missingTurnCount = Array.from({ length: turnCount }, (_, i) => i + 1)
+        .filter((turnNo) => !dialogue.some((turn) => turn.turnNo === turnNo)).length;
+      const missingTraceCount = traces.filter((trace) => !trace?.reasoning.trim()).length;
+      const isComplete = dialogue.length === turnCount
+        && dialogue.every((turn, i) => turn.turnNo === i + 1 && turn.turnCount === turnCount);
+      if (!isComplete || missingTraceCount > 0) {
         skippedDialogues++;
-        skippedMissingTurns += missingCount;
+        skippedIncompleteDialogues++;
+        skippedMissingTurns += missingTurnCount + missingTraceCount;
+        continue;
+      }
+      const finalTurn = dialogue[dialogue.length - 1];
+      if (options.tiers?.length && !options.tiers.includes(inferThinkTier(countContentChars(finalTurn.answer)))) {
+        skippedDialogues++;
+        skippedTierDialogues++;
         continue;
       }
       const hasTools = dialogue.some((t) => Boolean(t.toolSteps && t.toolSteps.length > 0));
@@ -255,8 +284,10 @@ export function buildReasoningExportDataset(
         const trace = traces[i]!;
         messages.push({ role: "user", content: turn.question });
         if (turn.toolSteps && turn.toolSteps.length > 0 && variant) {
+          omittedNativeToolThoughts += turn.toolSteps.filter((step) => step.preCallThought?.trim()).length;
           messages.push(...buildToolStepMessages(turn.toolSteps, variant, {
             format,
+            thoughtPolicy: TOOL_THOUGHT_POLICY,
             callIdPrefix: `t${turn.turnNo}`,
           }));
         }
@@ -342,6 +373,8 @@ export function buildReasoningExportDataset(
     val,
     skippedMissingTurns,
     skippedDialogues,
+    skippedTierDialogues,
+    skippedIncompleteDialogues,
     includedSourceRunIds: [...sourceRunSet].sort((a, b) => a - b),
     includedReasoningRunIds: [...reasoningRunSet].sort((a, b) => a - b),
     profileDistribution,
@@ -352,6 +385,10 @@ export function buildReasoningExportDataset(
     valVideoCount: new Set(val.map((r) => r.videoKey)).size,
     expandTurns,
     format,
+    toolThoughtPolicy: TOOL_THOUGHT_POLICY,
+    omittedNativeToolThoughts,
+    replacementToolThoughts: 0,
+    trainingProjectionVersion: REASONING_TRAINING_PROJECTION_VERSION,
   };
 }
 
@@ -539,6 +576,10 @@ export function buildExportManifest(input: {
     ...(input.reasoningRunId !== undefined ? { reasoningRunId: input.reasoningRunId } : { reasoningRunId: "latest-any" }),
     format: input.result.format,
     expandTurns: input.result.expandTurns,
+    toolThoughtPolicy: input.result.toolThoughtPolicy,
+    omittedNativeToolThoughts: input.result.omittedNativeToolThoughts,
+    replacementToolThoughts: input.result.replacementToolThoughts,
+    trainingProjectionVersion: input.result.trainingProjectionVersion,
     recommendedMsSwiftArgs: input.result.format === "inline"
       ? [
           "--model_type",
@@ -566,6 +607,8 @@ export function buildExportManifest(input: {
     tierDistribution: input.result.tierDistribution,
     skippedMissingTurns: input.result.skippedMissingTurns,
     skippedDialogues: input.result.skippedDialogues,
+    skippedTierDialogues: input.result.skippedTierDialogues,
+    skippedIncompleteDialogues: input.result.skippedIncompleteDialogues,
     materialCount: input.result.materialCount,
     trainVideoCount: input.result.trainVideoCount,
     valVideoCount: input.result.valVideoCount,

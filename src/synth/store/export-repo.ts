@@ -23,16 +23,16 @@ export class ExportRepository {
     return formatSamplesJsonl(this.exportRunSamples(runId, options));
   }
 
-  private queryCandidateRuns(options: MergedExportOptions): ExportRunCandidate[] {
-    type RunRow = { id: number; kind: string; export_policy_json: string };
+  queryCandidateRuns(options: MergedExportOptions): ExportRunCandidate[] {
+    type RunRow = { id: number; kind: string; status: string; import_key: string | null; config_json: string; export_policy_json: string };
     const rows = options.allFormal
-      ? this.db.prepare("SELECT id, kind, export_policy_json FROM runs WHERE kind = 'answer_judge' ORDER BY id").all() as RunRow[]
+      ? this.db.prepare("SELECT id, kind, status, import_key, config_json, export_policy_json FROM runs WHERE kind = 'answer_judge' ORDER BY id").all() as RunRow[]
       : [...new Set(options.runIds ?? [])].flatMap((id) => {
           if (!Number.isSafeInteger(id) || id < 1) throw new Error(`无效的 run_id：${id}`);
-          const row = this.db.prepare("SELECT id, kind, export_policy_json FROM runs WHERE id = ?").get(id) as RunRow | undefined;
+          const row = this.db.prepare("SELECT id, kind, status, import_key, config_json, export_policy_json FROM runs WHERE id = ?").get(id) as RunRow | undefined;
           return row ? [row] : [];
         });
-    return rows.map((row) => ({ id: Number(row.id), kind: row.kind, exportPolicy: JSON.parse(row.export_policy_json) as Record<string, unknown> }));
+    return rows.map((row) => ({ id: Number(row.id), kind: row.kind, status: row.status, importKey: row.import_key, config: JSON.parse(row.config_json) as Record<string, unknown>, exportPolicy: JSON.parse(row.export_policy_json) as Record<string, unknown> }));
   }
 
   private queryCandidateTurns(runIds: number[], options: MergedExportOptions): ResultTurnRow[] {

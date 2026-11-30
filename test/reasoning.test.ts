@@ -83,6 +83,9 @@ function seedUnifiedDb(dbPath: string): {
       sourcePath: "data/BV1VIDEOB.md",
     });
 
+    store.assignVideoSplit({ videoKey: "BV1VIDEOA", split: "train", method: "manual" });
+    store.assignVideoSplit({ videoKey: "BV1VIDEOB", split: "train", method: "manual" });
+
     const qRunId = store.createRun({
       kind: "question_generation",
       maxAttempts: 1,

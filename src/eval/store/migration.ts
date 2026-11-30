@@ -7,6 +7,7 @@ import { ensureProbeBuildSchema } from "./build-plan-schema.js";
 import { migrateLegacyProbeBuildPlans, type LegacyBuildMigrationReport } from "./legacy-build-plans.js";
 import { ensureEvalSchema } from "./schema-sql.js";
 import { EVAL_SCHEMA_VERSION } from "./types.js";
+import { ensureBatchSchema, BATCH_TABLES } from "./batch-repo.js";
 
 const LEGACY_TABLES = [
   "source_materials", "probe_runs", "probes", "probe_turns", "probe_calibrations",
@@ -32,6 +33,7 @@ export interface EvalMigrationReport {
   integrityCheck: string[];
   foreignKeyViolations: Array<Record<string, unknown>>;
   legacy: LegacyBuildMigrationReport;
+  legacyUnverified: { calibrations: number; scores: number; probeIds: number[]; evalRunIds: number[] };
 }
 
 export interface EvalMigrationOptions {
@@ -56,7 +58,7 @@ function snapshot(db: DatabaseSync): EvalMigrationSnapshot {
     counts[table] = rows.length;
     return [table, rows];
   });
-  for (const table of BUILD_TABLES) {
+  for (const table of [...BUILD_TABLES, ...BATCH_TABLES]) {
     counts[table] = tables.has(table) ? Number(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()!.n) : 0;
   }
   const suites = db.prepare("SELECT id,sha256,manifest_json FROM suite_versions ORDER BY id").all().map(row => ({
@@ -93,15 +95,51 @@ function existingLegacyReport(db: DatabaseSync): LegacyBuildMigrationReport {
   };
 }
 
-function migrateV3ToV4(db: DatabaseSync, before: EvalMigrationSnapshot): Pick<EvalMigrationReport, "after" | "legacy" | "integrityCheck" | "foreignKeyViolations"> {
-  ensureProbeBuildSchema(db);
-  ensureRunOwnerColumn(db, "probe_runs");
-  ensureRunOwnerColumn(db, "eval_runs");
-  const legacy = migrateLegacyProbeBuildPlans(db);
+function legacyUnverified(db: DatabaseSync): EvalMigrationReport["legacyUnverified"] {
+  return {
+    calibrations: Number(db.prepare("SELECT count(*) AS n FROM probe_calibrations").get()!.n),
+    scores: Number(db.prepare("SELECT count(*) AS n FROM eval_scores").get()!.n),
+    probeIds: db.prepare("SELECT DISTINCT probe_id FROM probe_calibrations ORDER BY probe_id")
+      .all().map(row => Number(row.probe_id)),
+    evalRunIds: db.prepare(`
+      SELECT DISTINCT p.eval_run_id FROM eval_scores s JOIN eval_predictions p ON p.id=s.prediction_id
+      ORDER BY p.eval_run_id
+    `).all().map(row => Number(row.eval_run_id)),
+  };
+}
+
+function protectLegacyScores(db: DatabaseSync): void {
+  for (const table of ["probe_calibrations", "eval_scores"]) {
+    const maxId = Number(db.prepare(`SELECT coalesce(max(id),0) AS n FROM ${table}`).get()!.n);
+    for (const operation of ["UPDATE", "DELETE"]) {
+      db.exec(`
+        CREATE TRIGGER IF NOT EXISTS legacy_${table}_${operation.toLowerCase()}
+        BEFORE ${operation} ON ${table} WHEN OLD.id <= ${maxId}
+        BEGIN SELECT RAISE(ABORT,'legacy_read_only'); END;
+      `);
+    }
+  }
+}
+
+function migrateToV5(db: DatabaseSync, before: EvalMigrationSnapshot): Pick<EvalMigrationReport,
+  "after" | "legacy" | "legacyUnverified" | "integrityCheck" | "foreignKeyViolations"> {
+  const version = String(db.prepare("SELECT value FROM eval_meta WHERE key='schema_version'").get()!.value);
+  let legacyReport: LegacyBuildMigrationReport;
+  if (version === "3") {
+    ensureProbeBuildSchema(db);
+    ensureRunOwnerColumn(db, "probe_runs");
+    ensureRunOwnerColumn(db, "eval_runs");
+    legacyReport = migrateLegacyProbeBuildPlans(db);
+    db.prepare("UPDATE eval_meta SET value='4' WHERE key='schema_version'").run();
+  } else {
+    legacyReport = existingLegacyReport(db);
+  }
+  ensureBatchSchema(db);
+  protectLegacyScores(db);
   db.prepare("UPDATE eval_meta SET value=? WHERE key='schema_version'").run(EVAL_SCHEMA_VERSION);
   const after = snapshot(db);
   verifyPreserved(before, after);
-  return { after, legacy, ...integrity(db) };
+  return { after, legacy: legacyReport, legacyUnverified: legacyUnverified(db), ...integrity(db) };
 }
 
 async function createSnapshot(db: DatabaseSync, path: string, ownerToken: string, before: EvalMigrationSnapshot): Promise<void> {
@@ -121,7 +159,7 @@ async function createSnapshot(db: DatabaseSync, path: string, ownerToken: string
 }
 
 /**
- * Explicit, additive v3→v4 migration. The writer session spans backup and the single migration
+ * Explicit, additive v3→v4→v5 or v4→v5 migration. The writer session spans backup and the single migration
  * transaction; no legacy probe, turn, calibration, suite, prediction or score is rewritten.
  */
 export async function migrateEvalDatabase(path: string, options: EvalMigrationOptions = {}): Promise<EvalMigrationReport> {
@@ -138,7 +176,7 @@ export async function migrateEvalDatabase(path: string, options: EvalMigrationOp
     const before = snapshot(db);
     const common = { databasePath, dryRun: Boolean(options.dryRun), fromVersion, toVersion: EVAL_SCHEMA_VERSION, before };
     if (fromVersion === EVAL_SCHEMA_VERSION) {
-      return { ...common, backupPath: null, migrated: false, after: before, legacy: existingLegacyReport(db), ...integrity(db) };
+      return { ...common, backupPath: null, migrated: false, after: before, legacy: existingLegacyReport(db), legacyUnverified: legacyUnverified(db), ...integrity(db) };
     }
     if (options.dryRun) {
       const temporaryDirectory = await mkdtemp(join(dirname(databasePath), ".eval-migration-"));
@@ -150,7 +188,7 @@ export async function migrateEvalDatabase(path: string, options: EvalMigrationOp
         try {
           copied.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000");
           copiedSession = new TaskSession(copied, "eval:migrate:dry-run");
-          const result = copiedSession.mutate(() => migrateV3ToV4(copied, before));
+          const result = copiedSession.mutate(() => migrateToV5(copied, before));
           return { ...common, backupPath: null, migrated: true, ...result };
         } finally {
           try { copiedSession?.release(); } finally { copied.close(); }
@@ -159,10 +197,10 @@ export async function migrateEvalDatabase(path: string, options: EvalMigrationOp
         await rm(temporaryDirectory, { recursive: true, force: true });
       }
     }
-    backupPath = resolve(options.backupPath ?? `${databasePath}.v3-backup-${randomUUID()}.sqlite`);
+    backupPath = resolve(options.backupPath ?? `${databasePath}.v${fromVersion}-backup-${randomUUID()}.sqlite`);
     await createSnapshot(db, backupPath, session.ownerToken, before);
     try {
-      const result = session.mutate(() => migrateV3ToV4(db, before));
+      const result = session.mutate(() => migrateToV5(db, before));
       return { ...common, backupPath, migrated: true, ...result };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);

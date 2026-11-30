@@ -63,7 +63,7 @@ test("v3 migration preserves all business data and frozen suites while recording
     fixture.close();
     const report = await migrateEvalDatabase(path, { backupPath });
     assert.equal(report.fromVersion, "3");
-    assert.equal(report.toVersion, "4");
+    assert.equal(report.toVersion, "5");
     assert.equal(report.migrated, true);
     assert.equal(report.backupPath, backupPath);
     assert.deepEqual(report.integrityCheck, ["ok"]);
@@ -81,7 +81,7 @@ test("v3 migration preserves all business data and frozen suites while recording
       assert.deepEqual(legacyData(migrated), original);
       assert.deepEqual(legacyData(backedUp), original);
       assert.equal(backedUp.prepare("SELECT value FROM eval_meta WHERE key='schema_version'").get()?.value, "3");
-      assert.equal(migrated.prepare("SELECT value FROM eval_meta WHERE key='schema_version'").get()?.value, "4");
+      assert.equal(migrated.prepare("SELECT value FROM eval_meta WHERE key='schema_version'").get()?.value, "5");
       assert.equal(migrated.prepare("SELECT status FROM probe_build_slots WHERE probe_id=1").get()?.status, "accepted");
     } finally { migrated.close(); backedUp.close(); }
   } finally { await rm(dir, { recursive: true, force: true }); }
@@ -98,7 +98,7 @@ test("dry-run migrates a temporary snapshot and cleans it while leaving the sour
     assert.equal(report.dryRun, true);
     assert.equal(report.backupPath, null);
     assert.equal(report.fromVersion, "3");
-    assert.equal(report.toVersion, "4");
+    assert.equal(report.toVersion, "5");
     assert.equal(report.after.counts.probe_build_slots, 2);
     assert.deepEqual(report.integrityCheck, ["ok"]);
     assert.deepEqual(report.foreignKeyViolations, []);
@@ -140,7 +140,7 @@ test("a failure after legacy slot insertion rolls back all schema and data chang
       assert.equal(source.prepare("SELECT count(*) AS n FROM runtime_task_lock").get()?.n, 0);
       source.exec("DROP TRIGGER fixture_migration_failure");
     } finally { source.close(); saved.close(); }
-    assert.equal((await migrateEvalDatabase(path, { backupPath: join(dir, "retry.sqlite") })).toVersion, "4");
+    assert.equal((await migrateEvalDatabase(path, { backupPath: join(dir, "retry.sqlite") })).toVersion, "5");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -152,8 +152,8 @@ test("repeating the migration creates no duplicate plans, slots, or backup", asy
     const first = await migrateEvalDatabase(path);
     assert.ok(first.backupPath);
     const second = await migrateEvalDatabase(path, { backupPath: first.backupPath });
-    assert.equal(second.fromVersion, "4");
-    assert.equal(second.toVersion, "4");
+    assert.equal(second.fromVersion, "5");
+    assert.equal(second.toVersion, "5");
     assert.equal(second.migrated, false);
     assert.equal(second.backupPath, null);
     assert.equal(second.legacy.createdPlans, 0);
@@ -309,12 +309,12 @@ test("dry-run foreign-key validation failure preserves the source and removes it
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test("fresh eval database initializes v4 after its writer coordination table is claimed", () => {
+test("fresh eval database initializes v5 after its writer coordination table is claimed", () => {
   const db = new DatabaseSync(":memory:");
   const session = new TaskSession(db, "eval:test");
   try {
     session.mutate(() => ensureEvalSchemaV3(db, false));
-    assert.equal(db.prepare("SELECT value FROM eval_meta WHERE key = 'schema_version'").get()?.value, "4");
+    assert.equal(db.prepare("SELECT value FROM eval_meta WHERE key = 'schema_version'").get()?.value, "5");
     assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name = 'probe_build_plans'").get());
     assert.ok(db.prepare("PRAGMA table_info(eval_runs)").all().some(column => column.name === "owner_token"));
   } finally { session.release(); db.close(); }

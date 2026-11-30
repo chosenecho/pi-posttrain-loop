@@ -1,0 +1,5 @@
+# Preserve Archify source/artifact bytes and delivery hashes across platforms.
+docs/diagrams/** text eol=lf
+# Archify emits whitespace in its standalone viewer and SVG stylesheets.
+docs/diagrams/*.html -whitespace linguist-generated=true
+docs/diagrams/*.svg -whitespace linguist-generated=true

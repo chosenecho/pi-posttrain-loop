@@ -111,7 +111,7 @@ test("generic tool schema randomization keeps tools, tool_calls, and tool role s
     const variant = pickWebSearchToolVariant(rng, true);
     seenNames.add(variant.name);
     const def = buildToolDefinition(variant);
-    const msgs = buildToolStepMessages(steps, variant, { format: "inline", callIdPrefix: "t1" });
+    const msgs = buildToolStepMessages(steps, variant, { format: "inline", thoughtPolicy: "native", callIdPrefix: "t1" });
 
     assert.equal(msgs.length, 2);
     const assistantMsg = msgs[0]!;
@@ -196,7 +196,7 @@ test("end-to-end search dialogue loop, SQLite tool steps, CoT backfill, and gene
       maxAttempts: 2,
       maxTurns: 1,
       questionIds: [qSearch.record.id],
-      config: { profile: "search", mode: "test" },
+      config: { profile: "search", mode: "live" },
       exportPolicy: { format: "messages_jsonl", split: "train", training_enabled: true },
     });
 
@@ -207,7 +207,7 @@ test("end-to-end search dialogue loop, SQLite tool steps, CoT backfill, and gene
       maxAttempts: 2,
       maxTurns: 1,
       questionIds: [qTrap.record.id],
-      config: { profile: "trap", mode: "test" },
+      config: { profile: "trap", mode: "live" },
       exportPolicy: { format: "messages_jsonl", split: "train", training_enabled: true },
     });
 
@@ -237,7 +237,7 @@ test("end-to-end search dialogue loop, SQLite tool steps, CoT backfill, and gene
     store.close();
   }
 
-  // CoT backfill + export should see toolSteps and emit both pre-call thinking and post-tool CoT
+  // CoT training omits native pre-call thoughts; audit retains them alongside backfilled CoT.
   const rStore = new ReasoningStore(dbPath);
   const seenCotWriterInputs: Array<Record<string, unknown>> = [];
   try {
@@ -275,7 +275,9 @@ test("end-to-end search dialogue loop, SQLite tool steps, CoT backfill, and gene
 
     assert.equal(cotSearch.tools?.length, 1);
     assert.deepEqual(cotSearch.messages.map((m) => m.role), ["user", "assistant", "tool", "assistant"]);
-    assert.match(cotSearch.messages[1]!.content, /<think>\n具体核实数字不能瞎蒙/);
+    assert.equal(cotSearch.messages[1]!.content, "");
+    assert.equal(cotSearch.messages[1]!.reasoning_content, undefined);
+    assert.equal(exported.omittedNativeToolThoughts, 1);
     assert.equal(cotSearch.messages[1]!.tool_calls?.[0]?.function.name, cotSearch.tools![0]!.function.name);
     assert.match(cotSearch.messages[3]!.content, /<think>\n核实完官方数了/);
     assert.equal(cotTrap.tools?.length, 1);
@@ -285,6 +287,7 @@ test("end-to-end search dialogue loop, SQLite tool steps, CoT backfill, and gene
     const traces = rStore.queryRunTracesWithContext(backfill.reasoningRunId);
     const md = formatReviewMarkdown(run, traces);
     assert.match(md, /检索工具调用轨迹/);
+    assert.match(md, /调用前思考：具体核实数字不能瞎蒙/);
   } finally {
     rStore.close();
   }
@@ -458,7 +461,7 @@ test("todo and clarify profiles load ready bundles, persist task_spec_json, and 
       prompts: { answer: "todo answer", judge: "todo judge" },
       maxAttempts: 2,
       maxTurns: 1,
-      config: { profile: "todo", mode: "test" },
+      config: { profile: "todo", mode: "live" },
       exportPolicy: { format: "messages_jsonl", split: "train", training_enabled: true },
       runSearchAnswer: async (req) => {
         // Internal _taskSpec is passed to runner so simulator can read it
@@ -488,7 +491,7 @@ test("todo and clarify profiles load ready bundles, persist task_spec_json, and 
       prompts: { answer: "clarify answer", judge: "clarify judge" },
       maxAttempts: 2,
       maxTurns: 1,
-      config: { profile: "clarify", mode: "test" },
+      config: { profile: "clarify", mode: "live" },
       exportPolicy: { format: "messages_jsonl", split: "train", training_enabled: true },
       runSearchAnswer: async (req) => {
         assert.equal(req.input._questionMode, "clarify_question");

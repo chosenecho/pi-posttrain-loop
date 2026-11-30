@@ -179,7 +179,7 @@ export class DataMakerStore {
     return this.transaction(() => this.corpus.assignVideoSplit(input));
   }
 
-  getMaterialVideoAndSplitMap(): Map<number, { videoKey: string; videoId: string; split: DatasetSplit }> {
+  getMaterialVideoAndSplitMap(): Map<number, { videoKey: string; videoId: string; split: DatasetSplit; splitAssigned: boolean }> {
     return this.corpus.getMaterialVideoAndSplitMap();
   }
 
@@ -416,6 +416,10 @@ export class DataMakerStore {
 
   exportRunJsonl(runId: number, options: ExportOptions = {}): string {
     return this.exports.exportRunJsonl(runId, options);
+  }
+
+  queryExportRuns(options: MergedExportOptions) {
+    return this.exports.queryCandidateRuns(options);
   }
 
   exportMergedDataset(options: MergedExportOptions): MergedExportResult {
