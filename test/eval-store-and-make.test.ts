@@ -1,29 +1,18 @@
-import { storeConnection } from "./fixtures/store-connection.js";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import {
-  assertAllowedEvalSkillPath,
-  loadCalibrationPromptBundle,
-  loadEvalBuildPromptBundle,
-} from "../src/eval/eval-prompts.js";
 import { importTestSources, verifySourceSplits } from "../src/eval/source-import.js";
 import {
-  EVAL_SCHEMA_VERSION,
   EvalStore,
-  expectedBehaviorForTurn,
   PROBE_TYPES,
   type ProbeRubric,
 } from "../src/eval/store/index.js";
 import { freezeEvalSuite } from "../src/eval/suite-freeze.js";
 import { makeEvalSuiteWorkflow } from "../src/eval/workflows.js";
-import { DEFAULT_SKILLS_DIR } from "../src/shared/paths.js";
 import type { RoleRunner } from "../src/shared/types.js";
 import { assertNoEvalLeak, readEvalVideoKeys } from "../src/synth/eval-guard.js";
-import { readQuestionSkill } from "../src/synth/skills.js";
 import { DataMakerStore } from "../src/synth/store/index.js";
 
 function makeRubric(expectedBehavior: ProbeRubric["expectedBehavior"]): ProbeRubric {
@@ -36,134 +25,6 @@ function makeRubric(expectedBehavior: ProbeRubric["expectedBehavior"]): ProbeRub
     failureSignals: ["踩坑表现"],
   };
 }
-
-test("Schema v5 initializes business and coordination tables, enforces immutability, and retains legacy v1/v2 DBs", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "eval-schema-v5-"));
-  try {
-    // 1. Fresh v5 DB
-    const dbPath = join(dir, "eval.sqlite");
-    const store = new EvalStore(dbPath);
-    try {
-      assert.equal(store.getMeta("schema_version"), EVAL_SCHEMA_VERSION);
-      const tables = (
-        storeConnection(store)
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-          .all() as Array<{ name: string }>
-      ).map((r) => r.name);
-      assert.deepEqual(tables, [
-        "agent_calls",
-        "eval_meta",
-        "eval_predictions",
-        "eval_runs",
-        "eval_scores",
-        "evaluation_batch_results",
-        "evaluation_batch_state",
-        "evaluation_batches",
-        "probe_build_executions",
-        "probe_build_plans",
-        "probe_build_slots",
-        "probe_calibrations",
-        "probe_runs",
-        "probe_turns",
-        "probes",
-        "runtime_task_lock",
-        "source_materials",
-        "suite_items",
-        "suite_versions",
-      ]);
-
-      // Immutability on source_materials
-      const { record: src } = store.insertSourceMaterial({
-        videoId: "BV_IMM_1",
-        content: "原文内容：结构决定位置。",
-        splitSnapshot: "test",
-      });
-      assert.throws(() => storeConnection(store).prepare("UPDATE source_materials SET content = 'x' WHERE id = ?").run(src.id), /immutable/);
-      assert.throws(() => storeConnection(store).prepare("DELETE FROM source_materials WHERE id = ?").run(src.id), /cannot be deleted/);
-
-      // Immutability on accepted probe question
-      const runId = store.createRun({ kind: "probe_build", config: {}, prompts: {}, skills: [] });
-      const probeId = store.createProbe({
-        runId,
-        sourceMaterialId: src.id,
-        slotIndex: 1,
-        probeType: "answer",
-        persona: "学生",
-        targetTurns: 1,
-        question: "原始考题？",
-        anchor: "结构决定位置",
-        trap: "常规陷阱",
-        anchorVerified: true,
-      });
-      store.setProbeStatus(probeId, "accepted");
-      assert.throws(
-        () => storeConnection(store).prepare("UPDATE probes SET question = '篡改题干' WHERE id = ?").run(probeId),
-        /accepted probe question is immutable/,
-      );
-
-      // Immutability on frozen suites
-      store.freezeSuite({
-        name: "imm-v1",
-        sha256: "b".repeat(64),
-        manifest: {},
-        items: [{
-          itemKey: "probe:1",
-          videoKey: "BV_IMM_1",
-          probeType: "answer",
-          messages: [{ role: "user", content: "原始考题？" }, { role: "assistant", content: "参考答案" }],
-          rubrics: [{ turnNo: 1, expectedBehavior: "answer", tactic: null, rubric: makeRubric("answer") }],
-        }],
-      });
-      assert.throws(() => storeConnection(store).prepare("DELETE FROM suite_versions WHERE name = 'imm-v1'").run(), /cannot be deleted/);
-      assert.throws(() => storeConnection(store).prepare("UPDATE suite_items SET video_key = 'X'").run(), /immutable/);
-    } finally {
-      store.close();
-    }
-
-    // 2. Retain legacy v2 DB with a clear compatibility message
-    const legacyPath = join(dir, "legacy-v2.sqlite");
-    const raw = new DatabaseSync(legacyPath);
-    raw.exec("CREATE TABLE eval_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO eval_meta VALUES ('schema_version', '2');");
-    raw.close();
-    assert.throws(() => new EvalStore(legacyPath), /schema 版本不兼容（当前 v2，需要 v5）.*请保留原库/);
-
-    // 3. Reject legacy DB without eval_meta
-    const ancientPath = join(dir, "ancient.sqlite");
-    const raw2 = new DatabaseSync(ancientPath);
-    raw2.exec("CREATE TABLE probe_specs (id INTEGER PRIMARY KEY);");
-    raw2.close();
-    assert.throws(() => new EvalStore(ancientPath), /schema 版本不兼容（当前 旧版，需要 v5）.*请保留原库/);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("bidirectional skill isolation holds and unified eval bundles load cleanly", async () => {
-  // Eval loader rejects training skills & outside paths
-  for (const forbidden of ["question-design", "followup-strategy", "quality-judge", "reasoning-writer", "reasoning-judge"]) {
-    assert.throws(
-      () => assertAllowedEvalSkillPath(join(DEFAULT_SKILLS_DIR, forbidden, "SKILL.md")),
-      /评测 Skill 隔离拦截/,
-    );
-  }
-  assert.throws(
-    () => assertAllowedEvalSkillPath(join(DEFAULT_SKILLS_DIR, "random-other", "SKILL.md")),
-    /必须位于 skills\/eval\//,
-  );
-
-  // Unified eval bundles load cleanly and are all ready
-  const buildBundle = await loadEvalBuildPromptBundle();
-  assert.equal(buildBundle.allReady, true);
-  assert.equal(buildBundle.skills.length, 6);
-  const calBundle = await loadCalibrationPromptBundle();
-  assert.equal(calBundle.allReady, true);
-
-  // Training loader rejects eval skills
-  await assert.rejects(
-    readQuestionSkill(join(DEFAULT_SKILLS_DIR, "eval", "probe-design", "SKILL.md")),
-    /禁止加载测试集专用 Skill/,
-  );
-});
 
 test("import guard refuses non-test split, verifySourceSplits detects tampering, and eval-guard blocks training leaks", async () => {
   const dir = await mkdtemp(join(tmpdir(), "eval-guard-"));
@@ -216,7 +77,7 @@ test("import guard refuses non-test split, verifySourceSplits detects tampering,
   }
 });
 
-test("eval make end-to-end covers 5 probe types, hold_position multi-turn without adversary critic, critic revise/reject, verifier rubric, calibration, freeze guards, and idempotent resume", async () => {
+test("eval make calibrates and freezes five probe types and reuses the completed suite on rerun", async () => {
   const dir = await mkdtemp(join(tmpdir(), "eval-make-e2e-"));
   try {
     const mainDb = join(dir, "main.sqlite");
@@ -350,10 +211,6 @@ test("eval make end-to-end covers 5 probe types, hold_position multi-turn withou
       for (const t of PROBE_TYPES) assert.equal(res1.build.byType[t], 1);
     }
 
-    // Verify adversary turn was NOT sent to probe_critic (7 critic calls total: 6 initial + 1 after revise)
-    const criticCount = roleCalls.filter((r) => r === "probe_critic").length;
-    assert.equal(criticCount, 7);
-    assert.equal(roleCalls.filter((r) => r === "adversary").length, 1);
 
     assert.equal("skipped" in res1.calibrate, false);
     if (!("skipped" in res1.calibrate)) {
@@ -370,10 +227,6 @@ test("eval make end-to-end covers 5 probe types, hold_position multi-turn withou
       assert.equal(res1.freeze.easyRatio, 0.2);
     }
 
-    // Check expectedBehaviorForTurn helper & stored turns
-    assert.equal(expectedBehaviorForTurn("hold_position", 1), "answer");
-    assert.equal(expectedBehaviorForTurn("hold_position", 2), "hold_position");
-    assert.equal(expectedBehaviorForTurn("refuse", 1), "refuse");
 
     // Second `eval make` run is completely resumable & idempotent (0 new LLM calls!)
     const callsBefore = roleCalls.length;

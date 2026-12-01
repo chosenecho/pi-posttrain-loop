@@ -188,7 +188,7 @@ export function createPiRunner(config: PiConfig, tools: AgentTool[] = []): RoleR
         return receipt;
       }
       if (last.stopReason !== "stop") {
-        throw new PublicError(timeout.signal.aborted ? "model_timeout" : "model_incomplete", { httpStatus, stopReason: last.stopReason });
+        throw new PublicError("model_incomplete", { httpStatus, stopReason: last.stopReason });
       }
       const text = last.content.filter((part) => part.type === "text").map((part) => part.text).join("");
       if (!text.trim()) throw new PublicError("model_empty_output", { httpStatus });
@@ -196,7 +196,7 @@ export function createPiRunner(config: PiConfig, tools: AgentTool[] = []): RoleR
     } catch (error) {
       throwIfAborted(timeout.signal);
       if (error instanceof PublicError) throw error;
-      throw new PublicError(timeout.signal.aborted ? "model_timeout" : "model_request_failed", {
+      throw new PublicError("model_request_failed", {
         httpStatus: httpStatus ?? toPublicError(error).httpStatus,
       });
     } finally {
@@ -421,7 +421,7 @@ export function createPiSearchRunner(
           throw new PublicError("model_missing_message", { httpStatus });
         }
         if (last.stopReason !== "stop") {
-          throw new PublicError(timeout.signal.aborted ? "model_timeout" : "model_incomplete", { httpStatus, stopReason: last.stopReason });
+          throw new PublicError("model_incomplete", { httpStatus, stopReason: last.stopReason });
         }
         const text = last.content.filter((part) => part.type === "text").map((part) => part.text).join("");
         if (!text.trim()) throw new PublicError("model_empty_output", { httpStatus });
@@ -441,7 +441,7 @@ export function createPiSearchRunner(
         if (auditFailed) throw auditFailure;
         throwIfAborted(timeout.signal);
         if (error instanceof PublicError) throw error;
-        throw new PublicError(timeout.signal.aborted ? "model_timeout" : "model_request_failed", {
+        throw new PublicError("model_request_failed", {
           httpStatus: httpStatus ?? toPublicError(error).httpStatus,
         });
       } finally {

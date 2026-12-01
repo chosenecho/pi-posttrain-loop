@@ -299,11 +299,7 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
               throwIfAborted(signal);
               answerText = searchRes.answer;
               attemptToolSteps = searchRes.toolSteps;
-              store.transaction(() => {
-                store.finishModelCall(callId, answerText);
-                store.recordAttemptAnswer(attemptId, answerText);
-                store.recordAttemptToolSteps(attemptId, attemptToolSteps);
-              });
+              store.commitAnswer(callId, answerText, attemptId, answerText, attemptToolSteps);
             } catch (error) {
               const publicMsg = publicErrorMessage(error);
               const finalMsg = callMaxAttempts > 1 ? `重试 ${callMaxAttempts} 次后仍失败：${publicMsg}` : publicMsg;
@@ -326,18 +322,11 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
             });
             throwIfAborted(signal);
             answerText = answerCall.parsed;
-            store.transaction(() => {
-              store.finishModelCall(answerCall.callId, answerCall.output);
-              store.recordAttemptAnswer(attemptId, answerText);
-            });
+            store.commitAnswer(answerCall.callId, answerCall.output, attemptId, answerText);
           }
         } catch (error) {
           const msg = publicErrorMessage(error);
-          store.transaction(() => {
-            store.finishAttemptError(attemptId, msg);
-            store.finishTurnNonPass(turnId, "error", { error: msg });
-            store.finishRunItemNonPass(runItemId, "error", { error: msg });
-          });
+          store.failDialogueAttempt(runItemId, turnId, attemptId, msg);
           rethrowIfAborted(error, signal);
           itemErrors++;
           itemFailed = true;
@@ -423,11 +412,7 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
           feedback = review.feedback;
         } catch (error) {
           const msg = publicErrorMessage(error);
-          store.transaction(() => {
-            store.finishAttemptError(attemptId, msg);
-            store.finishTurnNonPass(turnId, "error", { error: msg });
-            store.finishRunItemNonPass(runItemId, "error", { error: msg });
-          });
+          store.failDialogueAttempt(runItemId, turnId, attemptId, msg);
           rethrowIfAborted(error, signal);
           itemErrors++;
           itemFailed = true;
@@ -477,9 +462,7 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
           currentUserContent = decision.user;
         } catch (error) {
           const msg = publicErrorMessage(error);
-          store.transaction(() => {
-            store.finishRunItemNonPass(runItemId, "error", { error: msg });
-          });
+          store.finishRunItemNonPass(runItemId, "error", { error: msg });
           rethrowIfAborted(error, signal);
           itemErrors++;
           options.onProgress?.(`${turnTag} followup error${callMaxAttempts > 1 ? "（已丢弃本题）" : ""}: ${msg}`);

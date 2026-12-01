@@ -1,5 +1,5 @@
 import { realpathSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { nonEmpty } from "./schema.js";
 
 interface FileIdentity {
@@ -61,6 +61,7 @@ function sameFile(a: FileIdentity, b: FileIdentity): boolean {
 export function resolveAndValidateOutputPlan<T extends Record<string, string | undefined>>(
   outputs: T,
   protectedFiles: readonly string[] = [],
+  protectedDirectories: readonly string[] = [],
 ): { [K in keyof T]: T[K] extends string ? string : string | undefined } {
   for (const path of [...Object.values(outputs), ...protectedFiles]) {
     if (path !== undefined) assertOrdinaryWindowsPath(path);
@@ -69,10 +70,15 @@ export function resolveAndValidateOutputPlan<T extends Record<string, string | u
     name, path === undefined ? undefined : resolve(nonEmpty(path, name)),
   ]));
   const protectedIdentities = protectedFiles.map(fileIdentity);
+  const protectedRoots = protectedDirectories.map((dir) => fileIdentity(dir).path);
   const seen: FileIdentity[] = [];
   for (const path of Object.values(resolved)) {
     if (path === undefined) continue;
     const identity = fileIdentity(path);
+    if (protectedRoots.some((root) => {
+      const rel = relative(root, identity.path);
+      return rel.split(/[\\/]/)[0] !== ".." && !isAbsolute(rel);
+    })) throw new Error("output_path_conflict: 输出路径不得位于受保护的输入目录");
     if ([...seen, ...protectedIdentities].some((other) => sameFile(identity, other))) {
       throw new Error("output_path_conflict: 输出路径必须互不相同且不得覆盖受保护文件");
     }
@@ -84,5 +90,5 @@ export function resolveAndValidateOutputPlan<T extends Record<string, string | u
 /** SQLite companions are protected even when they do not exist yet. */
 export function protectedDatabaseFiles(...paths: string[]): string[] {
   return paths.filter((path) => path !== ":memory:" && path !== "")
-    .flatMap((path) => [path, `${path}-wal`, `${path}-shm`]);
+    .flatMap((path) => [path, `${path}-wal`, `${path}-shm`, `${path}-journal`]);
 }

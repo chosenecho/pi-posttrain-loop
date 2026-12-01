@@ -26,15 +26,15 @@ export interface SynthRunPreset {
 }
 
 const TRAIN_DESCRIPTIONS: Record<SynthProfile, string> = {
-  standard: "训练集标准综合预设（历史兼容，train 分区 + standard Skill + core-first + 3 轮）",
-  short: "训练集短答预设（Easy 档组成，train 分区 + short Skill + core-first + 最多 2 轮）",
-  medium: "训练集中等长度预设（Easy 档组成，train 分区 + medium Skill + core-first + 最多 2 轮）",
+  standard: "训练集标准综合预设（历史兼容，train 分区 + standard Skill + core-first + 最多 3 轮）",
+  short: "训练集短答预设（Easy 档组成，train 分区 + short Skill + core-first + 最多 3 轮）",
+  medium: "训练集中等长度预设（Easy 档组成，train 分区 + medium Skill + core-first + 最多 3 轮）",
   long: "训练集长答预设（Medium 进阶档，train 分区 + long Skill + core-first + 最多 3 轮）",
   xlong: "训练集超长深挖预设（Hard 高难档组成，train 分区 + xlong Skill + core-first + 最多 3 轮）",
-  trap: "训练集陷阱拒答预设（Hard 高难档组成，train 分区 + trap Skill + core-first + 最多 2 轮 + 上限 2 题）",
-  search: "训练集独立搜索考证专项预设（联网搜证后回答，train 分区 + search Skill + core-first + 最多 2 轮 + 上限 2 题）",
-  todo: "训练集长流程规划预设（Pi todo 工具拆解 + 按需搜索，train 分区 + todo Skill + core-first + 最多 2 轮 + 上限 2 题）",
-  clarify: "训练集反问澄清预设（Pi question/questionnaire 追问 + 用户模拟器，train 分区 + clarify Skill + core-first + 最多 2 轮 + 上限 2 题）",
+  trap: "训练集陷阱拒答预设（Hard 高难档组成，train 分区 + trap Skill + core-first + 最多 3 轮 + 上限 2 题）",
+  search: "训练集独立搜索考证专项预设（联网搜证后回答，train 分区 + search Skill + core-first + 最多 3 轮 + 上限 2 题）",
+  todo: "训练集长流程规划预设（Pi todo 工具拆解 + 按需搜索，train 分区 + todo Skill + core-first + 最多 3 轮 + 上限 2 题）",
+  clarify: "训练集反问澄清预设（Pi question/questionnaire 追问 + 用户模拟器，train 分区 + clarify Skill + core-first + 最多 3 轮 + 上限 2 题）",
 };
 
 export const SYNTH_RUN_PRESETS = Object.fromEntries([

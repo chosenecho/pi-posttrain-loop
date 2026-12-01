@@ -4,6 +4,16 @@ import type { DatasetSplit, QuestionMode, QuestionTaskSpec, SplitAssignMethod } 
 import { extractVideoKey, normalizeText, nowIso, sha256Hex } from "../../shared/utils.js";
 import { assertObjectJson, type MaterialRecord, type QuestionRecord, type VideoSplitRecord } from "./schema-sql.js";
 
+export interface InsertQuestionInput {
+  id?: number;
+  materialId: number;
+  question: string;
+  generationRunId?: number | null;
+  questionMode?: QuestionMode;
+  taskSpec?: QuestionTaskSpec | null;
+  createdAt?: string;
+}
+
 export class CorpusRepository {
   constructor(
     private readonly db: DatabaseSync,
@@ -103,15 +113,7 @@ export class CorpusRepository {
     return row;
   }
 
-  insertQuestion(input: {
-    id?: number;
-    materialId: number;
-    question: string;
-    generationRunId?: number | null;
-    questionMode?: QuestionMode;
-    taskSpec?: QuestionTaskSpec | null;
-    createdAt?: string;
-  }): { record: QuestionRecord; inserted: boolean } {
+  insertQuestion(input: InsertQuestionInput): { record: QuestionRecord; inserted: boolean } {
     const question = nonEmpty(input.question, "question");
     const createdAt = input.createdAt ?? nowIso();
     const generationRunId = input.generationRunId ?? null;

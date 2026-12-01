@@ -18,51 +18,46 @@ import {
 export class RunRepository {
   constructor(
     private readonly db: DatabaseSync,
-    private readonly transaction: <T>(fn: () => T) => T,
     private readonly hasTable: (name: string) => boolean,
     private readonly corpus: CorpusRepository,
     private readonly ownerToken?: string,
   ) {}
 
   markInterruptedRuns(timestamp = nowIso()): InterruptedCounts {
-    return this.transaction(() => {
-      const orphanRuns = "SELECT id FROM runs WHERE owner_token IS NULL OR owner_token != ?";
-      const owner = this.ownerToken ?? "";
-      const modelCalls = Number(this.db.prepare(
-        `UPDATE model_calls SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE status = 'running' AND run_id IN (${orphanRuns})`,
-      ).run(timestamp, owner).changes);
-      const orphanItems = `SELECT id FROM run_items WHERE run_id IN (${orphanRuns})`;
-      const orphanTurns = `SELECT id FROM turns WHERE run_item_id IN (${orphanItems})`;
-      const attempts = Number(this.db.prepare(
-        `UPDATE attempts SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE status = 'running' AND turn_id IN (${orphanTurns})`,
-      ).run(timestamp, owner).changes);
-      const turns = Number(this.db.prepare(
-        `UPDATE turns SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE status = 'running' AND run_item_id IN (${orphanItems})`,
-      ).run(timestamp, owner).changes);
-      const runItems = Number(this.db.prepare(
-        `UPDATE run_items SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE status IN ('pending', 'running') AND run_id IN (${orphanRuns})`,
-      ).run(timestamp, owner).changes);
-      const runs = Number(this.db.prepare(
-        "UPDATE runs SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE status = 'running' AND (owner_token IS NULL OR owner_token != ?)",
-      ).run(timestamp, owner).changes);
+    const orphanRuns = "SELECT id FROM runs WHERE owner_token IS NULL OR owner_token != ?";
+    const owner = this.ownerToken ?? "";
+    const modelCalls = Number(this.db.prepare(
+      `UPDATE model_calls SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE status = 'running' AND run_id IN (${orphanRuns})`,
+    ).run(timestamp, owner).changes);
+    const orphanItems = `SELECT id FROM run_items WHERE run_id IN (${orphanRuns})`;
+    const orphanTurns = `SELECT id FROM turns WHERE run_item_id IN (${orphanItems})`;
+    const attempts = Number(this.db.prepare(
+      `UPDATE attempts SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE status = 'running' AND turn_id IN (${orphanTurns})`,
+    ).run(timestamp, owner).changes);
+    const turns = Number(this.db.prepare(
+      `UPDATE turns SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE status = 'running' AND run_item_id IN (${orphanItems})`,
+    ).run(timestamp, owner).changes);
+    const runItems = Number(this.db.prepare(
+      `UPDATE run_items SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE status IN ('pending', 'running') AND run_id IN (${orphanRuns})`,
+    ).run(timestamp, owner).changes);
+    const runs = Number(this.db.prepare(
+      "UPDATE runs SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE status = 'running' AND (owner_token IS NULL OR owner_token != ?)",
+    ).run(timestamp, owner).changes);
 
-      return { runs, runItems, turns, attempts, modelCalls };
-    });
+    return { runs, runItems, turns, attempts, modelCalls };
   }
 
   interruptOwnedRun(runId: number, error?: string): InterruptedCounts {
-    return this.transaction(() => {
-      const owned = this.db.prepare("SELECT id FROM runs WHERE id = ? AND owner_token = ?").get(runId, this.ownerToken ?? "");
-      if (!owned) throw new Error("运行不属于当前写会话 [database_owner_lost]");
-      const timestamp = nowIso();
-      const modelCalls = Number(this.db.prepare("UPDATE model_calls SET status='interrupted', finished_at=COALESCE(finished_at, ?), error=COALESCE(error, ?) WHERE status='running' AND run_id=?").run(timestamp, error ?? null, runId).changes);
-      const items = "SELECT id FROM run_items WHERE run_id = ?";
-      const turnsQuery = `SELECT id FROM turns WHERE run_item_id IN (${items})`;
-      const attempts = Number(this.db.prepare(`UPDATE attempts SET status='interrupted', finished_at=COALESCE(finished_at, ?) WHERE status='running' AND turn_id IN (${turnsQuery})`).run(timestamp, runId).changes);
-      const turns = Number(this.db.prepare(`UPDATE turns SET status='interrupted', finished_at=COALESCE(finished_at, ?) WHERE status='running' AND run_item_id IN (${items})`).run(timestamp, runId).changes);
-      const runItems = Number(this.db.prepare("UPDATE run_items SET status='interrupted', finished_at=COALESCE(finished_at, ?) WHERE status IN ('pending','running') AND run_id=?").run(timestamp, runId).changes);
-      return { runs: 0, runItems, turns, attempts, modelCalls };
-    });
+    const owned = this.db.prepare("SELECT id FROM runs WHERE id = ? AND owner_token = ?").get(runId, this.ownerToken ?? "");
+    if (!owned) throw new Error("运行不属于当前写会话 [database_owner_lost]");
+    const timestamp = nowIso();
+    const modelCalls = Number(this.db.prepare("UPDATE model_calls SET status='interrupted', finished_at=COALESCE(finished_at, ?), error=COALESCE(error, ?) WHERE status='running' AND run_id=?").run(timestamp, error ?? null, runId).changes);
+    const items = "SELECT id FROM run_items WHERE run_id = ?";
+    const turnsQuery = `SELECT id FROM turns WHERE run_item_id IN (${items})`;
+    const attempts = Number(this.db.prepare(`UPDATE attempts SET status='interrupted', finished_at=COALESCE(finished_at, ?) WHERE status='running' AND turn_id IN (${turnsQuery})`).run(timestamp, runId).changes);
+    const turns = Number(this.db.prepare(`UPDATE turns SET status='interrupted', finished_at=COALESCE(finished_at, ?) WHERE status='running' AND run_item_id IN (${items})`).run(timestamp, runId).changes);
+    const runItems = Number(this.db.prepare("UPDATE run_items SET status='interrupted', finished_at=COALESCE(finished_at, ?) WHERE status IN ('pending','running') AND run_id=?").run(timestamp, runId).changes);
+    return { runs: 0, runItems, turns, attempts, modelCalls };
   }
 
   findRunByImportKey(importKey: string): RunRecord | undefined {
@@ -102,17 +97,15 @@ export class RunRepository {
   }
 
   createRunItems(runId: number, questionIds: number[]): Map<number, number> {
-    return this.transaction(() => {
-      const stmt = this.db.prepare(`
-        INSERT INTO run_items (run_id, question_id, status) VALUES (?, ?, 'pending')
-      `);
-      const map = new Map<number, number>();
-      for (const questionId of questionIds) {
-        const info = stmt.run(runId, questionId);
-        map.set(questionId, Number(info.lastInsertRowid));
-      }
-      return map;
-    });
+    const stmt = this.db.prepare(`
+      INSERT INTO run_items (run_id, question_id, status) VALUES (?, ?, 'pending')
+    `);
+    const map = new Map<number, number>();
+    for (const questionId of questionIds) {
+      const info = stmt.run(runId, questionId);
+      map.set(questionId, Number(info.lastInsertRowid));
+    }
+    return map;
   }
 
   startRunItem(runItemId: number, startedAt = nowIso()): void {
@@ -246,50 +239,46 @@ export class RunRepository {
     finishedAt?: string;
   }): { resultId?: number } {
     const finishedAt = input.finishedAt ?? nowIso();
-    return this.transaction(() => {
-      this.finishModelCall(input.judgeCallId, input.judgeOutputText, finishedAt);
-      this.finishAttemptReview(input.attemptId, input.review, finishedAt);
+    this.finishModelCall(input.judgeCallId, input.judgeOutputText, finishedAt);
+    this.finishAttemptReview(input.attemptId, input.review, finishedAt);
 
-      if (input.review.decision === "pass") {
+    if (input.review.decision === "pass") {
+      this.db.prepare(`
+        UPDATE turns SET status = 'pass', passed_attempt_id = ?, finished_at = ? WHERE id = ?
+      `).run(input.attemptId, finishedAt, input.turnId);
+      if (input.isFinalTurn) {
         this.db.prepare(`
-          UPDATE turns SET status = 'pass', passed_attempt_id = ?, finished_at = ? WHERE id = ?
-        `).run(input.attemptId, finishedAt, input.turnId);
-        if (input.isFinalTurn) {
-          this.db.prepare(`
-            UPDATE run_items SET status = 'pass', finished_at = ? WHERE id = ?
-          `).run(finishedAt, input.runItemId);
-          const info = this.db.prepare(`
-            INSERT INTO results (run_item_id, turn_count, created_at) VALUES (?, ?, ?)
-          `).run(input.runItemId, input.turnNo, finishedAt);
-          return { resultId: Number(info.lastInsertRowid) };
-        }
-        return {};
-      }
-
-      if (input.review.decision === "drop") {
-        this.finishTurnNonPass(input.turnId, "drop", { finishedAt });
-        this.finishRunItemNonPass(input.runItemId, "drop", { finishedAt });
-        return {};
-      }
-
-      if (input.exhaustedBudget) {
-        this.finishTurnNonPass(input.turnId, "exhausted", { finishedAt });
-        this.finishRunItemNonPass(input.runItemId, "exhausted", { finishedAt });
+          UPDATE run_items SET status = 'pass', finished_at = ? WHERE id = ?
+        `).run(finishedAt, input.runItemId);
+        const info = this.db.prepare(`
+          INSERT INTO results (run_item_id, turn_count, created_at) VALUES (?, ?, ?)
+        `).run(input.runItemId, input.turnNo, finishedAt);
+        return { resultId: Number(info.lastInsertRowid) };
       }
       return {};
-    });
+    }
+
+    if (input.review.decision === "drop") {
+      this.finishTurnNonPass(input.turnId, "drop", { finishedAt });
+      this.finishRunItemNonPass(input.runItemId, "drop", { finishedAt });
+      return {};
+    }
+
+    if (input.exhaustedBudget) {
+      this.finishTurnNonPass(input.turnId, "exhausted", { finishedAt });
+      this.finishRunItemNonPass(input.runItemId, "exhausted", { finishedAt });
+    }
+    return {};
   }
 
   finalizePassedRunItem(runItemId: number, turnCount: number, finishedAt = nowIso()): number {
-    return this.transaction(() => {
-      this.db.prepare(`
-        UPDATE run_items SET status = 'pass', finished_at = ? WHERE id = ?
-      `).run(finishedAt, runItemId);
-      const info = this.db.prepare(`
-        INSERT INTO results (run_item_id, turn_count, created_at) VALUES (?, ?, ?)
-      `).run(runItemId, turnCount, finishedAt);
-      return Number(info.lastInsertRowid);
-    });
+    this.db.prepare(`
+      UPDATE run_items SET status = 'pass', finished_at = ? WHERE id = ?
+    `).run(finishedAt, runItemId);
+    const info = this.db.prepare(`
+      INSERT INTO results (run_item_id, turn_count, created_at) VALUES (?, ?, ?)
+    `).run(runItemId, turnCount, finishedAt);
+    return Number(info.lastInsertRowid);
   }
 
   queryTargetQuestions(filter: {
@@ -408,26 +397,24 @@ export class RunRepository {
 
   recordAttemptToolSteps(attemptId: number, steps: ToolStep[], createdAt = nowIso()): void {
     if (steps.length === 0) return;
-    this.transaction(() => {
-      const insert = this.db.prepare(`
-        INSERT INTO attempt_tool_steps (
-          attempt_id, step_no, tool_name, arguments_json, tool_output, pre_call_thought, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      `);
-      for (let i = 0; i < steps.length; i++) {
-        const step = steps[i]!;
-        const stepNo = Number.isInteger(step.stepNo) && step.stepNo >= 1 ? step.stepNo : i + 1;
-        insert.run(
-          attemptId,
-          stepNo,
-          nonEmpty(step.toolName, "toolName"),
-          assertObjectJson(step.arguments, "toolStep.arguments"),
-          step.toolOutput,
-          step.preCallThought && step.preCallThought.trim() ? step.preCallThought.trim() : null,
-          createdAt,
-        );
-      }
-    });
+    const insert = this.db.prepare(`
+      INSERT INTO attempt_tool_steps (
+        attempt_id, step_no, tool_name, arguments_json, tool_output, pre_call_thought, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i]!;
+      const stepNo = Number.isInteger(step.stepNo) && step.stepNo >= 1 ? step.stepNo : i + 1;
+      insert.run(
+        attemptId,
+        stepNo,
+        nonEmpty(step.toolName, "toolName"),
+        assertObjectJson(step.arguments, "toolStep.arguments"),
+        step.toolOutput,
+        step.preCallThought && step.preCallThought.trim() ? step.preCallThought.trim() : null,
+        createdAt,
+      );
+    }
   }
 
   queryAttemptToolStepsMap(attemptIds: number[]): Map<number, ToolStep[]> {

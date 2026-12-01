@@ -254,23 +254,7 @@ export function createUnifiedSaveQuestionsTool(
     parameters: saveQuestionsParameters(expectedVideoId, maxQuestions, questionMode),
     async execute(_toolCallId, input) {
       const entries = validateUnifiedSaveInput(input, expectedVideoId, questionMode, options.profile);
-      const savedCount = store.transaction(() => {
-        let inserted = 0;
-        for (const entry of entries) {
-          if (maxQuestions !== undefined && inserted >= maxQuestions) {
-            break;
-          }
-          const res = store.insertQuestion({
-            materialId,
-            question: entry.question,
-            generationRunId,
-            questionMode: entry.questionMode,
-            taskSpec: entry.taskSpec,
-          });
-          if (res.inserted) inserted++;
-        }
-        return inserted;
-      });
+      const savedCount = store.insertQuestions(entries.map(entry => ({ ...entry, materialId, generationRunId })), maxQuestions);
       const receipt = { video_id: expectedVideoId, saved_count: savedCount, skipped_count: entries.length - savedCount };
       onSaved(receipt);
       return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: receipt };

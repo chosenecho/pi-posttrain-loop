@@ -91,10 +91,7 @@ function mapScoreRow(row: Record<string, unknown>): EvalScoreRecord {
 }
 
 export class EvalSuiteAndRunRepo {
-  constructor(
-    private readonly db: DatabaseSync,
-    private readonly transaction: <T>(fn: () => T) => T,
-  ) {}
+  constructor(private readonly db: DatabaseSync) {}
 
   freezeSuite(input: {
     name: string;
@@ -120,32 +117,15 @@ export class EvalSuiteAndRunRepo {
       );
     }
 
-    const suiteId = this.transaction(() => {
-      const res = this.db
-        .prepare(
-          `INSERT INTO suite_versions (name, item_count, sha256, manifest_json, frozen_at)
-           VALUES (?, ?, ?, ?, ?)`,
-        )
-        .run(name, input.items.length, input.sha256, JSON.stringify(input.manifest), nowIso());
-      const id = Number(res.lastInsertRowid);
-      const stmt = this.db.prepare(
-        `INSERT INTO suite_items
-         (suite_id, item_key, video_key, probe_type, difficulty, messages_json, rubrics_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      );
-      for (const item of input.items) {
-        stmt.run(
-          id,
-          item.itemKey,
-          item.videoKey,
-          item.probeType,
-          item.difficulty ?? null,
-          JSON.stringify(item.messages),
-          JSON.stringify(item.rubrics),
-        );
-      }
-      return id;
-    });
+    const res = this.db.prepare(`INSERT INTO suite_versions (name, item_count, sha256, manifest_json, frozen_at)
+      VALUES (?, ?, ?, ?, ?)`).run(name, input.items.length, input.sha256, JSON.stringify(input.manifest), nowIso());
+    const suiteId = Number(res.lastInsertRowid);
+    const stmt = this.db.prepare(`INSERT INTO suite_items
+      (suite_id, item_key, video_key, probe_type, difficulty, messages_json, rubrics_json) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+    for (const item of input.items) {
+      stmt.run(suiteId, item.itemKey, item.videoKey, item.probeType, item.difficulty ?? null,
+        JSON.stringify(item.messages), JSON.stringify(item.rubrics));
+    }
 
     const row = this.db.prepare("SELECT * FROM suite_versions WHERE id = ?").get(suiteId) as Record<string, unknown>;
     return { created: true, suite: mapSuiteRow(row) };

@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { rethrowIfAborted, throwIfAborted } from "./cancellation.js";
 
 export const DEFAULT_CALL_MAX_ATTEMPTS = 3;
@@ -20,16 +21,12 @@ export function validateCallRetryDelayMs(value: number): number {
 export async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   throwIfAborted(signal);
   if (ms <= 0) return;
-  await new Promise<void>((resolve, reject) => {
-    const cleanup = () => signal?.removeEventListener("abort", onAbort);
-    const timer = setTimeout(() => { cleanup(); resolve(); }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      cleanup();
-      try { throwIfAborted(signal); } catch (error) { reject(error); }
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
+  try {
+    await delay(ms, undefined, { signal });
+  } catch (error) {
+    throwIfAborted(signal);
+    throw error;
+  }
 }
 
 export async function runWithRetry<T>(options: {

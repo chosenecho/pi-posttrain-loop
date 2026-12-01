@@ -8,7 +8,6 @@
   "engines": { "node": ">=22.19.0" },
   "scripts": {
     "dm": "node --env-file-if-exists=.env --import tsx src/cli/index.ts",
-    "verify:publication": "node --import tsx scripts/verify-output-publication.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts",
     "check:ts": "npm run typecheck && npm test",

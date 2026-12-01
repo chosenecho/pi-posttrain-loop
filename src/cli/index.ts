@@ -6,11 +6,13 @@ import { SYNTH_EXPORT_PRESETS, SYNTH_RUN_PRESETS } from "../synth/presets.js";
 import { runCotCli } from "./cot.js";
 import { runEvalCli } from "./eval.js";
 import { runSynthCli } from "./synth.js";
+import { runStemCli } from "./stem.js";
 
 const ROOT_HELP = `pi-posttrain-loop 统一命令行入口（npm run dm -- <命令组> <子命令> [选项]）
 
 命令组：
   synth      问答与多轮对话合成（status | run | suite | questions | judge | export | demo）
+  stem       理工科教材现实答疑合成（status | run | export）
   cot        脱稿思考链（CoT）逆向补写与导出（status | backfill | review | export）
   eval       独立评测库与盲测流水线（make | evaluate | report | compare | inspect | suites）
   demo       快捷入口：等价于 synth demo（30 秒离线演示，零 API Key）
@@ -60,6 +62,10 @@ export async function runCli(args: string[]): Promise<void> {
     await runSynthCli(rest);
     return;
   }
+  if (group === "stem") {
+    await runStemCli(rest);
+    return;
+  }
   if (group === "cot") {
     await runCotCli(rest);
     return;
@@ -77,7 +83,7 @@ export async function runCli(args: string[]): Promise<void> {
     return;
   }
 
-  throw new Error(`未知命令组：${group}（可选：synth、cot、eval、demo、presets；使用 --help 查看说明）`);
+  throw new Error(`未知命令组：${group}（可选：synth、stem、cot、eval、demo、presets；使用 --help 查看说明）`);
 }
 
 const isEntrypoint = process.argv[1] !== undefined

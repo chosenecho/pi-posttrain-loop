@@ -5,7 +5,7 @@ import { validateMaxTurns } from "../../shared/schema.js";
 import { TaskSession, ensureRunOwnerColumn } from "../../shared/task-store.js";
 import type { DatasetSplit, Review, SplitAssignMethod, ToolStep, ToolAttempt } from "../../shared/types.js";
 import { createSeededRng, extractVideoKey, normalizeText, nowIso, sha256Hex } from "../../shared/utils.js";
-import { CorpusRepository } from "./corpus-repo.js";
+import { CorpusRepository, type InsertQuestionInput } from "./corpus-repo.js";
 import { ExportRepository } from "./export-repo.js";
 import { RunRepository } from "./run-repo.js";
 import { ToolAuditRepository } from "./tool-audit-repo.js";
@@ -106,9 +106,8 @@ export class DataMakerStore {
     }
 
     const hasTable = (name: string) => this.hasTable(name);
-    const tx = <T>(fn: () => T) => this.transaction(fn);
     this.corpus = new CorpusRepository(this.db, hasTable);
-    this.runs = new RunRepository(this.db, tx, hasTable, this.corpus, this.task?.ownerToken);
+    this.runs = new RunRepository(this.db, hasTable, this.corpus, this.task?.ownerToken);
     this.exports = new ExportRepository(this.db, hasTable, this.corpus, this.runs);
   }
 
@@ -187,16 +186,19 @@ export class DataMakerStore {
     return this.transaction(() => this.corpus.upsertMaterial(input));
   }
 
-  insertQuestion(input: {
-    id?: number;
-    materialId: number;
-    question: string;
-    generationRunId?: number | null;
-    questionMode?: import("./schema-sql.js").QuestionMode;
-    taskSpec?: import("./schema-sql.js").QuestionTaskSpec | null;
-    createdAt?: string;
-  }): { record: QuestionRecord; inserted: boolean } {
+  insertQuestion(input: InsertQuestionInput): { record: QuestionRecord; inserted: boolean } {
     return this.transaction(() => this.corpus.insertQuestion(input));
+  }
+
+  insertQuestions(inputs: readonly InsertQuestionInput[], maxNew = Infinity): number {
+    return this.transaction(() => {
+      let inserted = 0;
+      for (const input of inputs) {
+        if (inserted >= maxNew) break;
+        if (this.corpus.insertQuestion(input).inserted) inserted++;
+      }
+      return inserted;
+    });
   }
 
   listProcessedVideoRows(profile?: string): Array<{ video_id: string; sha256: string }> {
@@ -359,6 +361,22 @@ export class DataMakerStore {
 
   failModelCall(callId: number, error: string, options: { outputText?: string | null; finishedAt?: string } = {}): void {
     return this.transaction(() => this.runs.failModelCall(callId, error, options));
+  }
+
+  commitAnswer(callId: number, output: string, attemptId: number, answer: string, steps: ToolStep[] = []): void {
+    this.transaction(() => {
+      this.runs.finishModelCall(callId, output);
+      this.runs.recordAttemptAnswer(attemptId, answer);
+      this.runs.recordAttemptToolSteps(attemptId, steps);
+    });
+  }
+
+  failDialogueAttempt(runItemId: number, turnId: number, attemptId: number, error: string): void {
+    this.transaction(() => {
+      this.runs.finishAttemptError(attemptId, error);
+      this.runs.finishTurnNonPass(turnId, "error", { error });
+      this.runs.finishRunItemNonPass(runItemId, "error", { error });
+    });
   }
 
   commitJudgeOutcome(input: {

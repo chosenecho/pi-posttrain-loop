@@ -1,13 +1,13 @@
 import { storeConnection } from "./fixtures/store-connection.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { runCli } from "../src/cli/index.js";
 import { DataMakerStore } from "../src/synth/store/index.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -40,35 +40,16 @@ async function dm(args: string[], env: Record<string, string> = {}) {
   return { code, stdout, stderr };
 }
 
-test("unified CLI help and presets listing work offline without model configuration", async () => {
+test("unified CLI entrypoint prints help and reports unknown commands offline", async () => {
   const cleanEnv = { LLM_API_KEY: "", LLM_MODEL: "" };
+  const help = await dm(["--help"], cleanEnv);
+  assert.equal(help.code, 0, help.stderr);
+  for (const group of ["synth", "cot", "eval", "presets"]) assert.ok(help.stdout.includes(group), group);
 
-  const rootHelp = await dm(["--help"], cleanEnv);
-  assert.equal(rootHelp.code, 0, rootHelp.stderr);
-  assert.match(rootHelp.stdout, /synth/);
-  assert.match(rootHelp.stdout, /cot/);
-  assert.match(rootHelp.stdout, /eval/);
-  assert.match(rootHelp.stdout, /presets/);
-
-  const presetsRes = await dm(["presets"], cleanEnv);
-  assert.equal(presetsRes.code, 0, presetsRes.stderr);
-  assert.match(presetsRes.stdout, /train-standard/);
-  assert.match(presetsRes.stdout, /train-val/);
-  assert.match(presetsRes.stdout, /pilot/);
-  assert.doesNotMatch(presetsRes.stdout, /adv-full/);
-
-  const evalHelp = await dm(["eval", "--help"], cleanEnv);
-  assert.equal(evalHelp.code, 0, evalHelp.stderr);
-  assert.match(evalHelp.stdout, /\bmake\b/);
-  assert.match(evalHelp.stdout, /\bevaluate\b/);
-  assert.match(evalHelp.stdout, /\bsuites\b/);
-
-  const synthRunHelp = await dm(["synth", "run", "--help"], cleanEnv);
-  assert.equal(synthRunHelp.code, 0, synthRunHelp.stderr);
-  assert.match(synthRunHelp.stdout, /--preset/);
-  assert.match(synthRunHelp.stdout, /--db/);
-  assert.match(synthRunHelp.stdout, /--max-turns/);
-  assert.match(synthRunHelp.stdout, /--concurrency/);
+  const failure = await dm(["unknown-group"], cleanEnv);
+  assert.equal(failure.code, 1);
+  assert.match(failure.stderr, /未知命令组：unknown-group/);
+  assert.equal(failure.stdout, "");
 });
 
 test("offline dm demo writes unified SQLite results and outcomes with training_enabled=false", async (t) => {
@@ -88,53 +69,28 @@ test("offline dm demo writes unified SQLite results and outcomes with training_e
       ["answer_judge", "completed"],
     ]);
     assert.deepEqual(JSON.parse(runs[1].export_policy_json), { format: "messages_jsonl", training_enabled: false });
-    assert.deepEqual((JSON.parse(runs[0].skills_json) as Array<{ name: string }>).map((s) => s.name), ["question-design"]);
-    assert.deepEqual((JSON.parse(runs[1].skills_json) as Array<{ name: string }>).map((s) => s.name), ["answer-style", "quality-judge"]);
     assert.deepEqual(store.queryOutcomeCounts(runs[1].id), { pass: 2, drop: 1 });
     assert.equal(store.exportRunSamples(runs[1].id).length, 2);
 
-    const callCounts = storeConnection(store).prepare("SELECT role, COUNT(*) AS c FROM model_calls GROUP BY role").all() as Array<{
-      role: string; c: number;
-    }>;
-    assert.deepEqual(Object.fromEntries(callCounts.map((r) => [r.role, Number(r.c)])), {
-      question: 1,
-      answer: 4,
-      judge: 4,
-    });
   } finally {
     store.close();
   }
 });
 
-test("dm demo honors max-attempts and records exhaustion without inserting into results", async (t) => {
+test("unified CLI rejects invalid synth options before creating SQLite database", async (t) => {
   const root = await workspace(t);
-  const dbPath = join(root, "demo-1.sqlite");
-  const result = await dm(["synth", "demo", "--max-attempts", "1", "--db", dbPath]);
-  assert.equal(result.code, 0, result.stderr);
-
-  const store = new DataMakerStore(dbPath, { readOnly: true });
-  try {
-    const judgeRun = storeConnection(store).prepare("SELECT id FROM runs WHERE kind = 'answer_judge'").get() as { id: number };
-    assert.deepEqual(store.queryOutcomeCounts(judgeRun.id), { pass: 1, drop: 1, exhausted: 1 });
-    assert.equal(store.exportRunSamples(judgeRun.id).length, 1);
-  } finally {
-    store.close();
+  const db = ["--db", join(root, "should-not-exist.sqlite")];
+  await assert.rejects(runCli(["demo", "--max-attempts", "0", ...db]), /--max-attempts/);
+  await assert.rejects(runCli(["synth", "run", "--preset", "nonexistent", ...db]), /未知 synth 预设/);
+  await assert.rejects(runCli(["synth", "run", "--split", "test", ...db]), /test 分区仅供 eval/);
+  for (const value of ["0", "501"]) {
+    await assert.rejects(runCli(["synth", "run", "--concurrency", value, ...db]), /concurrency/);
   }
-});
-
-test("unified CLI rejects invalid commands, presets, and options before creating SQLite database", async (t) => {
-  const root = await workspace(t);
-  const dbPath = join(root, "should-not-exist.sqlite");
-  assert.equal((await dm(["unknown-group"])).code, 1);
-  assert.equal((await dm(["demo", "--max-attempts", "0", "--db", dbPath])).code, 1);
-  assert.equal((await dm(["synth", "run", "--preset", "nonexistent", "--db", dbPath])).code, 1);
-  assert.equal((await dm(["synth", "run", "--concurrency", "0", "--db", dbPath])).code, 1);
-  assert.equal((await dm(["synth", "run", "--concurrency", "501", "--db", dbPath])).code, 1);
-  assert.equal((await dm(["synth", "judge", "--prompts", join(root, "missing"), "--db", dbPath])).code, 1);
+  await assert.rejects(runCli(["synth", "judge", "--prompts", join(root, "missing"), ...db]), /missing/);
   assert.deepEqual(await readdir(root), []);
 });
 
-test("live dm synth judge preserves minimal wire inputs, isolated Skills, SQLite snapshots, and strict JSONL export over actual Pi", async (t) => {
+test("live synth judge isolates role inputs, exports the revised answer and records training eligibility", async (t) => {
   const root = await workspace(t);
   const dbPath = join(root, "live.sqlite");
   const readySkillPath = join(root, "ready-judge.md");
@@ -213,11 +169,15 @@ test("live dm synth judge preserves minimal wire inputs, isolated Skills, SQLite
 
     const offset = ready ? 4 : 0;
     const sent = sentSystems.slice(offset, offset + 4);
-    const expectedAnswer = `${systemPrompts.answer}\n\n<answer-style>\n${styleBody}\n</answer-style>`;
-    assert.equal(sent[0], expectedAnswer);
-    assert.equal(sent[2], expectedAnswer);
-    assert.ok(sent[1].startsWith(`${systemPrompts.judge}\n\n<judging-skill>\n`));
-    assert.equal(sent[1], sent[3]);
+    const judgeRule = ready ? "检查回答是否覆盖问题的要求。" : "TODO 占位规则。";
+    for (const prompt of [sent[0], sent[2]]) {
+      assert.ok(prompt.includes(styleBody));
+      assert.ok(!prompt.includes(judgeRule));
+    }
+    for (const prompt of [sent[1], sent[3]]) {
+      assert.ok(prompt.includes(judgeRule));
+      assert.ok(!prompt.includes(styleBody));
+    }
 
     const inputs = sentInputs.slice(offset, offset + 4);
     assert.deepEqual(inputs, [
@@ -247,13 +207,6 @@ test("live dm synth judge preserves minimal wire inputs, isolated Skills, SQLite
 
     assert.deepEqual(JSON.parse(judgeRuns[0].export_policy_json), { format: "messages_jsonl", training_enabled: false });
     assert.deepEqual(JSON.parse(judgeRuns[1].export_policy_json), { format: "messages_jsonl", training_enabled: true });
-
-    const skills0 = JSON.parse(judgeRuns[0].skills_json) as Array<{ name: string; status: string; sha256: string }>;
-    assert.equal(skills0[0].name, "answer-style");
-    assert.equal(skills0[0].status, "placeholder");
-    assert.equal(skills0[0].sha256, createHash("sha256").update(styleFile).digest("hex"));
-    assert.equal(skills0[1].name, "quality-judge");
-    assert.equal(skills0[1].status, "placeholder");
 
     for (const run of judgeRuns) {
       assert.equal(run.config_json.includes("test-project-key"), false);

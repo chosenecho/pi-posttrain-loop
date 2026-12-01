@@ -93,7 +93,7 @@ ${Object.values(SYNTH_RUN_PRESETS).map((p) => `  ${p.name.padEnd(16)} ${p.descri
   --sort MODE               视频排序：id | core-first（与 --shuffle 互斥）
   --shuffle                 随机打乱待出题视频顺序
   --max-questions N         单视频最多生成问题数（安全上限覆盖）
-  --max-turns N             多轮对话轮数（standard/long/xlong 默认 3，其余默认 2）
+  --max-turns N             多轮对话轮数（全部 profile 默认 3）
   --max-attempts N          每轮返工最大尝试次数（默认 4，含初稿）
   --concurrency N           并发数（默认 10）
   --include-unjudged        同时把库中该分区同 profile 历史未质检问题并入本批质检
@@ -138,7 +138,7 @@ const JUDGE_HELP = `npm run dm -- synth judge [选项]
   --video-id ID             仅处理指定 video_id 的问题
   --question-ids ID1,ID2    仅处理指定问题 ID 列表
   --only-unjudged           仅增量处理未通过且未完成的题（别名 --resume-unjudged）
-  --max-turns N             对话轮数（standard/long/xlong 默认 3，其余默认 2）
+  --max-turns N             对话轮数（全部 profile 默认 3）
   --max-attempts N          每轮最大返工尝试次数（默认 4，含初稿）
   --concurrency N           并发数（默认 10）
   --export PATH             跑完自动导出本批 JSONL

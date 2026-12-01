@@ -259,12 +259,9 @@ export function ensureEvalSchema(db: DatabaseSync, readOnly: boolean): void {
       ? db.prepare("SELECT value FROM eval_meta WHERE key = 'schema_version'").get() as { value: string } | undefined
       : undefined;
     const foundVersion = row?.value ?? null;
-    if (foundVersion === EVAL_SCHEMA_VERSION || (readOnly && (foundVersion === "3" || foundVersion === "4"))) return;
-    if (foundVersion === "3" || foundVersion === "4") {
-      throw new Error(`评测库 v${foundVersion} 保留只读访问；写入前请运行 npm run dm -- eval migrate 显式迁移至 v5，原有业务数据将保留。[eval_migration_required]`);
-    }
+    if (foundVersion === EVAL_SCHEMA_VERSION) return;
     const label = foundVersion ? `v${foundVersion}` : "旧版";
-    throw new Error(`评测库 schema 版本不兼容（当前 ${label}，需要 v${EVAL_SCHEMA_VERSION}）。请保留原库；v1/v2 暂无跨版本迁移，请使用对应版本工具读取历史数据。`);
+    throw new Error(`评测库 schema 版本不兼容（当前 ${label}，需要 v${EVAL_SCHEMA_VERSION}）。`);
   }
 
   if (readOnly) {

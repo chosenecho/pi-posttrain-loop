@@ -32,7 +32,7 @@ function descriptor(profile: SynthProfile): SynthProfileDescriptor {
       answerStyle: join(root, "answer-style/SKILL.md"),
       qualityJudge: join(root, "quality-judge/SKILL.md"),
     }),
-    maxTurns: profile === "standard" || profile === "long" || profile === "xlong" ? 3 : 2,
+    maxTurns: 3,
     ...(toolProfile || profile === "trap" ? { maxQuestionsPerVideo: 2 } : {}),
     questionMode: profile === "todo" ? "todo_plan" : profile === "clarify" ? "clarify_question" : "direct",
     tools: Object.freeze({ required: toolProfile, defaultSearch: profile !== "standard", alwaysSearch: profile === "search" }),

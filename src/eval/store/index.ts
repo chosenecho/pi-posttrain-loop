@@ -8,7 +8,6 @@ import { EvalProbeRepo } from "./probe-repo.js";
 import { EvalBatchRepo, type BatchKind, type BatchRecord, type BeginBatchInput, type SaveBatchResultInput } from "./batch-repo.js";
 import { EvalBuildPlanRepo } from "./build-plan-repo.js";
 import { ensureProbeBuildSchema } from "./build-plan-schema.js";
-import { migrateLegacyProbeBuildPlans } from "./legacy-build-plans.js";
 import type { BuildPlanFilter, ProbeBuildCheckpoint, ProbeBuildDraft, ProbeBuildSlotStatus, ProbeBuildSpec } from "./types.js";
 import { ensureEvalSchemaV3 } from "./schema-sql.js";
 import { EvalSourceRepo } from "./source-repo.js";
@@ -82,7 +81,7 @@ export class EvalStore {
     this.sources = new EvalSourceRepo(this.db);
     this.buildPlans = new EvalBuildPlanRepo(this.db);
     this.probesRepo = new EvalProbeRepo(this.db);
-    this.suitesRepo = new EvalSuiteAndRunRepo(this.db, (fn) => this.transaction(fn));
+    this.suitesRepo = new EvalSuiteAndRunRepo(this.db);
   }
 
   get signal(): AbortSignal | undefined { return this.task?.signal; }
@@ -263,8 +262,6 @@ export class EvalStore {
   listBuildSlots(planId: number) { return this.buildPlans.listBuildSlots(planId); }
   listBuildExecutions(executionRunId: number) { return this.buildPlans.listBuildExecutions(executionRunId); }
   getAgentCall(callId: number) { return this.sources.getAgentCall(callId); }
-
-  migrateLegacyBuildPlans() { return this.transaction(() => migrateLegacyProbeBuildPlans(this.db)); }
 
   materializeBuildSlots(planId: number, executionRunId: number): number {
     return this.transaction(() => {

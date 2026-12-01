@@ -59,7 +59,7 @@ export class TaskSession {
   readonly ownerToken = randomUUID();
   readonly signal: AbortSignal;
   private readonly controller = new AbortController();
-  private sequence = 0;
+  private depth = 0;
   private released = false;
 
   constructor(private readonly db: DatabaseSync, taskKind: string) {
@@ -76,12 +76,9 @@ export class TaskSession {
       )`);
       const owner = db.prepare("SELECT * FROM runtime_task_lock WHERE lock_key = 'writer'").get() as TaskOwner | undefined;
       if (owner && !processIsDefinitelyGone(owner)) throw new DatabaseTaskError("database_busy", owner);
-      db.prepare(`INSERT INTO runtime_task_lock
+      db.prepare(`INSERT OR REPLACE INTO runtime_task_lock
         (lock_key, owner_token, hostname, pid, task_kind, acquired_at)
-        VALUES ('writer', ?, ?, ?, ?, ?)
-        ON CONFLICT(lock_key) DO UPDATE SET owner_token=excluded.owner_token,
-          hostname=excluded.hostname, pid=excluded.pid, task_kind=excluded.task_kind,
-          acquired_at=excluded.acquired_at`)
+        VALUES ('writer', ?, ?, ?, ?, ?)`)
         .run(this.ownerToken, hostname(), process.pid, taskKind, new Date().toISOString());
       db.exec("COMMIT");
       trackSession(this);
@@ -97,11 +94,14 @@ export class TaskSession {
     if (this.released) throw new DatabaseTaskError("database_owner_lost");
     if (operation.constructor.name === "AsyncFunction") throw new DatabaseTaskError("async_transaction");
     const nested = this.db.isTransaction;
-    const savepoint = `task_${++this.sequence}`;
+    const savepoint = `task_${this.depth}`;
     this.db.exec(nested ? `SAVEPOINT ${savepoint}` : "BEGIN IMMEDIATE");
+    this.depth++;
     try {
-      const owner = this.db.prepare("SELECT owner_token FROM runtime_task_lock WHERE lock_key = 'writer'").get() as { owner_token: string } | undefined;
-      if (owner?.owner_token !== this.ownerToken) throw new DatabaseTaskError("database_owner_lost");
+      // The enclosing write transaction holds SQLite's writer lock until commit.
+      if (this.depth === 1 && !this.db.prepare("SELECT 1 FROM runtime_task_lock WHERE lock_key = 'writer' AND owner_token = ?").get(this.ownerToken)) {
+        throw new DatabaseTaskError("database_owner_lost");
+      }
       const result = operation();
       if (result !== null && (typeof result === "object" || typeof result === "function") && "then" in result) {
         // The operation has already been invoked: consume a possible rejection, but roll back all synchronous writes.
@@ -114,6 +114,8 @@ export class TaskSession {
       this.db.exec(nested ? `ROLLBACK TO SAVEPOINT ${savepoint}` : "ROLLBACK");
       if (nested) this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
       throw error;
+    } finally {
+      this.depth--;
     }
   }
 
@@ -122,9 +124,8 @@ export class TaskSession {
   release(): void {
     if (this.released) return;
     try {
-      this.mutate(() => {
-        this.db.prepare("DELETE FROM runtime_task_lock WHERE lock_key = 'writer' AND owner_token = ?").run(this.ownerToken);
-      });
+      const result = this.db.prepare("DELETE FROM runtime_task_lock WHERE lock_key = 'writer' AND owner_token = ?").run(this.ownerToken);
+      if (!result.changes) throw new DatabaseTaskError("database_owner_lost");
     } finally {
       this.released = true;
       untrackSession(this);

@@ -1,6 +1,3 @@
-import { resolve } from "node:path";
-import { DEFAULT_EVAL_DB } from "../shared/paths.js";
-import { migrateEvalDatabase } from "../eval/store/migration.js";
 import { parseArgs } from "node:util";
 import {
   parseFloatOpt,
@@ -31,7 +28,6 @@ const EVAL_HELP = `独立评测库与盲测流水线（npm run dm -- eval <子�
   compare    对比两个候选模型（--baseline vs --target）分数 Δ 与逐题胜负
   inspect    抽检考题详情与评分卡（--run 按创建者；--execution-run <id|latest> 按执行关联）
   suites     只读查看评测库状态、所有已冻结套卷及最近评测记录
-  migrate    显式升级评测库 v3/v4→v5（--eval-db PATH --dry-run 或 --backup PATH）
 
 常用示例：
   npm run dm -- eval make --suite eval-v1
@@ -40,7 +36,6 @@ const EVAL_HELP = `独立评测库与盲测流水线（npm run dm -- eval <子�
   npm run dm -- eval make --suite eval-v1 --resume-build 12
   npm run dm -- eval make --suite eval-v2 --rebuild
   npm run dm -- eval inspect --execution-run latest
-  npm run dm -- eval migrate --eval-db data/eval.sqlite --dry-run
   npm run dm -- eval evaluate --suite eval-v1 --candidate sft-v2 --out output/eval/sft-v2.md
   npm run dm -- eval compare --suites eval-v1 --baseline base --target sft-v2 --out output/eval/compare.md
   npm run dm -- eval inspect --sample 10 --out output/eval/inspect.md
@@ -67,20 +62,6 @@ export async function runEvalCli(args: string[]): Promise<void> {
 
   const sub = args[0]!;
   const rest = args.slice(1);
-
-  if (sub === "migrate") {
-    const { values } = parseArgs({ args: rest, options: {
-      "eval-db": { type: "string" }, "dry-run": { type: "boolean", default: false },
-      backup: { type: "string" }, "backup-path": { type: "string" }, help: { type: "boolean", short: "h", default: false },
-    }, strict: true, allowPositionals: false });
-    if (values.help) { console.log(EVAL_HELP); return; }
-    if (values.backup && values["backup-path"]) throw new Error("--backup 与 --backup-path 只需指定一个");
-    const report = await migrateEvalDatabase(resolve(values["eval-db"] ?? DEFAULT_EVAL_DB), {
-      dryRun: values["dry-run"], backupPath: values.backup ?? values["backup-path"],
-    });
-    console.log(JSON.stringify(report, null, 2));
-    return;
-  }
 
   if (sub === "make") {
     const { values } = parseArgs({
