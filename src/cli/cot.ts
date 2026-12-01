@@ -51,7 +51,7 @@ const EXPORT_SELECTION_HELP = `导出筛选与完整性：
   skippedDialogues 为跳过总段数，skippedMissingTurns 只统计实际缺轮或缺 CoT，不计档位不匹配。
   正式训练导出统一检查来源资格、持久 train 分区与评测库交集；默认保存 <out>.manifest.json。
   工具前原生思考省略，参数/回执保留；manifest 记录工具思考策略与省略计数。
-  详见 docs/reasoning-design.md 及 docs/training-output-publication.md。
+  导出操作和训练文件校验详见 docs/production-workflow.md。
 `;
 
 const BACKFILL_HELP = `npm run dm -- cot backfill [选项]

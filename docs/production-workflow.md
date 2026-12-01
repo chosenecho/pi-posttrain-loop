@@ -50,31 +50,13 @@ CANDIDATE_LLM_API_KEY=EMPTY
 
 候选模型的 `EMPTY` 或显式空密钥会省略 `Authorization`；Pi 角色可用 `EMPTY` 作为无认证服务的占位密钥。模型客户端不自动跟随 HTTP 重定向，避免将输入或认证头转发到配置之外的接口。更换 API 路径也需要重配密钥，例如同一网关下从 `/v1` 切换到 `/other/v1`。模型名称、思考等级等非敏感参数继续按原规则回退。评测出题与批卷使用 `EVAL_LLM_*`，难度标定的裸答模型继续使用 `LLM_*`。
 
-### 单库写会话与评测库 v4 升级
+### 单库写会话与评测库升级
 
 同一物理 SQLite 库同一时刻只允许一个 `TaskSession` 写任务。`synth` 与 `cot` 共用主库的单写 owner；独立评测库使用自己的 owner，不同数据库可并行。写入口在建业务表或恢复运行前取得 owner，每次短同步事务都在同一事务中核验 owner token。争用时返回 `database_busy`；已有协调记录时，错误带任务类型、PID 和取得所有权的时间，SQLite 锁直接阻塞取得所有权时可能只有错误码。只读报告可同时访问。`--allow-active-runs` 仅调整冻结的领域检查，始终保留单写任务约束。
 
-owner 没有 TTL，也不因模型请求耗时长或取消信号到达而过期。先检查原进程，仍存活时等待其完成实际清理；只有同主机旧 PID 明确不存在（`ESRCH`）才自动接管，未知主机或进程状态不明确时仍返回 `database_busy`。模块职责与完整收尾顺序见 [架构与生命周期概览](architecture.md)，存储约束见 [SQLite 统一存储设计](sqlite-design.md)。
+owner 没有 TTL，也不因模型请求耗时长或取消信号到达而过期。先检查原进程，仍存活时等待其完成实际清理；只有同主机旧 PID 明确不存在（`ESRCH`）才自动接管，未知主机或进程状态不明确时仍返回 `database_busy`。
 
-新建评测库使用 Schema v4。已有 v3 库可直接只读查询和出报告；写入前执行显式迁移。v1/v2 保留原库，继续使用对应版本工具读取，本轮迁移器只处理 v3→v4。首次升级先停止并停用全部旧版写入口，部署后统一使用新版程序；旧版主库程序没有相同的写会话协议。
-
-```powershell
-# 1. 在临时副本执行迁移和完整性核验，业务原库保持 v3
-npm run dm -- eval migrate --eval-db data/eval.sqlite --dry-run
-
-# 2. 核查报告后正式迁移；备份目的地必须是尚不存在的文件
-npm run dm -- eval migrate --eval-db data/eval.sqlite --backup output/eval/eval-before-v4.sqlite
-
-# 3. 先只读检查套卷与历史结果，再小批恢复已知任务
-npm run dm -- eval suites --eval-db data/eval.sqlite
-npm run dm -- eval report --eval-db data/eval.sqlite --out output/eval/after-migration.md
-```
-
-迁移器先取得源库写会话，使用 SQLite backup API 创建包含已提交 WAL 内容的快照，再在一个事务中新增计划表和 run owner 列、导入 legacy 计划，最后写入 v4 版本。省略 `--backup` 时会在原库旁生成带唯一标识的备份文件；已存在的备份始终保留。`--dry-run` 在临时副本执行同样的事务并清理副本，源库只可能增加最小协调表，不改业务内容或 schema 版本。
-
-JSON 报告包含迁移前后表计数、历史数据摘要、冻结 suite 的 manifest / items 摘要与 sha256、完整性与外键检查，以及 legacy 不完整 / 冲突计划 ID。`legacy_plan_incomplete` 表示缺少可信完整 writer 批次；`checkpoint_invalid` 表示原始输出与已有考题冲突。保留这些记录，检查后显式 rebuild，避免猜测缺失题数。
-
-迁移事务失败时全部回滚，原库保持 v3，错误中列出保留的迁移前备份。提交后若尚无新业务写入，可停止全部访问、另存当前库及其 WAL / SHM 文件，再将迁移前快照与匹配版本程序一起恢复；恢复时保持数据库文件与对应 WAL / SHM 成套处理。已有新增结果时先单独备份新版库，再制定结果导入与回退步骤。迁移器不做自动降级。本轮回归使用临时 SQLite fixture，生产库升级与小批恢复仍按上述步骤执行。
+已有 v3/v4 评测库写入前，请按[评测批次手册](evaluation-batches.md)演练迁移、备份并升级到 v5。
 
 ## 2. 日常生产与盲测操作流程
 
@@ -97,14 +79,14 @@ npm run dm -- presets
 | profile / 训练预设 | 用途 | 默认最多对话轮 | 默认单视频题数上限 |
 | --- | --- | --- | --- |
 | `standard` / `train-standard` | 历史兼容的综合深挖问答 | 3 | 未设固定覆盖值，由出题策略决定 |
-| `short` / `train-short` | 短答，Easy 档组成 | 2 | 未设固定覆盖值 |
-| `medium` / `train-medium` | 中等长度，Easy 档组成 | 2 | 未设固定覆盖值 |
+| `short` / `train-short` | 短答，Easy 档组成 | 3 | 未设固定覆盖值 |
+| `medium` / `train-medium` | 中等长度，Easy 档组成 | 3 | 未设固定覆盖值 |
 | `long` / `train-long` | 长答，Medium 档组成 | 3 | 未设固定覆盖值 |
 | `xlong` / `train-xlong` | 超长深挖，Hard 档组成 | 3 | 未设固定覆盖值 |
-| `trap` / `train-trap` | 陷阱识别与作者口吻拒答 | 2 | 2 |
-| `search` / `train-search` | 搜索考证后作答，始终挂载搜索工具 | 2 | 2 |
-| `todo` / `train-todo` | 用 `todo` 拆解长流程，按需搜索 | 2 | 2 |
-| `clarify` / `train-clarify` | 用 `question` / `questionnaire` 澄清，再由隔离用户模拟器回应 | 2 | 2 |
+| `trap` / `train-trap` | 陷阱识别与作者口吻拒答 | 3 | 2 |
+| `search` / `train-search` | 搜索考证后作答，始终挂载搜索工具 | 3 | 2 |
+| `todo` / `train-todo` | 用 `todo` 拆解长流程，按需搜索 | 3 | 2 |
+| `clarify` / `train-clarify` | 用 `question` / `questionnaire` 澄清，再由隔离用户模拟器回应 | 3 | 2 |
 
 轮数是上限，追问角色可提前结束对话。`--max-questions` 可显式覆盖单视频题数上限。默认 Skill 配置下，除 `standard` 外的 profile 默认启用搜索；`todo/clarify` 同时挂载各自专用工具。具体默认值以 [profiles.ts](../src/synth/profiles.ts)、[presets.ts](../src/synth/presets.ts) 与 [plan.ts](../src/synth/plan.ts) 为准。
 
@@ -154,7 +136,7 @@ npm run dm -- synth export --preset train-val --out output/train.jsonl --val-out
 
 ### 第四步：生产 DPO 采题池（`dpo`）
 
-语料库视频已按 `video_key` 的 SHA-256 哈希持久化划分为 `train`（约 80%）、`test`（约 10%，仅供独立评测流水线 `eval make` 只读使用，`synth` 命令禁止对 `test` 生产）、`dpo`（约 10%）三个物理隔离分区（分区算法见 [测试集与评测流水线设计](<test-and-eval-pipeline.md>)）：
+语料库视频已按 `video_key` 的 SHA-256 哈希持久化划分为 `train`（约 80%）、`test`（约 10%，仅供独立评测流水线 `eval make` 只读使用，`synth` 命令禁止对 `test` 生产）、`dpo`（约 10%）三个物理隔离分区：
 
 ```powershell
 # 从 dpo 分区独立生产 On-policy DPO 采题池（与 train / test 物理隔离）
@@ -183,7 +165,7 @@ npm run dm -- cot export --preset train-cot --reasoning-run 2 --out output/train
 
 ### 第六步：独立评测库与盲测流水线（`npm run dm -- eval`）
 
-所有评测集均在独立的 `data/eval.sqlite`（Schema v4，含计划 / slot / 执行关联和写会话协调表，5 类统一题型）中生产、标定、冻结与盲测（完整设计见 [独立评测库设计](<eval-probe-pipeline.md>)）。已有 v3 库先按前述步骤迁移：
+评测使用独立的 `data/eval.sqlite`（Schema v5）。迁移与批次恢复见[评测批次手册](evaluation-batches.md)。
 
 ```powershell
 # 1. 一键造卷（导入 test 分区 → 出题核验+评分卡 → 裸答难度标定 → 冻结套卷；可断点续跑）
@@ -297,4 +279,33 @@ python scripts/publish_modelscope.py upload --repo-id <namespace>/<dataset-name>
 - **脱稿 CoT 补写**：[reasoning-writer](<../skills/reasoning-writer/SKILL.md>) · [reasoning-judge](<../skills/reasoning-judge/SKILL.md>)
 - **独立评测（5 类统一题型）**：`skills/eval/*/SKILL.md`（共 6 份）
 
-修改任何 Skill 或代码后，建议跑一次 `npm run check`：依次执行 TypeScript 类型检查、TypeScript 测试和 Python 测试。F1–F5 本轮本地回归记录为：`tsc --noEmit` 通过；TypeScript 共 278 项，277 通过、0 失败、1 跳过；Python 两组分别为 20 通过，以及 21 通过、1 跳过（共 42 项）。Windows 无符号链接权限的 `EPERM` 分支明确跳过，远端 CI 尚未运行。这些记录来自本轮临时 fixture 验证，不代表已执行生产库迁移。
+## 5. 训练数据文件发布与完整性检查
+
+普通 SFT 与 CoT 导出未指定 `--manifest` 时，默认在训练文件旁生成 `<out>.manifest.json`；显式指定时使用对应路径，默认 sidecar 也参与路径冲突预检。
+
+训练导出先在每个目标文件所在目录写入唯一临时文件，刷新文件内容并校验 SHA-256，全部暂存成功后再逐个替换目标。manifest 最后发布，包含 `publication.version: 1` 与各成员的绝对路径、SHA-256、UTF-8 字节数。
+
+多个文件替换不是一个文件系统事务。导出进程成功返回前，文件可能处于混合版本；读取方必须检查 manifest 中的全部成员。仅看到训练 JSONL 或旧 manifest 存在，不能认定整套发布成功。
+
+实现见[输出发布 Module](../src/shared/output-publication.ts)，故障验证见[发布测试](../test/output-publication.test.ts)。
+
+### 验证已发布文件
+
+在项目根目录运行以下示例，将路径换成实际 manifest：
+
+```powershell
+npm run verify:publication -- output/train.jsonl.manifest.json
+```
+
+输出 `complete: true` 且退出码为 0 表示文件长度与摘要全部匹配。内容替换、截断或文件缺失输出 false 并退出 1；JSON 损坏、manifest 缺失或读取失败也退出 1，不能视为验证成功。实现见[校验命令](../scripts/verify-output-publication.mjs)，底层函数的读取错误会抛出，由命令统一转为失败结果。manifest 使用绝对路径，移动数据包后需要在新位置重新生成发布元数据；不要只修改路径而保留原包的发布身份。
+
+这是内容一致性检查，不验证数据质量、文件来源可信性或训练效果。来源资格、评测隔离和思考投影策略由导出工作流检查，并在同一 manifest 的其他字段记录。
+
+### 中断与恢复
+
+- 暂存阶段失败：旧数据文件保持原样，本次可追踪的临时文件会清理。
+- 第一个文件替换后失败：旧 manifest 可能保留，但验证会因 hash 不匹配而失败。重新运行完整导出，或切回此前独立版本目录。
+- SIGKILL、默认终止或主机断电：`finally` 不保证执行，可能残留隐藏的 `.文件名.UUID.tmp`。它们没有提交身份，消费者忽略它们。停止相关进程后核对具体绝对路径，再清理残留。
+- 磁盘、目录元数据刷盘和断电持久性尚未做平台级保证；文件 `sync()` 不等于多文件原子提交。
+
+需要随时读取上一套完整版本时，将每次导出写入不同版本目录，校验全部成员后再更新自己维护的索引或训练任务路径。当前导出支持任意路径，尚未实现自动版本保留和索引切换。相同路径覆盖提供可检测的提交标志，不承诺保留上一套文件内容。
