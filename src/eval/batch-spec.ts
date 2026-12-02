@@ -57,5 +57,8 @@ export function restoreBatchPiConfig(
     LLM_JUDGE_THINKING_LEVEL: behavior.roleThinkingLevels.judge,
     LLM_FOLLOWUP_THINKING_LEVEL: behavior.roleThinkingLevels.followup,
     LLM_TIMEOUT_MS: kind === "grader" ? environment.EVAL_LLM_TIMEOUT_MS ?? environment.LLM_TIMEOUT_MS : environment.LLM_TIMEOUT_MS,
+    LLM_MIN_INTERVAL_MS: kind === "grader"
+      ? environment.EVAL_LLM_MIN_INTERVAL_MS ?? environment.LLM_MIN_INTERVAL_MS
+      : environment.LLM_MIN_INTERVAL_MS,
   });
 }

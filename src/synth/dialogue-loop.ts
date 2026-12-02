@@ -179,10 +179,10 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
             throw toPublicError(error, "model_output_invalid");
           }
         },
-        onRetry: (attempt, max, error) => {
-          const delayText = callRetryDelayMs % 1000 === 0
-            ? `${callRetryDelayMs / 1000}s`
-            : `${callRetryDelayMs}ms`;
+        onRetry: (attempt, max, error, nextDelayMs) => {
+          const delayText = nextDelayMs % 1000 === 0
+            ? `${nextDelayMs / 1000}s`
+            : `${nextDelayMs}ms`;
           options.onProgress?.(
             `${params.progressPrefix} ${params.role} 调用失败（第 ${attempt}/${max} 次），${delayText} 后重试：${publicErrorMessage(error)}`,
           );
@@ -287,10 +287,10 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
                     toolSteps: result.toolSteps,
                   };
                 },
-                onRetry: (attempt, max, error) => {
-                  const delayText = callRetryDelayMs % 1000 === 0
-                    ? `${callRetryDelayMs / 1000}s`
-                    : `${callRetryDelayMs}ms`;
+                onRetry: (attempt, max, error, nextDelayMs) => {
+                  const delayText = nextDelayMs % 1000 === 0
+                    ? `${nextDelayMs / 1000}s`
+                    : `${nextDelayMs}ms`;
                   options.onProgress?.(
                     `${attemptTag} answer(search) 调用失败（第 ${attempt}/${max} 次），${delayText} 后重试：${publicErrorMessage(error)}`,
                   );

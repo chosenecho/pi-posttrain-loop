@@ -12,6 +12,13 @@ import type {
   ToolAttempt,
 } from "./types.js";
 import { combineSignals, createAttemptCancellation, throwIfAborted } from "./cancellation.js";
+import {
+  DEFAULT_REQUEST_MIN_INTERVAL_MS,
+  getSharedRequestPacer,
+  MAX_REQUEST_MIN_INTERVAL_MS,
+  parseRetryAfterMs,
+  validateRequestMinIntervalMs,
+} from "./concurrency.js";
 import { nonEmpty } from "./schema.js";
 import { PublicError, toPublicError } from "./public-error.js";
 import { normalizeApiBaseUrl, resolveApiEndpoint } from "./api-config.js";
@@ -35,6 +42,8 @@ export interface PiConfig {
   maxTokens: number;
   contextWindow: number;
   timeoutMs: number;
+  /** Minimum interval in ms between consecutive outgoing requests to the same baseUrl (0 disables pacing). */
+  minIntervalMs?: number;
   thinkingLevel?: ThinkingLevel;
   roleThinkingLevels?: Partial<Record<DialogueRole, ThinkingLevel>>;
 }
@@ -89,6 +98,7 @@ export function readPiConfig(env: NodeJS.ProcessEnv = process.env): PiConfig {
     thinkingLevel,
     ...(Object.keys(roleThinkingLevels).length > 0 ? { roleThinkingLevels } : {}),
     timeoutMs: envInteger(env, "LLM_TIMEOUT_MS", 90000, 1, 3_600_000),
+    minIntervalMs: envInteger(env, "LLM_MIN_INTERVAL_MS", DEFAULT_REQUEST_MIN_INTERVAL_MS, 0, MAX_REQUEST_MIN_INTERVAL_MS),
   };
 }
 
@@ -107,6 +117,7 @@ export function readEvalPiConfig(env: NodeJS.ProcessEnv = process.env): PiConfig
     LLM_API_KEY: endpoint.apiKey,
     LLM_MODEL: env.EVAL_LLM_MODEL ?? env.LLM_MODEL,
     LLM_TIMEOUT_MS: env.EVAL_LLM_TIMEOUT_MS ?? env.LLM_TIMEOUT_MS,
+    LLM_MIN_INTERVAL_MS: env.EVAL_LLM_MIN_INTERVAL_MS ?? env.LLM_MIN_INTERVAL_MS,
     LLM_THINKING_LEVEL: env.EVAL_LLM_THINKING_LEVEL ?? env.LLM_THINKING_LEVEL,
   });
 }
@@ -144,7 +155,14 @@ export function createPiRunner(config: PiConfig, tools: AgentTool[] = []): RoleR
     api: completions,
   }));
 
+  const minIntervalMs = validateRequestMinIntervalMs(config.minIntervalMs ?? DEFAULT_REQUEST_MIN_INTERVAL_MS);
+  const pacer = getSharedRequestPacer(config.baseUrl);
+
   return async ({ role, systemPrompt, input, signal }) => {
+    throwIfAborted(signal);
+    // Pace outgoing dispatches before starting the per-attempt timeout clock so queueing
+    // behind peer workers never gets misreported as an upstream model timeout.
+    await pacer.acquire(minIntervalMs, signal);
     throwIfAborted(signal);
     let httpStatus: number | undefined;
     // A fresh Agent for each invocation prevents cross-role and cross-question history leaks.
@@ -165,6 +183,10 @@ export function createPiRunner(config: PiConfig, tools: AgentTool[] = []): RoleR
           // Redirects could forward model inputs or credentials beyond the configured API root.
           const response = await globalThis.fetch(request, { ...init, redirect: "manual" });
           httpStatus = response.status;
+          if (response.status === 429) {
+            const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+            pacer.cooldown(retryAfterMs ?? Math.max(minIntervalMs * 2, 1000));
+          }
           return response;
         },
       }),
@@ -287,10 +309,15 @@ export function createPiSearchRunner(
   }));
 
   const maxSearchCalls = Math.max(1, Math.floor(options.maxSearchCalls ?? 3));
+  const minIntervalMs = validateRequestMinIntervalMs(config.minIntervalMs ?? DEFAULT_REQUEST_MIN_INTERVAL_MS);
+  const pacer = getSharedRequestPacer(config.baseUrl);
 
   return async (request): Promise<SearchAnswerResult> => {
     const { role, systemPrompt, input, signal } = request;
     throwIfAborted(signal);
+    await pacer.acquire(minIntervalMs, signal);
+    throwIfAborted(signal);
+    let initialPermitConsumed = false;
     let httpStatus: number | undefined;
     const timeout = createAttemptCancellation(signal, config.timeoutMs);
     try {
@@ -356,8 +383,17 @@ export function createPiSearchRunner(
           timeoutMs: config.timeoutMs,
           maxRetries: 0,
           fetch: async (req, init) => {
+            if (initialPermitConsumed) {
+              await pacer.acquire(minIntervalMs, combineSignals(timeout.signal, init?.signal ?? undefined));
+            } else {
+              initialPermitConsumed = true;
+            }
             const response = await globalThis.fetch(req, { ...init, redirect: "manual" });
             httpStatus = response.status;
+            if (response.status === 429) {
+              const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+              pacer.cooldown(retryAfterMs ?? Math.max(minIntervalMs * 2, 1000));
+            }
             return response;
           },
         }),

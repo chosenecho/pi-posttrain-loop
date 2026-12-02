@@ -191,10 +191,10 @@ export async function runCorpusQuestionGeneration(
           }
           return output;
         },
-        onRetry: (attempt, max, error) => {
-          const delayText = callRetryDelayMs % 1000 === 0
-            ? `${callRetryDelayMs / 1000}s`
-            : `${callRetryDelayMs}ms`;
+        onRetry: (attempt, max, error, nextDelayMs) => {
+          const delayText = nextDelayMs % 1000 === 0
+            ? `${nextDelayMs / 1000}s`
+            : `${nextDelayMs}ms`;
           options.onProgress?.(
             `[${loaded.videoId}][question:call:${callId}] 出题调用失败（第 ${attempt}/${max} 次），${delayText} 后重试：${publicErrorMessage(error)}`,
           );

@@ -132,7 +132,7 @@ export class EvalStore {
     });
   }
 
-  recordEvaluationExecution(evalRunId: number, operational: { timeoutMs: number; concurrency: number; callMaxAttempts: number; callRetryDelayMs: number }): void {
+  recordEvaluationExecution(evalRunId: number, operational: { timeoutMs: number; minIntervalMs?: number; concurrency: number; callMaxAttempts: number; callRetryDelayMs: number }): void {
     this.transaction(() => {
       this.assertWritableEvaluation(evalRunId);
       const run = this.getEvalRun(evalRunId)!;

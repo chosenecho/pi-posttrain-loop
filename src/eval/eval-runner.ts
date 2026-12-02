@@ -136,7 +136,7 @@ export async function runSuiteEvaluation(
       config: { evaluationSpec: spec, ...(options.parentRunId === undefined ? {} : { parentRunId: options.parentRunId }), operationalExecutions: [] },
     });
   }
-  evalStore.recordEvaluationExecution(evalRunId, { timeoutMs: runtime.timeoutMs, concurrency, callMaxAttempts, callRetryDelayMs });
+  evalStore.recordEvaluationExecution(evalRunId, { timeoutMs: runtime.timeoutMs, minIntervalMs: runtime.minIntervalMs, concurrency, callMaxAttempts, callRetryDelayMs });
   const runRef = `eval_run:${evalRunId}`;
 
   const existingOkByKey = new Map<string, string>();

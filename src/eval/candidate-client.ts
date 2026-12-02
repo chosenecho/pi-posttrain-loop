@@ -2,6 +2,12 @@ import http from "node:http";
 import https from "node:https";
 import { resolveApiEndpoint } from "../shared/api-config.js";
 import { createAttemptCancellation, rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
+import {
+  DEFAULT_REQUEST_MIN_INTERVAL_MS,
+  getSharedRequestPacer,
+  parseRetryAfterMs,
+  validateRequestMinIntervalMs,
+} from "../shared/concurrency.js";
 import { PublicError, toPublicError } from "../shared/public-error.js";
 import { DEFAULT_CALL_MAX_ATTEMPTS, DEFAULT_CALL_RETRY_DELAY_MS, validateCallMaxAttempts, validateCallRetryDelayMs } from "../shared/retry.js";
 import { validateConcurrency } from "../shared/schema.js";
@@ -27,6 +33,7 @@ export type CandidateRunner = (request: CandidateRequest) => Promise<string>;
 export interface CandidateOperationalConfig {
   readonly apiKey: string;
   readonly timeoutMs: number;
+  readonly minIntervalMs: number;
   readonly concurrency: number;
   readonly callMaxAttempts: number;
   readonly callRetryDelayMs: number;
@@ -52,6 +59,16 @@ export function bindCandidate(spec: ResolvedEvaluationSpec, runner: CandidateRun
   });
 }
 
+function parseEnvMinIntervalMs(raw: string | undefined, envLabel: string): number {
+  if (raw === undefined) return DEFAULT_REQUEST_MIN_INTERVAL_MS;
+  const trimmed = raw.trim();
+  const value = Number(trimmed);
+  if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(value)) {
+    throw new Error(`${envLabel} 必须是 0–60000 的整数（毫秒）`);
+  }
+  return validateRequestMinIntervalMs(value);
+}
+
 export function readCandidateOperationalConfig(
   spec: ResolvedEvaluationSpec,
   overrides: Partial<CandidateOperationalConfig> = {},
@@ -69,8 +86,14 @@ export function readCandidateOperationalConfig(
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000) {
     throw new Error("--timeout-ms 必须是 1–3600000 的整数");
   }
+  const minIntervalMs = overrides.minIntervalMs !== undefined
+    ? validateRequestMinIntervalMs(overrides.minIntervalMs)
+    : parseEnvMinIntervalMs(
+      env.CANDIDATE_LLM_MIN_INTERVAL_MS ?? env.LLM_MIN_INTERVAL_MS,
+      "CANDIDATE_LLM_MIN_INTERVAL_MS / LLM_MIN_INTERVAL_MS",
+    );
   return Object.freeze({
-    apiKey, timeoutMs,
+    apiKey, timeoutMs, minIntervalMs,
     concurrency: validateConcurrency(overrides.concurrency ?? 4),
     callMaxAttempts: validateCallMaxAttempts(overrides.callMaxAttempts ?? DEFAULT_CALL_MAX_ATTEMPTS),
     callRetryDelayMs: validateCallRetryDelayMs(overrides.callRetryDelayMs ?? DEFAULT_CALL_RETRY_DELAY_MS),
@@ -85,7 +108,7 @@ export const createOpenAiCandidate: CandidateFactory = (spec, runtime) => {
   const runner = createOpenAiCandidateRunner({
     baseUrl: spec.endpoint, modelId: spec.modelId, temperature: spec.temperature,
     maxTokens: spec.maxTokens, stripThinkTags: spec.stripThinkTags,
-    apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs,
+    apiKey: runtime.apiKey, timeoutMs: runtime.timeoutMs, minIntervalMs: runtime.minIntervalMs,
   });
   return Object.freeze({ specHash: spec.hash, run: ({ messages, signal }: { messages: ChatMessage[]; signal?: AbortSignal }) => runner({ messages, signal }) });
 };
@@ -97,6 +120,7 @@ export interface OpenAiCandidateConfig {
   temperature: number;
   maxTokens: number;
   timeoutMs: number;
+  minIntervalMs?: number;
   stripThinkTags?: boolean;
   /** Injectable fetch implementation for unit tests. */
   fetchFn?: typeof fetch;
@@ -110,6 +134,7 @@ export function readCandidateConfig(
     temperature?: number;
     maxTokens?: number;
     timeoutMs?: number;
+    minIntervalMs?: number;
     stripThinkTags?: boolean;
   } = {},
   env: NodeJS.ProcessEnv = process.env,
@@ -127,8 +152,14 @@ export function readCandidateConfig(
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000) {
     throw new Error("--timeout-ms 必须是 1–3600000 的整数");
   }
+  const minIntervalMs = overrides.minIntervalMs !== undefined
+    ? validateRequestMinIntervalMs(overrides.minIntervalMs)
+    : parseEnvMinIntervalMs(
+      env.CANDIDATE_LLM_MIN_INTERVAL_MS ?? env.LLM_MIN_INTERVAL_MS,
+      "CANDIDATE_LLM_MIN_INTERVAL_MS / LLM_MIN_INTERVAL_MS",
+    );
 
-  return { ...identity, baseUrl, apiKey, timeoutMs };
+  return { ...identity, baseUrl, apiKey, timeoutMs, minIntervalMs };
 }
 
 /**
@@ -144,6 +175,7 @@ interface RawHttpResponse {
   status: number;
   contentType: string;
   bodyText: string;
+  retryAfter?: string;
 }
 
 /**
@@ -175,10 +207,12 @@ function postJsonViaNodeHttp(
         res.on("error", (error) => { failure ??= error; req.destroy(error); });
         res.on("end", () => {
           const ctHeader = res.headers["content-type"];
+          const retryAfterHeader = res.headers["retry-after"];
           response = {
             status: res.statusCode ?? 0,
             contentType: Array.isArray(ctHeader) ? ctHeader.join(", ") : (ctHeader ?? ""),
             bodyText: Buffer.concat(chunks).toString("utf8"),
+            retryAfter: Array.isArray(retryAfterHeader) ? retryAfterHeader[0] : retryAfterHeader,
           };
         });
       },
@@ -207,9 +241,15 @@ function postJsonViaNodeHttp(
  * (`base`, `sft-v1`, `dpo-v1`, etc.) in exact ChatML message format without transcript leakage.
  */
 export function createOpenAiCandidateRunner(config: OpenAiCandidateConfig): CandidateRunner {
-  const endpoint = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const normalizedBaseUrl = config.baseUrl.replace(/\/+$/, "");
+  const endpoint = `${normalizedBaseUrl}/chat/completions`;
+  const minIntervalMs = validateRequestMinIntervalMs(config.minIntervalMs ?? DEFAULT_REQUEST_MIN_INTERVAL_MS);
+  const pacer = getSharedRequestPacer(normalizedBaseUrl);
 
   return async ({ messages, temperature, maxTokens, signal }) => {
+    throwIfAborted(signal);
+    await pacer.acquire(minIntervalMs, signal);
+    throwIfAborted(signal);
     const cancellation = createAttemptCancellation(signal, config.timeoutMs);
     try {
       throwIfAborted(cancellation.signal);
@@ -235,13 +275,17 @@ export function createOpenAiCandidateRunner(config: OpenAiCandidateConfig): Cand
         rawResponse = {
           status: response.status, contentType: response.headers.get("content-type") ?? "",
           bodyText: await response.text(),
+          retryAfter: response.headers.get("retry-after") ?? undefined,
         };
       } else {
         rawResponse = await postJsonViaNodeHttp(endpoint, headers, body, cancellation.signal);
       }
       throwIfAborted(cancellation.signal);
 
-      const { status, contentType, bodyText } = rawResponse;
+      const { status, contentType, bodyText, retryAfter } = rawResponse;
+      if (status === 429) {
+        pacer.cooldown(parseRetryAfterMs(retryAfter) ?? Math.max(minIntervalMs * 2, 1000));
+      }
 
       if (status < 200 || status >= 300) {
         throw new PublicError("candidate_http_error", { httpStatus: status });

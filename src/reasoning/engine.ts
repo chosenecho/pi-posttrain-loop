@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveApiEndpoint } from "../shared/api-config.js";
 import { combineSignals, isOperationAborted, rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
-import { runConcurrentPool } from "../shared/concurrency.js";
+import { MAX_REQUEST_MIN_INTERVAL_MS, runConcurrentPool } from "../shared/concurrency.js";
 import { DEFAULT_PROMPTS_DIR, DEFAULT_SKILLS_DIR } from "../shared/paths.js";
 import { createPiRunner, readPiConfig, type PiConfig, type ThinkingLevel } from "../shared/pi-runner.js";
 import { publicErrorMessage, toPublicError } from "../shared/public-error.js";
@@ -121,6 +121,8 @@ export function readReasoningPiConfigs(env: NodeJS.ProcessEnv = process.env): {
       ?? writerBase.maxTokens,
     timeoutMs: parseOptionalInt(env.REASONING_TIMEOUT_MS, "REASONING_TIMEOUT_MS", 1000, 3_600_000)
       ?? writerBase.timeoutMs,
+    minIntervalMs: parseOptionalInt(env.REASONING_MIN_INTERVAL_MS, "REASONING_MIN_INTERVAL_MS", 0, MAX_REQUEST_MIN_INTERVAL_MS)
+      ?? writerBase.minIntervalMs,
     thinkingLevel: writerThinking,
     roleThinkingLevels: { answer: writerThinking },
   };
@@ -148,6 +150,8 @@ export function readReasoningPiConfigs(env: NodeJS.ProcessEnv = process.env): {
     ?? "high";
   const judge: PiConfig = {
     ...judgeBase,
+    minIntervalMs: parseOptionalInt(env.REASONING_JUDGE_MIN_INTERVAL_MS, "REASONING_JUDGE_MIN_INTERVAL_MS", 0, MAX_REQUEST_MIN_INTERVAL_MS)
+      ?? judgeBase.minIntervalMs,
     thinkingLevel: judgeThinking,
     roleThinkingLevels: { judge: judgeThinking },
   };

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { test, type TestContext } from "node:test";
+import { createOpenAiCandidateRunner } from "../src/eval/candidate-client.js";
 import { createPiRunner, createPiSearchRunner, type PiConfig } from "../src/shared/pi-runner.js";
 
 async function localApi(t: TestContext, handler: (request: IncomingMessage, response: ServerResponse) => void): Promise<string> {
@@ -147,4 +148,71 @@ test("Pi parent cancellation is distinct from deadline and an already cancelled 
   await assert.rejects(run(request), /operation_aborted/);
   await assert.rejects(run(request), /operation_aborted/);
   assert.equal(calls, 1);
+});
+
+test("Pi runners targeting the same baseUrl share dispatch pacing and prevent simultaneous bursts", async (t) => {
+  const arrivals: number[] = [];
+  const baseUrl = await localApi(t, (_request, response) => {
+    arrivals.push(performance.now());
+    sendText(response, "ok");
+  });
+  const cfg = { ...config(baseUrl), minIntervalMs: 50 };
+  const runnerA = createPiRunner(cfg);
+  const runnerB = createPiRunner(cfg);
+
+  await Promise.all([
+    runnerA({ role: "answer", systemPrompt: "a", input: { n: 1 } }),
+    runnerB({ role: "judge", systemPrompt: "b", input: { n: 2 } }),
+    runnerA({ role: "answer", systemPrompt: "a", input: { n: 3 } }),
+    runnerB({ role: "judge", systemPrompt: "b", input: { n: 4 } }),
+  ]);
+
+  assert.equal(arrivals.length, 4);
+  for (let i = 1; i < arrivals.length; i++) {
+    const gap = arrivals[i]! - arrivals[i - 1]!;
+    assert.ok(gap >= 35, `expected shared pacing gap >= 35ms, got ${gap.toFixed(1)}ms`);
+  }
+});
+
+test("Candidate HTTP runner paces bursts, respects 429 Retry-After cooldown, and aborts while queued", async (t) => {
+  const arrivals: number[] = [];
+  let reqNo = 0;
+  const baseUrl = await localApi(t, (_request, response) => {
+    arrivals.push(performance.now());
+    reqNo++;
+    if (reqNo === 1) {
+      response.writeHead(429, { "Content-Type": "application/json", "Retry-After": "0.1" });
+      response.end(JSON.stringify({ error: { message: "rate limited" } }));
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: `ans-${reqNo}` } }] }));
+  });
+
+  const runner = createOpenAiCandidateRunner({
+    baseUrl,
+    modelId: "local-fixture",
+    apiKey: "EMPTY",
+    temperature: 0,
+    maxTokens: 64,
+    timeoutMs: 5000,
+    minIntervalMs: 40,
+  });
+
+  await assert.rejects(
+    runner({ messages: [{ role: "user", content: "first" }] }),
+    /HTTP 429/,
+  );
+
+  const cancelled = new AbortController();
+  const pSecond = runner({ messages: [{ role: "user", content: "second" }] });
+  const pCancelled = runner({ messages: [{ role: "user", content: "cancelled" }], signal: cancelled.signal });
+  cancelled.abort();
+
+  await assert.rejects(pCancelled, /operation_aborted/);
+  const secondAns = await pSecond;
+  assert.equal(secondAns, "ans-2");
+  assert.equal(arrivals.length, 2);
+  const gapAfter429 = arrivals[1]! - arrivals[0]!;
+  assert.ok(gapAfter429 >= 80, `expected cooldown >= 80ms after 429 Retry-After=0.1, got ${gapAfter429.toFixed(1)}ms`);
 });
