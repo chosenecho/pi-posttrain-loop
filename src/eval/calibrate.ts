@@ -244,6 +244,7 @@ export async function runProbeCalibration(options: RunProbeCalibrationOptions): 
                   try {
                     raw = await runner({
                       role,
+                      roleId: `eval.${role}`,
                       signal: workerSignal,
                       systemPrompt: stage === "bare" ? prompts.bareAnswer : prompts.evalGrader,
                       input

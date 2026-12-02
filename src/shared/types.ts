@@ -72,7 +72,9 @@ export type EvalRole =
 export type SystemPrompts = Record<Role, string>;
 
 export interface RoleRequest {
-  role: DialogueRole | EvalRole;
+  role: DialogueRole | EvalRole | (string & {});
+  /** Optional canonical namespaced engine role ID (e.g. "synth.judge", "eval.probe_writer") for per-role execution config. */
+  roleId?: string;
   systemPrompt: string;
   input: Record<string, unknown>;
   /** Runtime cancellation metadata; never part of model input or persisted configuration. */
@@ -132,6 +134,8 @@ export interface ToolAttempt {
 
 export interface SearchAnswerResult {
   answer: string;
+  /** Native upstream reasoning text when returned by the provider. */
+  reasoningText?: string;
   /** Successful training projection only; audit failures never become training tool steps. */
   toolSteps: ToolStep[];
   toolAttempts?: ToolAttempt[];

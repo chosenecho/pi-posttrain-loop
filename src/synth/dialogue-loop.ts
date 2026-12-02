@@ -1,21 +1,35 @@
+import {
+  assembleRole,
+  createLoopSession,
+  runMultiTurnLoop,
+  runReviseLoop,
+  type ExecutionProfile,
+  type LoopObserver,
+  type PiRuntime,
+} from "../engine/index.js";
 import { combineSignals, isOperationAborted, rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
 import { createWarmupGate, runConcurrentPool } from "../shared/concurrency.js";
 import { publicErrorMessage, toPublicError } from "../shared/public-error.js";
 import {
   DEFAULT_CALL_RETRY_DELAY_MS,
-  runWithRetry,
   validateCallMaxAttempts,
   validateCallRetryDelayMs,
 } from "../shared/retry.js";
 import {
   nonEmpty,
-  parseFollowup,
-  parseReview,
   validateConcurrency,
   validateMaxAttempts,
   validateMaxTurns,
 } from "../shared/schema.js";
-import type { DatasetSplit, RoleRunner, SearchAnswerResult, SearchAnswerRunner, ToolStep, TrainingMessage } from "../shared/types.js";
+import type {
+  DatasetSplit,
+  Review,
+  RoleRunner,
+  SearchAnswerRunner,
+  ToolStep,
+  TrainingMessage,
+} from "../shared/types.js";
+import { synthAnswerRole, synthFollowupRole, synthJudgeRole } from "./roles.js";
 import type { DataMakerStore, TargetQuestionRow } from "./store/index.js";
 
 export type LoadedQuestion = TargetQuestionRow;
@@ -30,7 +44,7 @@ export interface RunDialogueBatchOptions {
   store: DataMakerStore;
   signal?: AbortSignal;
   runRole: RoleRunner;
-  /** Optional multi-step tool-enabled answer runner used by `search` profile. */
+  /** Optional multi-step tool-enabled answer runner used by `search` / `todo` / `clarify` profiles. */
   runSearchAnswer?: SearchAnswerRunner;
   prompts: DialoguePrompts;
   maxAttempts: number;
@@ -74,13 +88,29 @@ export function loadTargetQuestions(
   return store.queryTargetQuestions(filter);
 }
 
+const SYNTH_ROLE_TO_DB_ROLE: Record<string, "answer" | "judge" | "followup"> = {
+  "synth.answer": "answer",
+  "synth.judge": "judge",
+  "synth.followup": "followup",
+};
+
+function delegatedSynthProfile(roleId: string): ExecutionProfile {
+  return {
+    endpoint: { baseUrl: "delegated://synth", modelId: roleId, apiKey: "EMPTY", contextWindow: 1_048_576 },
+    thinkingLevel: "high",
+    maxTokens: 2048,
+    timeoutMs: 90_000,
+  };
+}
+
 /**
  * Unified SQLite-backed dialogue loop supporting both single-turn (maxTurns=1)
- * and turn-by-turn multi-turn (maxTurns>=2) generation with bounded per-question concurrency
- * and strict all-or-nothing results. No database write transaction is ever held while awaiting model network requests.
+ * and turn-by-turn multi-turn (maxTurns>=2) generation powered by Pi Agent Loop Engine
+ * (`assembleRole` + `runBatchPool` + `runMultiTurnLoop` + `runReviseLoop`).
+ * No database write transaction is ever held while awaiting model network requests.
  */
 export async function runDialogueBatch(options: RunDialogueBatchOptions): Promise<RunDialogueBatchSummary> {
-  const { store, runRole } = options;
+  const { store, runRole, runSearchAnswer } = options;
   const signal = combineSignals(options.signal, store.signal);
   throwIfAborted(signal);
   const maxAttempts = validateMaxAttempts(options.maxAttempts);
@@ -89,12 +119,25 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
   const callRetryDelayMs = validateCallRetryDelayMs(options.callRetryDelayMs ?? DEFAULT_CALL_RETRY_DELAY_MS);
   const maxTurns = validateMaxTurns(options.maxTurns);
 
-  const answerPrompt = nonEmpty(options.prompts.answer, "回答系统提示词");
-  const judgePrompt = nonEmpty(options.prompts.judge, "质检系统提示词");
-  const followupPrompt = maxTurns > 1
+  const answerPromptText = nonEmpty(options.prompts.answer, "回答系统提示词");
+  const judgePromptText = nonEmpty(options.prompts.judge, "质检系统提示词");
+  const followupPromptText = maxTurns > 1
     ? nonEmpty(options.prompts.followup, "多轮追问系统提示词")
     : undefined;
 
+  const [compiledAnswer, compiledJudge, compiledFollowup] = await Promise.all([
+    assembleRole(synthAnswerRole, {
+      promptOverride: { kind: "inline", text: answerPromptText, label: "回答系统提示词" },
+    }),
+    assembleRole(synthJudgeRole, {
+      promptOverride: { kind: "inline", text: judgePromptText, label: "质检系统提示词" },
+    }),
+    followupPromptText !== undefined
+      ? assembleRole(synthFollowupRole, {
+          promptOverride: { kind: "inline", text: followupPromptText, label: "多轮追问系统提示词" },
+        })
+      : Promise.resolve(undefined),
+  ]);
 
   const questions = loadTargetQuestions(store, {
     videoId: options.videoId,
@@ -108,9 +151,9 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
   }
 
   const promptSnapshot: Record<string, string> = {
-    answer: answerPrompt,
-    judge: judgePrompt,
-    ...(followupPrompt !== undefined ? { followup: followupPrompt } : {}),
+    answer: compiledAnswer.systemPrompt,
+    judge: compiledJudge.systemPrompt,
+    ...(compiledFollowup ? { followup: compiledFollowup.systemPrompt } : {}),
   };
 
   const runId = store.createRun({
@@ -131,358 +174,407 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
   const runItemIdByQuestion = store.createRunItems(runId, questions.map((q) => q.id));
   let itemErrors = 0;
 
-  const warmupGate = createWarmupGate();
-  const warmupEnabled = concurrency > 1;
-
-  async function invokeTracked<T>(params: {
+  // Per-step call metadata tracked cleanly via LoopObserver seam (zero SQLite inside engine).
+  interface StepBinding {
+    callId: number;
+    progressPrefix: string;
+    roleLabel: string;
+  }
+  const activeStepByKey = new Map<string, StepBinding>();
+  const pendingStepContext = new Map<string, Omit<StepBinding, "callId"> & {
     role: "answer" | "judge" | "followup";
-    materialId: number;
-    systemPrompt: string;
     turnId: number;
     attemptId?: number;
     inputRefs: Record<string, unknown>;
-    wireInput: Record<string, unknown>;
-    parse: (raw: string) => T;
-    progressPrefix: string;
-    signal: AbortSignal;
-  }): Promise<{ callId: number; output: string; parsed: T }> {
-    throwIfAborted(params.signal);
-    const callId = store.startModelCall({
-      runId,
-      role: params.role,
-      turnId: params.turnId,
-      attemptId: params.attemptId ?? null,
-      inputRefs: params.inputRefs,
-    });
-    let lastRawOutput: string | undefined;
-    try {
-      const result = await runWithRetry({
-        maxAttempts: callMaxAttempts,
-        delayMs: callRetryDelayMs,
-        signal: params.signal,
-        run: async () => {
-          lastRawOutput = undefined;
-          const output = await warmupGate.run(`${params.materialId}:${params.role}`, warmupEnabled, () =>
-            runRole({
-              role: params.role,
-              systemPrompt: params.systemPrompt,
-              input: params.wireInput,
-              signal: params.signal,
-            }),
-            params.signal,
-          );
-          lastRawOutput = output;
-          try {
-            const parsed = params.parse(output);
-            return { callId, output, parsed };
-          } catch (error) {
-            throw toPublicError(error, "model_output_invalid");
-          }
-        },
-        onRetry: (attempt, max, error, nextDelayMs) => {
-          const delayText = nextDelayMs % 1000 === 0
-            ? `${nextDelayMs / 1000}s`
-            : `${nextDelayMs}ms`;
-          options.onProgress?.(
-            `${params.progressPrefix} ${params.role} 调用失败（第 ${attempt}/${max} 次），${delayText} 后重试：${publicErrorMessage(error)}`,
-          );
-        },
-      });
-      return result;
-    } catch (error) {
-      const publicMsg = publicErrorMessage(error);
-      const finalMsg = callMaxAttempts > 1 ? `重试 ${callMaxAttempts} 次后仍失败：${publicMsg}` : publicMsg;
-      store.failModelCall(callId, finalMsg, { outputText: lastRawOutput ?? null });
-      rethrowIfAborted(error, params.signal);
-      throw toPublicError(error);
-    }
+  }>();
+
+  function createItemRuntime(item: LoadedQuestion): PiRuntime {
+    return {
+      async execute(request) {
+        const started = performance.now();
+        const roleId = request.profile.endpoint.modelId;
+        const dbRole = SYNTH_ROLE_TO_DB_ROLE[roleId] ?? "answer";
+        if (dbRole === "answer" && runSearchAnswer) {
+          const result = await runSearchAnswer({
+            role: "answer",
+            roleId,
+            systemPrompt: request.systemPrompt,
+            input: {
+              ...request.input,
+              ...(item.questionMode && item.questionMode !== "direct" ? { _questionMode: item.questionMode } : {}),
+              ...(item.taskSpec ? { _taskSpec: item.taskSpec } : {}),
+            },
+            signal: request.signal,
+            onToolAttempt: request.onToolAttempt,
+          });
+          return {
+            text: result.answer,
+            ...(result.reasoningText !== undefined ? { reasoningText: result.reasoningText } : {}),
+            toolSteps: result.toolSteps,
+            toolAttempts: result.toolAttempts ?? [],
+            durationMs: Math.round(performance.now() - started),
+          };
+        }
+        const text = await runRole({
+          role: dbRole,
+          roleId,
+          systemPrompt: request.systemPrompt,
+          input: request.input,
+          signal: request.signal,
+          onToolAttempt: request.onToolAttempt,
+        });
+        return {
+          text,
+          toolSteps: [],
+          toolAttempts: [],
+          durationMs: Math.round(performance.now() - started),
+        };
+      },
+    };
   }
 
-  async function processQuestion(item: LoadedQuestion, signal: AbortSignal): Promise<void> {
-    throwIfAborted(signal);
-    const runItemId = runItemIdByQuestion.get(item.id)!;
-    store.startRunItem(runItemId);
-
-    const historyMessages: TrainingMessage[] = [];
-    const historyRefs: Array<{ turn_id: number; attempt_id: number }> = [];
-    let currentUserContent = item.question;
-    let itemFailed = false;
-    let passedResultId: number | undefined;
-
-    for (let turnNo = 1; turnNo <= maxTurns; turnNo++) {
-      throwIfAborted(signal);
-      const turnId = store.createTurn({
-        runItemId,
-        turnNo,
-        ...(turnNo > 1 ? { userContent: currentUserContent } : {}),
+  const observer: LoopObserver = {
+    onStepStart(event) {
+      const pending = pendingStepContext.get(event.stepKey);
+      if (!pending) return;
+      const callId = store.startModelCall({
+        runId,
+        role: pending.role,
+        turnId: pending.turnId,
+        attemptId: pending.attemptId ?? null,
+        inputRefs: pending.inputRefs,
       });
-
-      let previousAttemptId: number | undefined;
-      let previousAnswer = "";
-      let feedback = "";
-      let turnPassedAttemptId: number | undefined;
-      let turnPassedAnswer = "";
-
-      for (let attemptNo = 1; attemptNo <= maxAttempts; attemptNo++) {
-        throwIfAborted(signal);
-        const attemptId = store.startAttempt({ turnId, attemptNo });
-
-        const answerInputRefs: Record<string, unknown> = {
-          material: { material_id: item.materialId, field: "content" },
-          ...(turnNo === 1
-            ? { question: { question_id: item.id, field: "question" } }
-            : { history: [...historyRefs], user: { turn_id: turnId, field: "user_content" } }),
-          ...(attemptNo > 1 && previousAttemptId !== undefined
-            ? {
-                previousAnswer: { attempt_id: previousAttemptId, field: "answer" },
-                feedback: { attempt_id: previousAttemptId, field: "feedback" },
-              }
-            : {}),
-        };
-
-        const answerWireInput: Record<string, unknown> = {
-          material: item.materialContent,
-          ...(historyMessages.length > 0 ? { history: [...historyMessages] } : {}),
-          question: currentUserContent,
-          ...(attemptNo > 1 ? { previousAnswer, feedback } : {}),
-        };
-
-        const attemptTag = `[q${item.id}:t${turnNo}/${maxTurns}:a${attemptNo}]`;
-        let answerText: string;
-        let attemptToolSteps: ToolStep[] = [];
-        try {
-          if (options.runSearchAnswer) {
-            const callId = store.startModelCall({
-              runId,
-              role: "answer",
-              turnId,
-              attemptId,
-              inputRefs: answerInputRefs,
-            });
-            let lastRawOutput: string | undefined;
-            try {
-              const searchRes: SearchAnswerResult = await runWithRetry({
-                maxAttempts: callMaxAttempts,
-                delayMs: callRetryDelayMs,
-                signal,
-                run: async () => {
-                  lastRawOutput = undefined;
-                  const result = await warmupGate.run(`${item.materialId}:answer`, warmupEnabled, () =>
-                    options.runSearchAnswer!({
-                      role: "answer",
-                      systemPrompt: answerPrompt,
-                      input: {
-                        ...answerWireInput,
-                        ...(item.questionMode && item.questionMode !== "direct" ? { _questionMode: item.questionMode } : {}),
-                        ...(item.taskSpec ? { _taskSpec: item.taskSpec } : {}),
-                      },
-                      signal,
-                      onToolAttempt: (attempt) => store.recordToolAttemptAudit(callId, attempt),
-                    }),
-                    signal,
-                  );
-                  lastRawOutput = result.answer;
-                  return {
-                    answer: nonEmpty(result.answer, "回答"),
-                    toolSteps: result.toolSteps,
-                  };
-                },
-                onRetry: (attempt, max, error, nextDelayMs) => {
-                  const delayText = nextDelayMs % 1000 === 0
-                    ? `${nextDelayMs / 1000}s`
-                    : `${nextDelayMs}ms`;
-                  options.onProgress?.(
-                    `${attemptTag} answer(search) 调用失败（第 ${attempt}/${max} 次），${delayText} 后重试：${publicErrorMessage(error)}`,
-                  );
-                },
-              });
-              throwIfAborted(signal);
-              answerText = searchRes.answer;
-              attemptToolSteps = searchRes.toolSteps;
-              store.commitAnswer(callId, answerText, attemptId, answerText, attemptToolSteps);
-            } catch (error) {
-              const publicMsg = publicErrorMessage(error);
-              const finalMsg = callMaxAttempts > 1 ? `重试 ${callMaxAttempts} 次后仍失败：${publicMsg}` : publicMsg;
-              store.failModelCall(callId, finalMsg, { outputText: lastRawOutput ?? null });
-              rethrowIfAborted(error, signal);
-              throw toPublicError(error);
-            }
-          } else {
-            const answerCall = await invokeTracked({
-              role: "answer",
-              materialId: item.materialId,
-              systemPrompt: answerPrompt,
-              turnId,
-              attemptId,
-              inputRefs: answerInputRefs,
-              wireInput: answerWireInput,
-              parse: (raw) => nonEmpty(raw, "回答"),
-              progressPrefix: attemptTag,
-              signal,
-            });
-            throwIfAborted(signal);
-            answerText = answerCall.parsed;
-            store.commitAnswer(answerCall.callId, answerCall.output, attemptId, answerText);
-          }
-        } catch (error) {
-          const msg = publicErrorMessage(error);
-          store.failDialogueAttempt(runItemId, turnId, attemptId, msg);
-          rethrowIfAborted(error, signal);
-          itemErrors++;
-          itemFailed = true;
-          options.onProgress?.(`${attemptTag} answer error${callMaxAttempts > 1 ? "（已丢弃本题）" : ""}: ${msg}`);
-          break;
-        }
-
-        const judgeInputRefs: Record<string, unknown> = {
-          material: { material_id: item.materialId, field: "content" },
-          ...(turnNo === 1
-            ? { question: { question_id: item.id, field: "question" } }
-            : { history: [...historyRefs], user: { turn_id: turnId, field: "user_content" } }),
-          answer: { attempt_id: attemptId, field: "answer" },
-          ...(attemptToolSteps.length > 0 ? { toolSteps: { attempt_id: attemptId, count: attemptToolSteps.length } } : {}),
-        };
-        const judgeWireInput: Record<string, unknown> = {
-          material: item.materialContent,
-          ...(historyMessages.length > 0 ? { history: [...historyMessages] } : {}),
-          question: currentUserContent,
-          ...(item.taskSpec && (item.questionMode === "todo_plan" || item.questionMode === "clarify_question")
-            ? { taskSpec: item.taskSpec }
-            : {}),
-          ...(attemptToolSteps.length > 0
-            ? {
-                toolSteps: attemptToolSteps.map((s) => ({
-                  stepNo: s.stepNo,
-                  toolName: s.toolName,
-                  arguments: s.arguments,
-                  toolOutput: s.toolOutput,
-                })),
-              }
-            : {}),
-          answer: answerText,
-        };
-
-        try {
-          const judgeCall = await invokeTracked({
-            role: "judge",
-            materialId: item.materialId,
-            systemPrompt: judgePrompt,
-            turnId,
-            attemptId,
-            inputRefs: judgeInputRefs,
-            wireInput: judgeWireInput,
-            parse: parseReview,
-            progressPrefix: attemptTag,
-            signal,
-          });
-          throwIfAborted(signal);
-          const review = judgeCall.parsed;
-
-          const isFinalTurn = turnNo === maxTurns;
-          const exhaustedBudget = review.decision === "revise" && attemptNo === maxAttempts;
-
-          const committed = store.commitJudgeOutcome({
-            runItemId,
-            turnId,
-            turnNo,
-            attemptId,
-            judgeCallId: judgeCall.callId,
-            judgeOutputText: judgeCall.output,
-            review,
-            isFinalTurn,
-            exhaustedBudget,
-          });
-          if (committed.resultId !== undefined) {
-            passedResultId = committed.resultId;
-          }
-
-          options.onProgress?.(`[q${item.id}:t${turnNo}/${maxTurns}:a${attemptNo}(${answerText.length}字)] ${review.decision}`);
-
-          if (review.decision === "pass") {
-            turnPassedAttemptId = attemptId;
-            turnPassedAnswer = answerText;
-            break;
-          }
-          if (review.decision === "drop" || exhaustedBudget) {
-            itemFailed = true;
-            break;
-          }
-          previousAttemptId = attemptId;
-          previousAnswer = answerText;
-          feedback = review.feedback;
-        } catch (error) {
-          const msg = publicErrorMessage(error);
-          store.failDialogueAttempt(runItemId, turnId, attemptId, msg);
-          rethrowIfAborted(error, signal);
-          itemErrors++;
-          itemFailed = true;
-          options.onProgress?.(`${attemptTag} judge error${callMaxAttempts > 1 ? "（已丢弃本题）" : ""}: ${msg}`);
-          break;
-        }
-      }
-
-      if (itemFailed || turnPassedAttemptId === undefined) {
-        break;
-      }
-
-      historyMessages.push(
-        { role: "user", content: currentUserContent },
-        { role: "assistant", content: turnPassedAnswer },
+      activeStepByKey.set(event.stepKey, {
+        callId,
+        progressPrefix: pending.progressPrefix,
+        roleLabel: pending.roleLabel,
+      });
+    },
+    onStepRetry(event) {
+      const binding = activeStepByKey.get(event.stepKey);
+      const delayText = event.nextDelayMs % 1000 === 0
+        ? `${event.nextDelayMs / 1000}s`
+        : `${event.nextDelayMs}ms`;
+      options.onProgress?.(
+        `${binding?.progressPrefix ?? `[${event.taskId}]`} ${binding?.roleLabel ?? event.roleId} 调用失败（第 ${event.attempt}/${event.maxAttempts} 次），${delayText} 后重试：${publicErrorMessage(event.error)}`,
       );
-      historyRefs.push({ turn_id: turnId, attempt_id: turnPassedAttemptId });
-
-      if (turnNo < maxTurns) {
-        const turnTag = `[q${item.id}:t${turnNo}/${maxTurns}]`;
-        try {
-          const call = await invokeTracked({
-            role: "followup",
-            materialId: item.materialId,
-            systemPrompt: followupPrompt!,
-            turnId,
-            inputRefs: {
-              material: { material_id: item.materialId, field: "content" },
-              history: [...historyRefs],
-            },
-            wireInput: {
-              material: item.materialContent,
-              history: [...historyMessages],
-            },
-            parse: parseFollowup,
-            progressPrefix: turnTag,
-            signal,
-          });
-          throwIfAborted(signal);
-          const decision = call.parsed;
-          store.finishModelCall(call.callId, call.output);
-          if (decision.action === "stop") {
-            passedResultId = store.finalizePassedRunItem(runItemId, turnNo);
-            options.onProgress?.(`${turnTag} followup stop -> finalized (${turnNo} turns)`);
-            break;
-          }
-          currentUserContent = decision.user;
-        } catch (error) {
-          const msg = publicErrorMessage(error);
-          store.finishRunItemNonPass(runItemId, "error", { error: msg });
-          rethrowIfAborted(error, signal);
-          itemErrors++;
-          options.onProgress?.(`${turnTag} followup error${callMaxAttempts > 1 ? "（已丢弃本题）" : ""}: ${msg}`);
-          break;
-        }
+    },
+    onToolAttempt(event) {
+      const binding = activeStepByKey.get(event.stepKey);
+      if (binding) {
+        store.recordToolAttemptAudit(binding.callId, event.attempt);
       }
-    }
-  }
+    },
+    onStepError(event) {
+      const binding = activeStepByKey.get(event.stepKey);
+      if (!binding) return;
+      const publicMsg = publicErrorMessage(event.error);
+      const finalMsg = callMaxAttempts > 1 ? `重试 ${callMaxAttempts} 次后仍失败：${publicMsg}` : publicMsg;
+      store.failModelCall(binding.callId, finalMsg, { outputText: event.rawOutput ?? null });
+    },
+  };
+
+  const warmupGate = createWarmupGate();
+  const loopPolicy = {
+    maxTurns,
+    maxRevisions: maxAttempts - 1,
+    concurrency,
+    callRetry: { maxAttempts: callMaxAttempts, delayMs: callRetryDelayMs },
+    warmup: { enabled: concurrency > 1 },
+    resolveExecution: (ctx: { roleId: string }) => delegatedSynthProfile(ctx.roleId),
+  };
 
   try {
-    await runConcurrentPool(questions, concurrency, (item, _index, workerSignal) => processQuestion(item, workerSignal), { signal });
+    await runConcurrentPool(
+      questions,
+      concurrency,
+      async (item, _index, workerSignal) => {
+        const session = createLoopSession({
+          taskId: `q${item.id}`,
+          runtime: createItemRuntime(item),
+          policy: loopPolicy,
+          signal: workerSignal,
+          observer,
+          warmupGate,
+        });
+        throwIfAborted(session.signal);
+        const runItemId = runItemIdByQuestion.get(item.id)!;
+        store.startRunItem(runItemId);
+
+        const historyMessages: TrainingMessage[] = [];
+        const historyRefs: Array<{ turn_id: number; attempt_id: number }> = [];
+
+        const registerPending = (
+          roleId: string,
+          stage: string,
+          turnNo: number,
+          attemptNo: number,
+          meta: Omit<StepBinding, "callId"> & {
+            role: "answer" | "judge" | "followup";
+            turnId: number;
+            attemptId?: number;
+            inputRefs: Record<string, unknown>;
+          },
+        ): string => {
+          const stepKey = `${session.taskId}|t=${turnNo}|a=${attemptNo}|s=${stage}|r=${roleId}`;
+          pendingStepContext.set(stepKey, meta);
+          return stepKey;
+        };
+
+        await runMultiTurnLoop<string, { turnId: number; attemptId: number; user: string; answer: string }>({
+          maxTurns,
+          initialInput: item.question,
+          signal: session.signal,
+          runTurn: async ({ turnNo, input: currentUserContent }) => {
+            const turnId = store.createTurn({
+              runItemId,
+              turnNo,
+              ...(turnNo > 1 ? { userContent: currentUserContent } : {}),
+            });
+
+            let previousAttemptId: number | undefined;
+            let turnPassedAttemptId: number | undefined;
+            let turnPassedAnswer = "";
+            let turnAborted = false;
+
+            const reviseRes = await runReviseLoop<
+              { attemptId: number; answer: string; toolSteps: ToolStep[] },
+              Review
+            >({
+              maxAttempts,
+              signal: session.signal,
+              produce: async ({ attemptNo, previousArtifact, feedback }) => {
+                const attemptId = store.startAttempt({ turnId, attemptNo });
+                const attemptTag = `[q${item.id}:t${turnNo}/${maxTurns}:a${attemptNo}]`;
+                const answerInputRefs: Record<string, unknown> = {
+                  material: { material_id: item.materialId, field: "content" },
+                  ...(turnNo === 1
+                    ? { question: { question_id: item.id, field: "question" } }
+                    : { history: [...historyRefs], user: { turn_id: turnId, field: "user_content" } }),
+                  ...(attemptNo > 1 && previousAttemptId !== undefined
+                    ? {
+                        previousAnswer: { attempt_id: previousAttemptId, field: "answer" },
+                        feedback: { attempt_id: previousAttemptId, field: "feedback" },
+                      }
+                    : {}),
+                };
+                const stepKey = registerPending(compiledAnswer.spec.id, "answer", turnNo, attemptNo, {
+                  role: "answer",
+                  turnId,
+                  attemptId,
+                  inputRefs: answerInputRefs,
+                  progressPrefix: attemptTag,
+                  roleLabel: runSearchAnswer ? "answer(search)" : "answer",
+                });
+
+                try {
+                  const answerStep = await session.invoke(
+                    compiledAnswer,
+                    {
+                      material: item.materialContent,
+                      history: [...historyMessages],
+                      question: currentUserContent,
+                      ...(attemptNo > 1 && previousArtifact && feedback !== undefined
+                        ? { previousAnswer: previousArtifact.answer, feedback }
+                        : {}),
+                      questionMode: item.questionMode,
+                      taskSpec: item.taskSpec ?? undefined,
+                    },
+                    {
+                      stage: "answer",
+                      turnNo,
+                      attemptNo,
+                      inputRefs: answerInputRefs,
+                      warmupKey: `${item.materialId}:answer`,
+                    },
+                  );
+                  const callId = activeStepByKey.get(stepKey)!.callId;
+                  store.commitAnswer(
+                    callId,
+                    answerStep.rawText,
+                    attemptId,
+                    answerStep.parsed,
+                    answerStep.toolSteps.length > 0 ? answerStep.toolSteps : undefined,
+                  );
+                  return { attemptId, answer: answerStep.parsed, toolSteps: answerStep.toolSteps };
+                } catch (error) {
+                  const msg = publicErrorMessage(error);
+                  store.failDialogueAttempt(runItemId, turnId, attemptId, msg);
+                  rethrowIfAborted(error, session.signal);
+                  itemErrors++;
+                  turnAborted = true;
+                  options.onProgress?.(`${attemptTag} answer error${callMaxAttempts > 1 ? "（已丢弃本题）" : ""}: ${msg}`);
+                  throw error;
+                } finally {
+                  pendingStepContext.delete(stepKey);
+                  activeStepByKey.delete(stepKey);
+                }
+              },
+              judge: async ({ attemptNo, artifact }) => {
+                const attemptTag = `[q${item.id}:t${turnNo}/${maxTurns}:a${attemptNo}]`;
+                const judgeInputRefs: Record<string, unknown> = {
+                  material: { material_id: item.materialId, field: "content" },
+                  ...(turnNo === 1
+                    ? { question: { question_id: item.id, field: "question" } }
+                    : { history: [...historyRefs], user: { turn_id: turnId, field: "user_content" } }),
+                  answer: { attempt_id: artifact.attemptId, field: "answer" },
+                  ...(artifact.toolSteps.length > 0
+                    ? { toolSteps: { attempt_id: artifact.attemptId, count: artifact.toolSteps.length } }
+                    : {}),
+                };
+                const stepKey = registerPending(compiledJudge.spec.id, "judge", turnNo, attemptNo, {
+                  role: "judge",
+                  turnId,
+                  attemptId: artifact.attemptId,
+                  inputRefs: judgeInputRefs,
+                  progressPrefix: attemptTag,
+                  roleLabel: "judge",
+                });
+
+                try {
+                  const judgeStep = await session.invoke(
+                    compiledJudge,
+                    {
+                      material: item.materialContent,
+                      history: [...historyMessages],
+                      question: currentUserContent,
+                      answer: artifact.answer,
+                      questionMode: item.questionMode,
+                      taskSpec: item.taskSpec ?? undefined,
+                      toolSteps: artifact.toolSteps,
+                    },
+                    {
+                      stage: "judge",
+                      turnNo,
+                      attemptNo,
+                      inputRefs: judgeInputRefs,
+                      warmupKey: `${item.materialId}:judge`,
+                    },
+                  );
+                  const callId = activeStepByKey.get(stepKey)!.callId;
+                  const review = judgeStep.parsed;
+                  const isFinalTurn = turnNo === maxTurns;
+                  const exhaustedBudget = review.decision === "revise" && attemptNo === maxAttempts;
+
+                  store.commitJudgeOutcome({
+                    runItemId,
+                    turnId,
+                    turnNo,
+                    attemptId: artifact.attemptId,
+                    judgeCallId: callId,
+                    judgeOutputText: judgeStep.rawText,
+                    review,
+                    isFinalTurn,
+                    exhaustedBudget,
+                  });
+
+                  options.onProgress?.(`[q${item.id}:t${turnNo}/${maxTurns}:a${attemptNo}(${artifact.answer.length}字)] ${review.decision}`);
+
+                  if (review.decision === "pass") {
+                    turnPassedAttemptId = artifact.attemptId;
+                    turnPassedAnswer = artifact.answer;
+                  } else if (review.decision === "revise" && !exhaustedBudget) {
+                    previousAttemptId = artifact.attemptId;
+                  }
+
+                  return { decision: review.decision, feedback: review.feedback, review };
+                } catch (error) {
+                  const msg = publicErrorMessage(error);
+                  store.failDialogueAttempt(runItemId, turnId, artifact.attemptId, msg);
+                  rethrowIfAborted(error, session.signal);
+                  itemErrors++;
+                  turnAborted = true;
+                  options.onProgress?.(`${attemptTag} judge error${callMaxAttempts > 1 ? "（已丢弃本题）" : ""}: ${msg}`);
+                  throw error;
+                } finally {
+                  pendingStepContext.delete(stepKey);
+                  activeStepByKey.delete(stepKey);
+                }
+              },
+            }).catch((error) => {
+              rethrowIfAborted(error, session.signal);
+              return { status: "exhausted" as const, attempts: [] };
+            });
+
+            if (turnAborted || reviseRes.status !== "pass" || turnPassedAttemptId === undefined) {
+              return { status: "abort" };
+            }
+
+            historyMessages.push(
+              { role: "user", content: currentUserContent },
+              { role: "assistant", content: turnPassedAnswer },
+            );
+            historyRefs.push({ turn_id: turnId, attempt_id: turnPassedAttemptId });
+
+            return {
+              status: "pass",
+              result: { turnId, attemptId: turnPassedAttemptId, user: currentUserContent, answer: turnPassedAnswer },
+            };
+          },
+          decideNext: async ({ turnNo, lastResult }) => {
+            if (!compiledFollowup) return { action: "stop" };
+            const turnTag = `[q${item.id}:t${turnNo}/${maxTurns}]`;
+            const followupInputRefs: Record<string, unknown> = {
+              material: { material_id: item.materialId, field: "content" },
+              history: [...historyRefs],
+            };
+            const stepKey = registerPending(compiledFollowup.spec.id, "followup", turnNo, 1, {
+              role: "followup",
+              turnId: lastResult.turnId,
+              inputRefs: followupInputRefs,
+              progressPrefix: turnTag,
+              roleLabel: "followup",
+            });
+            try {
+              const followupStep = await session.invoke(
+                compiledFollowup,
+                { material: item.materialContent, history: [...historyMessages] },
+                {
+                  stage: "followup",
+                  turnNo,
+                  attemptNo: 1,
+                  inputRefs: followupInputRefs,
+                  warmupKey: `${item.materialId}:followup`,
+                },
+              );
+              const callId = activeStepByKey.get(stepKey)!.callId;
+              store.finishModelCall(callId, followupStep.rawText);
+              if (followupStep.parsed.action === "stop") {
+                store.finalizePassedRunItem(runItemId, turnNo);
+                options.onProgress?.(`${turnTag} followup stop -> finalized (${turnNo} turns)`);
+                return { action: "stop" };
+              }
+              return { action: "continue", nextInput: followupStep.parsed.user };
+            } catch (error) {
+              const msg = publicErrorMessage(error);
+              store.finishRunItemNonPass(runItemId, "error", { error: msg });
+              rethrowIfAborted(error, session.signal);
+              itemErrors++;
+              options.onProgress?.(`${turnTag} followup error${callMaxAttempts > 1 ? "（已丢弃本题）" : ""}: ${msg}`);
+              return { action: "stop" };
+            } finally {
+              pendingStepContext.delete(stepKey);
+              activeStepByKey.delete(stepKey);
+            }
+          },
+        });
+      },
+      { signal },
+    );
     throwIfAborted(signal);
     store.finishRun(runId, "completed");
   } catch (error) {
     const message = publicErrorMessage(error);
     store.interruptOwnedRun(runId, message);
-    store.finishRun(runId, isOperationAborted(error) || signal?.aborted ? "interrupted" : "error", { error: message });
+    store.finishRun(
+      runId,
+      isOperationAborted(error) || signal?.aborted ? "interrupted" : "error",
+      { error: message },
+    );
     rethrowIfAborted(error, signal);
     throw toPublicError(error);
   }
+
   const outcomes = store.queryOutcomeCounts(runId);
   const results = store.exportRunSamples(runId).length;
   const integrity = store.checkIntegrity();

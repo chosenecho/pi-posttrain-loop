@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { composeSystemPromptWithSkills } from "../engine/index.js";
 import { DEFAULT_PROMPTS_DIR } from "../shared/paths.js";
 import { nonEmpty } from "../shared/schema.js";
 import type { Role, SystemPrompts } from "../shared/types.js";
@@ -23,17 +24,17 @@ export async function readFollowupPrompt(directory = DEFAULT_PROMPTS_DIR): Promi
 }
 
 export function questionPrompt(systemPrompt: string, skillBody: string): string {
-  return `${systemPrompt}\n\n<question-design>\n${skillBody}\n</question-design>`;
+  return composeSystemPromptWithSkills(systemPrompt, [{ xmlTag: "question-design", body: skillBody }]);
 }
 
 export function followupPrompt(systemPrompt: string, skillBody: string): string {
-  return `${systemPrompt}\n\n<followup-strategy>\n${skillBody}\n</followup-strategy>`;
+  return composeSystemPromptWithSkills(systemPrompt, [{ xmlTag: "followup-strategy", body: skillBody }]);
 }
 
 export function answerPrompt(systemPrompt: string, skillBody: string): string {
-  return `${systemPrompt}\n\n<answer-style>\n${skillBody}\n</answer-style>`;
+  return composeSystemPromptWithSkills(systemPrompt, [{ xmlTag: "answer-style", body: skillBody }]);
 }
 
 export function judgePrompt(systemPrompt: string, skillBody: string): string {
-  return `${systemPrompt}\n\n<judging-skill>\n${skillBody}\n</judging-skill>`;
+  return composeSystemPromptWithSkills(systemPrompt, [{ xmlTag: "judging-skill", body: skillBody }]);
 }

@@ -1,19 +1,32 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  assembleRole,
+  composeSystemPromptWithSkills,
+  parseOptionalInt,
+  parseOptionalThinkingLevel,
+  runBatchPool,
+  runReviseLoop,
+  type ExecutionProfile,
+  type PiRuntime,
+} from "../engine/index.js";
 import { resolveApiEndpoint } from "../shared/api-config.js";
 import { combineSignals, isOperationAborted, rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
-import { MAX_REQUEST_MIN_INTERVAL_MS, runConcurrentPool } from "../shared/concurrency.js";
+import { MAX_REQUEST_MIN_INTERVAL_MS } from "../shared/concurrency.js";
 import { DEFAULT_PROMPTS_DIR, DEFAULT_SKILLS_DIR } from "../shared/paths.js";
-import { createPiRunner, readPiConfig, type PiConfig, type ThinkingLevel } from "../shared/pi-runner.js";
+import {
+  createPiRunner,
+  readPiConfig,
+  type PiConfig,
+} from "../shared/pi-runner.js";
 import { publicErrorMessage, toPublicError } from "../shared/public-error.js";
 import {
   DEFAULT_CALL_MAX_ATTEMPTS,
   DEFAULT_CALL_RETRY_DELAY_MS,
-  runWithRetry,
   validateCallMaxAttempts,
   validateCallRetryDelayMs,
 } from "../shared/retry.js";
-import { nonEmpty, parseReview, validateConcurrency } from "../shared/schema.js";
+import { nonEmpty, validateConcurrency } from "../shared/schema.js";
 import { readSkillFile } from "../shared/skill-loader.js";
 import { ALL_SYNTH_PROFILES, type Review, type RoleRunner, type Skill } from "../shared/types.js";
 import { createSeededRng, shuffleInPlace } from "../shared/utils.js";
@@ -28,6 +41,7 @@ import {
   type ThinkTier,
   type TraceStatInput,
 } from "./checks.js";
+import { cotJudgeRole, cotWriterRole } from "./roles.js";
 import {
   ReasoningStore,
   type CandidateTurn,
@@ -37,8 +51,6 @@ import {
 export const DEFAULT_REASONING_WRITER_SKILL = join(DEFAULT_SKILLS_DIR, "reasoning-writer/SKILL.md");
 export const DEFAULT_REASONING_JUDGE_SKILL = join(DEFAULT_SKILLS_DIR, "reasoning-judge/SKILL.md");
 export const DEFAULT_REASONING_PROMPTS_DIR = DEFAULT_PROMPTS_DIR;
-
-const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "low", "medium", "high", "max"];
 
 export function readReasoningWriterSkill(path = DEFAULT_REASONING_WRITER_SKILL): Promise<Skill> {
   return readSkillFile(path, "思考补写 Skill");
@@ -63,36 +75,16 @@ export async function readReasoningPrompts(directory = DEFAULT_REASONING_PROMPTS
 }
 
 export function composeReasoningWriterPrompt(systemPrompt: string, skillBody: string): string {
-  return `${systemPrompt}\n\n<reasoning-writer>\n${skillBody}\n</reasoning-writer>`;
+  return composeSystemPromptWithSkills(systemPrompt, [{ xmlTag: "reasoning-writer", body: skillBody }]);
 }
 
 export function composeReasoningJudgePrompt(systemPrompt: string, skillBody: string): string {
-  return `${systemPrompt}\n\n<reasoning-judge>\n${skillBody}\n</reasoning-judge>`;
-}
-
-function parseOptionalThinkingLevel(raw: string | undefined, envName: string): ThinkingLevel | undefined {
-  const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
-  if (!THINKING_LEVELS.includes(trimmed as ThinkingLevel)) {
-    throw new Error(`${envName} 必须是 off、low、medium、high 或 max`);
-  }
-  return trimmed as ThinkingLevel;
-}
-
-function parseOptionalInt(raw: string | undefined, envName: string, min: number, max: number): number | undefined {
-  const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
-  const value = Number(trimmed);
-  if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(value) || value < min || value > max) {
-    throw new Error(`${envName} 必须是 ${min}–${max} 的整数`);
-  }
-  return value;
+  return composeSystemPromptWithSkills(systemPrompt, [{ xmlTag: "reasoning-judge", body: skillBody }]);
 }
 
 /**
  * Reads independent REASONING_* and REASONING_JUDGE_* API configs with automatic fallback
- * to the standard LLM_* variables in .env. This allows plugging in a locally served
- * Qwen3.8-27B base endpoint as the CoT writer without touching the main generation config.
+ * to the standard LLM_* variables in .env. Uses native `cot.writer` / `cot.judge` role IDs.
  */
 export function readReasoningPiConfigs(env: NodeJS.ProcessEnv = process.env): {
   writer: PiConfig;
@@ -113,6 +105,7 @@ export function readReasoningPiConfigs(env: NodeJS.ProcessEnv = process.env): {
   };
   const writerBase = readPiConfig(baseEnv);
   const writerThinking = parseOptionalThinkingLevel(env.REASONING_THINKING_LEVEL, "REASONING_THINKING_LEVEL")
+    ?? writerBase.roleThinkingLevels?.["cot.writer"]
     ?? writerBase.thinkingLevel
     ?? "high";
   const writer: PiConfig = {
@@ -124,7 +117,7 @@ export function readReasoningPiConfigs(env: NodeJS.ProcessEnv = process.env): {
     minIntervalMs: parseOptionalInt(env.REASONING_MIN_INTERVAL_MS, "REASONING_MIN_INTERVAL_MS", 0, MAX_REQUEST_MIN_INTERVAL_MS)
       ?? writerBase.minIntervalMs,
     thinkingLevel: writerThinking,
-    roleThinkingLevels: { answer: writerThinking },
+    roleThinkingLevels: { "cot.writer": writerThinking },
   };
 
   const judgeEndpoint = resolveApiEndpoint({
@@ -145,7 +138,7 @@ export function readReasoningPiConfigs(env: NodeJS.ProcessEnv = process.env): {
   };
   const judgeBase = readPiConfig(judgeEnv);
   const judgeThinking = parseOptionalThinkingLevel(env.REASONING_JUDGE_THINKING_LEVEL, "REASONING_JUDGE_THINKING_LEVEL")
-    ?? judgeBase.roleThinkingLevels?.judge
+    ?? judgeBase.roleThinkingLevels?.["cot.judge"]
     ?? judgeBase.thinkingLevel
     ?? "high";
   const judge: PiConfig = {
@@ -153,7 +146,7 @@ export function readReasoningPiConfigs(env: NodeJS.ProcessEnv = process.env): {
     minIntervalMs: parseOptionalInt(env.REASONING_JUDGE_MIN_INTERVAL_MS, "REASONING_JUDGE_MIN_INTERVAL_MS", 0, MAX_REQUEST_MIN_INTERVAL_MS)
       ?? judgeBase.minIntervalMs,
     thinkingLevel: judgeThinking,
-    roleThinkingLevels: { judge: judgeThinking },
+    roleThinkingLevels: { "cot.judge": judgeThinking },
   };
 
   return { writer, judge };
@@ -182,71 +175,58 @@ export function selectStratifiedTurns(
   limit: number,
   seed = 42,
 ): CandidateTurn[] {
-  if (!Number.isSafeInteger(limit) || limit < 0) {
-    throw new Error("limit 必须是非负整数");
-  }
-  if (limit === 0 || candidates.length === 0) return [];
-  if (limit >= candidates.length) return [...candidates];
+  if (limit <= 0 || candidates.length === 0) return [];
+  if (candidates.length <= limit) return [...candidates];
 
   const rng = createSeededRng(seed);
-  const profileOrder: readonly SourceProfile[] = ALL_SYNTH_PROFILES;
+  const strata = new Map<string, CandidateTurn[]>();
   const tierOrder: ThinkTier[] = ["short", "medium", "long"];
-  const turnNos = [...new Set(candidates.map((c) => c.turnNo))].sort((a, b) => a - b);
+  const profileOrder: SourceProfile[] = [...ALL_SYNTH_PROFILES];
 
-  // Build per-profile (tier x turnNo) bucket queues and interleave profiles on round-robin
-  const profileQueues: Array<{ buckets: CandidateTurn[][]; cursor: number }> = [];
+  for (const turn of candidates) {
+    const turnBucket = turn.turnNo >= 3 ? 3 : turn.turnNo;
+    const key = `${turn.sourceProfile}:${turn.lengthTier}:t${turnBucket}`;
+    const list = strata.get(key) ?? [];
+    list.push(turn);
+    strata.set(key, list);
+  }
+
+  for (const [key, list] of strata) {
+    strata.set(key, shuffleWithRng(list, rng));
+  }
+
+  const orderedKeys: string[] = [];
   for (const profile of profileOrder) {
-    const pBuckets: CandidateTurn[][] = [];
     for (const tier of tierOrder) {
-      for (const turnNo of turnNos) {
-        const group = candidates.filter(
-          (c) => (c.sourceProfile ?? "standard") === profile && c.lengthTier === tier && c.turnNo === turnNo,
-        );
-        if (group.length > 0) {
-          pBuckets.push(shuffleWithRng(group, rng));
-        }
+      for (const turnBucket of [1, 2, 3]) {
+        const key = `${profile}:${tier}:t${turnBucket}`;
+        if (strata.has(key)) orderedKeys.push(key);
       }
     }
-    if (pBuckets.length > 0) {
-      profileQueues.push({ buckets: pBuckets, cursor: 0 });
-    }
+  }
+  for (const key of strata.keys()) {
+    if (!orderedKeys.includes(key)) orderedKeys.push(key);
   }
 
   const selected: CandidateTurn[] = [];
-  const videoUseCounts = new Map<string, number>();
+  const usedVideos = new Set<string>();
+  let madeProgress = true;
 
-  while (selected.length < limit) {
-    let progressed = false;
-    for (const queue of profileQueues) {
+  while (selected.length < limit && madeProgress) {
+    madeProgress = false;
+    for (const key of orderedKeys) {
       if (selected.length >= limit) break;
-      let chosenBucket: CandidateTurn[] | undefined;
-      for (let step = 0; step < queue.buckets.length; step++) {
-        const idx = (queue.cursor + step) % queue.buckets.length;
-        if (queue.buckets[idx].length > 0) {
-          chosenBucket = queue.buckets[idx];
-          queue.cursor = (idx + 1) % queue.buckets.length;
-          break;
-        }
-      }
-      if (!chosenBucket) continue;
+      const list = strata.get(key);
+      if (!list || list.length === 0) continue;
 
-      // Prefer the candidate in this stratum whose videoKey has been sampled the fewest times
-      let bestIdx = 0;
-      let bestCount = videoUseCounts.get(chosenBucket[0].videoKey) ?? 0;
-      for (let i = 1; i < chosenBucket.length; i++) {
-        const count = videoUseCounts.get(chosenBucket[i].videoKey) ?? 0;
-        if (count < bestCount) {
-          bestCount = count;
-          bestIdx = i;
-          if (bestCount === 0) break;
-        }
-      }
-      const [picked] = chosenBucket.splice(bestIdx, 1);
+      let pickIdx = list.findIndex((item) => !usedVideos.has(item.videoKey));
+      if (pickIdx === -1) pickIdx = 0;
+
+      const [picked] = list.splice(pickIdx, 1);
       selected.push(picked);
-      videoUseCounts.set(picked.videoKey, (videoUseCounts.get(picked.videoKey) ?? 0) + 1);
-      progressed = true;
+      usedVideos.add(picked.videoKey);
+      madeProgress = true;
     }
-    if (!progressed) break;
   }
 
   return selected;
@@ -264,25 +244,30 @@ export interface AttemptAuditEntry {
 
 export interface ReasoningBackfillOptions {
   store: ReasoningStore;
-  signal?: AbortSignal;
   candidates: CandidateTurn[];
-  writerPrompt: string;
-  writerSkill: Skill;
-  writerSkillPath: string;
-  judgePrompt?: string;
-  judgeSkill?: Skill;
-  judgeSkillPath?: string;
   runWriter: RoleRunner;
   runJudge?: RoleRunner;
   writerModel: string;
   judgeModel?: string | null;
-  checkConfig?: ReasoningCheckConfig;
+  writerPrompt: string;
+  writerSkill: Skill;
+  writerSkillPath?: string;
+  judgePrompt?: string;
+  judgeSkill?: Skill;
+  judgeSkillPath?: string;
   maxRewrites?: number;
   concurrency?: number;
   callMaxAttempts?: number;
   callRetryDelayMs?: number;
+  checkConfig?: ReasoningCheckConfig;
   configSnapshot?: Record<string, unknown>;
-  onProgress?: (event: { completed: number; total: number; turn: CandidateTurn; decision: ReasoningTraceDecision | "error" }) => void;
+  signal?: AbortSignal;
+  onProgress?: (event: {
+    completed: number;
+    total: number;
+    turn: CandidateTurn;
+    decision: ReasoningTraceDecision | "error";
+  }) => void;
 }
 
 export interface ReasoningBackfillResult {
@@ -298,6 +283,38 @@ function validateMaxRewrites(value: number): number {
   return value;
 }
 
+function createDelegatedCotRuntime(runWriter: RoleRunner, runJudge?: RoleRunner): PiRuntime {
+  return {
+    async execute(request) {
+      const started = performance.now();
+      const roleId = request.profile.endpoint.modelId;
+      const runner = roleId === "cot.judge" ? runJudge : runWriter;
+      if (!runner) throw new Error(`Missing CoT runner for role ${roleId}`);
+      const text = await runner({
+        role: roleId,
+        systemPrompt: request.systemPrompt,
+        input: request.input,
+        signal: request.signal,
+      });
+      return {
+        text,
+        toolSteps: [],
+        toolAttempts: [],
+        durationMs: Math.round(performance.now() - started),
+      };
+    },
+  };
+}
+
+function delegatedCotProfile(roleId: string): ExecutionProfile {
+  return {
+    endpoint: { baseUrl: "delegated://cot", modelId: roleId, apiKey: "EMPTY", contextWindow: 1_048_576 },
+    thinkingLevel: "high",
+    maxTokens: 2048,
+    timeoutMs: 90_000,
+  };
+}
+
 export async function runReasoningBackfill(options: ReasoningBackfillOptions): Promise<ReasoningBackfillResult> {
   const signal = combineSignals(options.signal, options.store.signal);
   throwIfAborted(signal);
@@ -308,29 +325,30 @@ export async function runReasoningBackfill(options: ReasoningBackfillOptions): P
   const checkConfig = options.checkConfig ?? DEFAULT_REASONING_CHECK_CONFIG;
   const useLlmJudge = Boolean(options.runJudge && options.judgePrompt && options.judgeSkill);
 
-  const composedWriterPrompt = composeReasoningWriterPrompt(options.writerPrompt, options.writerSkill.body);
-  const composedJudgePrompt = useLlmJudge
-    ? composeReasoningJudgePrompt(options.judgePrompt!, options.judgeSkill!.body)
+  const compiledWriter = await assembleRole(cotWriterRole, {
+    promptOverride: { kind: "inline", text: options.writerPrompt, label: "reasoning-writer 系统提示词" },
+    skills: [{
+      slot: "reasoning-writer",
+      path: options.writerSkillPath,
+      skill: options.writerSkill,
+    }],
+  });
+
+  const compiledJudge = useLlmJudge
+    ? await assembleRole(cotJudgeRole, {
+        promptOverride: { kind: "inline", text: options.judgePrompt!, label: "reasoning-judge 系统提示词" },
+        skills: [{
+          slot: "reasoning-judge",
+          path: options.judgeSkillPath ?? DEFAULT_REASONING_JUDGE_SKILL,
+          skill: options.judgeSkill!,
+        }],
+      })
     : undefined;
 
-  const skillsSnapshot: unknown[] = [
-    {
-      name: "reasoning-writer",
-      path: options.writerSkillPath,
-      status: options.writerSkill.status,
-      sha256: options.writerSkill.sha256,
-      body: options.writerSkill.body,
-    },
+  const skillsSnapshot = [
+    ...compiledWriter.skillSnapshots,
+    ...(compiledJudge ? compiledJudge.skillSnapshots : []),
   ];
-  if (useLlmJudge && options.judgeSkill) {
-    skillsSnapshot.push({
-      name: "reasoning-judge",
-      path: options.judgeSkillPath ?? DEFAULT_REASONING_JUDGE_SKILL,
-      status: options.judgeSkill.status,
-      sha256: options.judgeSkill.sha256,
-      body: options.judgeSkill.body,
-    });
-  }
 
   const reasoningRunId = options.store.createReasoningRun({
     writerModel: options.writerModel,
@@ -345,8 +363,8 @@ export async function runReasoningBackfill(options: ReasoningBackfillOptions): P
       ...(options.configSnapshot ?? {}),
     },
     prompts: {
-      writer: composedWriterPrompt,
-      ...(composedJudgePrompt ? { judge: composedJudgePrompt } : {}),
+      writer: compiledWriter.systemPrompt,
+      ...(compiledJudge ? { judge: compiledJudge.systemPrompt } : {}),
     },
     skills: skillsSnapshot,
   });
@@ -354,226 +372,191 @@ export async function runReasoningBackfill(options: ReasoningBackfillOptions): P
   const statItems: TraceStatInput[] = new Array(options.candidates.length);
   let completedCount = 0;
 
-  async function processOne(turn: CandidateTurn, index: number, signal: AbortSignal): Promise<void> {
-    throwIfAborted(signal);
-    const traceId = options.store.startTrace({
-      reasoningRunId,
-      attemptId: turn.attemptId,
-      resultId: turn.resultId,
-      turnNo: turn.turnNo,
-      lengthTier: turn.lengthTier,
-    });
-
-    const attemptsLog: AttemptAuditEntry[] = [];
-    let previousReasoning: string | undefined;
-    let feedback: string | undefined;
-    let lastRawOutput: string | null = null;
-    let lastMetrics: RuleCheckMetrics | null = null;
-    let lastLlmReview: Review | null = null;
-    let finalDecision: ReasoningTraceDecision | null = null;
-    let finalReasoning: string | null = null;
-    let rewriteCount = 0;
-
-    try {
-      const totalAttempts = maxRewrites + 1;
-      for (let attemptNo = 1; attemptNo <= totalAttempts; attemptNo++) {
-        throwIfAborted(signal);
-        rewriteCount = attemptNo - 1;
-        const serializedToolSteps = turn.toolSteps && turn.toolSteps.length > 0
-          ? turn.toolSteps.map((s) => ({
-              stepNo: s.stepNo,
-              toolName: s.toolName,
-              arguments: s.arguments,
-              toolOutput: s.toolOutput,
-            }))
-          : undefined;
-
-        const writerInput: Record<string, unknown> = {
-          ...(turn.history.length > 0 ? { history: turn.history } : {}),
-          question: turn.question,
-          ...(serializedToolSteps ? { toolSteps: serializedToolSteps } : {}),
-          answer: turn.answer,
-          ...(previousReasoning !== undefined && feedback !== undefined
-            ? { previousReasoning, feedback }
-            : {}),
-        };
-
-        const rawWriter = await runWithRetry({
-          maxAttempts: callMaxAttempts,
-          delayMs: callRetryDelayMs,
-          signal,
-          run: () =>
-            options.runWriter({
-              role: "answer",
-              systemPrompt: composedWriterPrompt,
-              input: writerInput,
-              signal,
-            }),
-        });
-        throwIfAborted(signal);
-        const candidateReasoning = rawWriter.trim();
-        lastRawOutput = rawWriter;
-
-        const ruleResult = runRuleChecks(candidateReasoning, turn.answer, turn.lengthTier, checkConfig);
-        lastMetrics = ruleResult.metrics;
-
-        if (!ruleResult.passed) {
-          attemptsLog.push({
-            attemptNo,
-            rulePassed: false,
-            ruleIssues: ruleResult.issues,
-            llmDecision: null,
-            llmIssues: [],
-            feedback: ruleResult.feedback,
-            charCount: ruleResult.metrics.charCount,
-          });
-          previousReasoning = candidateReasoning;
-          feedback = ruleResult.feedback;
-          continue;
-        }
-
-        if (!useLlmJudge || !options.runJudge || !composedJudgePrompt) {
-          attemptsLog.push({
-            attemptNo,
-            rulePassed: true,
-            ruleIssues: [],
-            llmDecision: null,
-            llmIssues: [],
-            feedback: "",
-            charCount: ruleResult.metrics.charCount,
-          });
-          finalDecision = "pass";
-          finalReasoning = candidateReasoning;
-          break;
-        }
-
-        const judgeInput: Record<string, unknown> = {
-          ...(turn.history.length > 0 ? { history: turn.history } : {}),
-          question: turn.question,
-          ...(serializedToolSteps ? { toolSteps: serializedToolSteps } : {}),
-          answer: turn.answer,
-          reasoning: candidateReasoning,
-          referenceMetrics: {
-            charCount: ruleResult.metrics.charCount,
-            answerCharCount: ruleResult.metrics.answerCharCount,
-            maxVerbatimRun: ruleResult.metrics.maxVerbatimRun,
-            ...(ruleResult.metrics.maxVerbatimRun >= 12
-              ? { maxVerbatimSnippet: ruleResult.metrics.maxVerbatimSnippet }
-              : {}),
-          },
-        };
-
-        const review = await runWithRetry({
-          maxAttempts: callMaxAttempts,
-          delayMs: callRetryDelayMs,
-          signal,
-          run: async () => {
-            const rawJudge = await options.runJudge!({
-              role: "judge",
-              systemPrompt: composedJudgePrompt,
-              input: judgeInput,
-              signal,
-            });
-            throwIfAborted(signal);
-            try {
-              return parseReview(rawJudge);
-            } catch (error) {
-              throw toPublicError(error, "model_output_invalid");
-            }
-          },
-        });
-        throwIfAborted(signal);
-        lastLlmReview = review;
-
-        attemptsLog.push({
-          attemptNo,
-          rulePassed: true,
-          ruleIssues: [],
-          llmDecision: review.decision,
-          llmIssues: review.issues,
-          feedback: review.feedback,
-          charCount: ruleResult.metrics.charCount,
-        });
-
-        if (review.decision === "pass") {
-          finalDecision = "pass";
-          finalReasoning = candidateReasoning;
-          break;
-        }
-        if (review.decision === "drop") {
-          finalDecision = "drop";
-          finalReasoning = candidateReasoning;
-          break;
-        }
-        previousReasoning = candidateReasoning;
-        feedback = review.feedback;
-      }
-
-      if (finalDecision === null) {
-        finalDecision = "drop";
-        finalReasoning = previousReasoning ?? null;
-      }
-
-      throwIfAborted(signal);
-      options.store.completeTrace(traceId, {
-        status: "completed",
-        decision: finalDecision,
-        rewriteCount,
-        reasoning: finalDecision === "pass" ? finalReasoning : null,
-        checks: {
-          finalMetrics: lastMetrics,
-          llmReview: lastLlmReview,
-          attempts: attemptsLog,
-        },
-        rawOutput: lastRawOutput,
-        error: null,
-      });
-
-      statItems[index] = {
-        status: "completed",
-        decision: finalDecision,
-        lengthTier: turn.lengthTier,
-        reasoning: finalDecision === "pass" ? finalReasoning : null,
-        metrics: lastMetrics,
-        rewriteCount,
-      };
-      completedCount++;
-      options.onProgress?.({ completed: completedCount, total: options.candidates.length, turn, decision: finalDecision });
-    } catch (error) {
-      const msg = publicErrorMessage(error);
-      options.store.completeTrace(traceId, {
-        status: "error",
-        decision: null,
-        rewriteCount,
-        reasoning: null,
-        checks: lastMetrics || attemptsLog.length > 0
-          ? { finalMetrics: lastMetrics, llmReview: lastLlmReview, attempts: attemptsLog }
-          : null,
-        rawOutput: lastRawOutput,
-        error: msg,
-      });
-      rethrowIfAborted(error, signal);
-      statItems[index] = {
-        status: "error",
-        decision: null,
-        lengthTier: turn.lengthTier,
-        reasoning: null,
-        metrics: lastMetrics,
-        rewriteCount,
-      };
-      completedCount++;
-      options.onProgress?.({ completed: completedCount, total: options.candidates.length, turn, decision: "error" });
-    }
-  }
-
   try {
-    await runConcurrentPool(options.candidates, concurrency, processOne, { signal });
+    await runBatchPool({
+      tasks: options.candidates,
+      getTaskId: (turn) => `cot:${turn.resultId}:t${turn.turnNo}:a${turn.attemptId}`,
+      runtime: createDelegatedCotRuntime(options.runWriter, options.runJudge),
+      policy: {
+        maxRevisions: maxRewrites,
+        concurrency,
+        callRetry: { maxAttempts: callMaxAttempts, delayMs: callRetryDelayMs },
+        resolveExecution: (ctx) => delegatedCotProfile(ctx.roleId),
+      },
+      signal,
+      worker: async (turn, session, index) => {
+        throwIfAborted(session.signal);
+        const traceId = options.store.startTrace({
+          reasoningRunId,
+          attemptId: turn.attemptId,
+          resultId: turn.resultId,
+          turnNo: turn.turnNo,
+          lengthTier: turn.lengthTier,
+        });
+
+        const attemptsLog: AttemptAuditEntry[] = [];
+        let lastRawOutput: string | null = null;
+        let lastMetrics: RuleCheckMetrics | null = null;
+        let lastLlmReview: Review | null = null;
+        let rewriteCount = 0;
+
+        try {
+          const reviseResult = await runReviseLoop<
+            { reasoning: string; metrics: RuleCheckMetrics },
+            Review | null
+          >({
+            maxAttempts: maxRewrites + 1,
+            signal: session.signal,
+            produce: async ({ attemptNo, previousArtifact, feedback }) => {
+              rewriteCount = attemptNo - 1;
+              const writerStep = await session.invoke(
+                compiledWriter,
+                {
+                  history: turn.history,
+                  question: turn.question,
+                  answer: turn.answer,
+                  toolSteps: turn.toolSteps,
+                  ...(previousArtifact && feedback !== undefined
+                    ? { previousReasoning: previousArtifact.reasoning, feedback }
+                    : {}),
+                },
+                { stage: "write", turnNo: turn.turnNo, attemptNo },
+              );
+              lastRawOutput = writerStep.rawText;
+              const ruleResult = runRuleChecks(writerStep.parsed, turn.answer, turn.lengthTier, checkConfig);
+              lastMetrics = ruleResult.metrics;
+              return { reasoning: writerStep.parsed, metrics: ruleResult.metrics };
+            },
+            hostVerify: ({ attemptNo, artifact }) => {
+              const ruleResult = runRuleChecks(artifact.reasoning, turn.answer, turn.lengthTier, checkConfig);
+              lastMetrics = ruleResult.metrics;
+              if (!ruleResult.passed) {
+                attemptsLog.push({
+                  attemptNo,
+                  rulePassed: false,
+                  ruleIssues: ruleResult.issues,
+                  llmDecision: null,
+                  llmIssues: [],
+                  feedback: ruleResult.feedback,
+                  charCount: ruleResult.metrics.charCount,
+                });
+                return { decision: "revise", feedback: ruleResult.feedback, review: null };
+              }
+              if (!compiledJudge) {
+                attemptsLog.push({
+                  attemptNo,
+                  rulePassed: true,
+                  ruleIssues: [],
+                  llmDecision: null,
+                  llmIssues: [],
+                  feedback: "",
+                  charCount: ruleResult.metrics.charCount,
+                });
+                return { decision: "pass", review: null };
+              }
+              return { decision: "pass" };
+            },
+            ...(compiledJudge
+              ? {
+                  judge: async ({ attemptNo, artifact }) => {
+                    const judgeStep = await session.invoke(
+                      compiledJudge,
+                      {
+                        history: turn.history,
+                        question: turn.question,
+                        answer: turn.answer,
+                        toolSteps: turn.toolSteps,
+                        reasoning: artifact.reasoning,
+                        metrics: artifact.metrics,
+                      },
+                      { stage: "judge", turnNo: turn.turnNo, attemptNo },
+                    );
+                    const review = judgeStep.parsed;
+                    lastLlmReview = review;
+                    attemptsLog.push({
+                      attemptNo,
+                      rulePassed: true,
+                      ruleIssues: [],
+                      llmDecision: review.decision,
+                      llmIssues: review.issues,
+                      feedback: review.feedback,
+                      charCount: artifact.metrics.charCount,
+                    });
+                    return {
+                      decision: review.decision,
+                      feedback: review.feedback,
+                      review,
+                    };
+                  },
+                }
+              : {}),
+          });
+
+          const finalDecision: ReasoningTraceDecision = reviseResult.status === "pass" ? "pass" : "drop";
+          const finalReasoning = finalDecision === "pass" ? (reviseResult.artifact?.reasoning ?? null) : null;
+
+          throwIfAborted(session.signal);
+          options.store.completeTrace(traceId, {
+            status: "completed",
+            decision: finalDecision,
+            rewriteCount,
+            reasoning: finalReasoning,
+            checks: {
+              finalMetrics: lastMetrics,
+              llmReview: lastLlmReview,
+              attempts: attemptsLog,
+            },
+            rawOutput: lastRawOutput,
+            error: null,
+          });
+
+          statItems[index] = {
+            status: "completed",
+            decision: finalDecision,
+            lengthTier: turn.lengthTier,
+            reasoning: finalReasoning,
+            metrics: lastMetrics,
+            rewriteCount,
+          };
+          completedCount++;
+          options.onProgress?.({ completed: completedCount, total: options.candidates.length, turn, decision: finalDecision });
+        } catch (error) {
+          const msg = publicErrorMessage(error);
+          options.store.completeTrace(traceId, {
+            status: "error",
+            decision: null,
+            rewriteCount,
+            reasoning: null,
+            checks: lastMetrics || attemptsLog.length > 0
+              ? { finalMetrics: lastMetrics, llmReview: lastLlmReview, attempts: attemptsLog }
+              : null,
+            rawOutput: lastRawOutput,
+            error: msg,
+          });
+          rethrowIfAborted(error, session.signal);
+          statItems[index] = {
+            status: "error",
+            decision: null,
+            lengthTier: turn.lengthTier,
+            reasoning: null,
+            metrics: lastMetrics,
+            rewriteCount,
+          };
+          completedCount++;
+          options.onProgress?.({ completed: completedCount, total: options.candidates.length, turn, decision: "error" });
+        }
+      },
+    });
     throwIfAborted(signal);
     options.store.finishReasoningRun(reasoningRunId, "completed");
   } catch (error) {
     const message = publicErrorMessage(error);
     options.store.interruptOwnedRun(reasoningRunId, message);
-    options.store.finishReasoningRun(reasoningRunId, isOperationAborted(error) || signal?.aborted ? "interrupted" : "error", message);
+    options.store.finishReasoningRun(
+      reasoningRunId,
+      isOperationAborted(error) || signal?.aborted ? "interrupted" : "error",
+      message,
+    );
     rethrowIfAborted(error, signal);
     throw toPublicError(error);
   }

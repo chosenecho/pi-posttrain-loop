@@ -175,6 +175,7 @@ export async function runCorpusQuestionGeneration(
             : createPiRunner(config, [guardedTool]);
           const output = await runner({
             role: "question",
+            roleId: "synth.question",
             systemPrompt,
             input: {
               video_id: loaded.videoId,

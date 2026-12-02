@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { DEFAULT_PROMPTS_DIR, NO_SKILL_PROMPTS_DIR } from "../shared/paths.js";
 import { getSynthProfile, type ProfileSkillPaths } from "./profiles.js";
 import { errorMessage, nonEmpty, parseMaterial } from "../shared/schema.js";
+import { assertSkillIsolationPolicy } from "../engine/index.js";
 import { isEvalSkillPath, readSkillFile } from "../shared/skill-loader.js";
 import type { Material, Rubric, Skill, SkillSnapshot, SynthProfile } from "../shared/types.js";
 import {
@@ -78,9 +79,7 @@ export async function readMaterials(path: string): Promise<Material[]> {
 }
 
 async function readTrainingSkill(path: string, label: string): Promise<Skill> {
-  if (isEvalSkillPath(path)) {
-    throw new Error(`${label}：训练 Loop 禁止加载测试集专用 Skill（skills/eval/*）：${path}`);
-  }
+  assertSkillIsolationPolicy("train-only", path, label);
   return readSkillFile(path, label);
 }
 

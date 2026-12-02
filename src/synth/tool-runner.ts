@@ -1,61 +1,98 @@
-import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { createCallBudget } from "../shared/call-budget.js";
-import { createPiSearchRunner, type PiConfig, type PiSearchRunnerOptions } from "../shared/pi-runner.js";
-import { createQuestionAgentTool, createQuestionnaireAgentTool, createTodoAgentTool } from "../shared/pi-tools.js";
-import type { QuestionTaskSpec, RoleRequest, RoleRunner, SearchAnswerRunner, SynthProfile } from "../shared/types.js";
+import type { PiRuntime } from "../engine/index.js";
+import {
+  getSharedPiRuntime,
+  piConfigToExecutionProfile,
+  type PiConfig,
+  type PiSearchRunnerOptions,
+} from "../shared/pi-runner.js";
+import type {
+  QuestionMode,
+  QuestionTaskSpec,
+  RoleRequest,
+  RoleRunner,
+  SearchAnswerRunner,
+  SynthProfile,
+} from "../shared/types.js";
 import type { WebSearchRunner } from "../shared/web-search.js";
-import { getSynthProfile } from "./profiles.js";
+import {
+  buildSynthAnswerTools,
+  computeSynthAnswerMaxToolRounds,
+  type SynthAnswerContext,
+  type SynthAnswerToolDeps,
+} from "./roles.js";
 
 export interface SynthToolRunnerOptions extends Omit<PiSearchRunnerOptions, "transformInput" | "maxToolRounds"> {
   profile?: SynthProfile;
   maxTodoCalls?: number;
   maxClarifyCalls?: number;
   simulatorRunner?: RoleRunner;
+  runtime?: PiRuntime;
 }
 
-/** Synth owns task metadata, simulator isolation and profile-specific tool assembly. */
-export function createSynthToolRunner(config: PiConfig, webSearchRunner?: WebSearchRunner, options: SynthToolRunnerOptions = {}): SearchAnswerRunner {
-  const profile = getSynthProfile(options.profile ?? "standard");
-  const maxSearchCalls = Math.max(1, Math.floor(options.maxSearchCalls ?? 3));
-  const maxTodoCalls = Math.max(1, Math.floor(options.maxTodoCalls ?? 12));
-  const maxClarifyCalls = Math.max(1, Math.floor(options.maxClarifyCalls ?? 1));
-  function task(request: RoleRequest) {
+/**
+ * Synth tool-enabled answer runner backed directly by `PiRuntime` + `buildSynthAnswerTools`.
+ * Cleanly strips any legacy `_questionMode`/`_taskSpec` fields if passed through `RoleRequest`.
+ */
+export function createSynthToolRunner(
+  config: PiConfig,
+  webSearchRunner?: WebSearchRunner,
+  options: SynthToolRunnerOptions = {},
+): SearchAnswerRunner {
+  const runtime = options.runtime ?? getSharedPiRuntime();
+
+  return async (request: RoleRequest) => {
     const { _questionMode, _taskSpec, ...wireInput } = request.input;
-    const questionMode = typeof _questionMode === "string" ? _questionMode : undefined;
-    const taskSpec = _taskSpec && typeof _taskSpec === "object" ? _taskSpec as QuestionTaskSpec : undefined;
-    return {
-      wireInput, taskSpec,
-      mountTodo: profile.questionMode === "todo_plan" || questionMode === "todo_plan",
-      mountClarify: profile.questionMode === "clarify_question" || questionMode === "clarify_question",
+    const questionMode = typeof _questionMode === "string" ? (_questionMode as QuestionMode) : undefined;
+    const taskSpec = _taskSpec && typeof _taskSpec === "object" ? (_taskSpec as QuestionTaskSpec) : undefined;
+
+    const ctx: SynthAnswerContext = {
+      material: typeof wireInput.material === "string" ? wireInput.material : "",
+      history: Array.isArray(wireInput.history) ? wireInput.history : [],
+      question: typeof wireInput.question === "string" ? wireInput.question : "",
+      questionMode,
+      taskSpec,
     };
-  }
-  return createPiSearchRunner(config, webSearchRunner, {
-    ...options,
-    transformInput: (request) => task(request).wireInput,
-    maxToolRounds: (request) => {
-      const { mountTodo, mountClarify } = task(request);
-      return (mountTodo ? maxTodoCalls : 0) + (mountClarify ? maxClarifyCalls : 0) + maxSearchCalls + 2;
-    },
-    extraToolsFactory: (context) => {
-      const { request, recordCallStep, signal } = context;
-      const { wireInput, taskSpec, mountTodo, mountClarify } = task(request);
-      const tools: AgentTool[] = [];
-      if (mountTodo) tools.push(createTodoAgentTool({ maxCalls: maxTodoCalls, onCallStep: recordCallStep, signal }));
-      if (mountClarify) {
-        // question and questionnaire consume the same non-refundable allowance.
-        const budget = createCallBudget(maxClarifyCalls);
-        const simulatorContext = {
-          question: typeof wireInput.question === "string" ? wireInput.question : undefined,
-          material: typeof wireInput.material === "string" ? wireInput.material : undefined,
-          hiddenUserPersona: taskSpec?.hidden_user_persona,
-          missingSlots: taskSpec?.missing_slots,
-          runRole: options.simulatorRunner, signal,
-        };
-        const toolOptions = { maxCalls: maxClarifyCalls, budget, context: simulatorContext, onCallStep: recordCallStep, signal };
-        tools.push(createQuestionAgentTool(toolOptions), createQuestionnaireAgentTool(toolOptions));
-      }
-      if (options.extraToolsFactory) tools.push(...options.extraToolsFactory(context));
-      return tools;
-    },
-  });
+
+    const deps: SynthAnswerToolDeps = {
+      profile: options.profile,
+      webSearchRunner,
+      enableSearch: options.enableSearch,
+      maxSearchCalls: options.maxSearchCalls,
+      searchCount: options.searchCount,
+      searchContextSize: options.searchContextSize,
+      maxTodoCalls: options.maxTodoCalls,
+      maxClarifyCalls: options.maxClarifyCalls,
+      simulatorRunner: options.simulatorRunner,
+      ...(options.extraToolsFactory
+        ? {
+            extraTools: (_c, hooks) => options.extraToolsFactory!({
+              request,
+              signal: hooks.signal,
+              recordStep: hooks.recordStep,
+              recordCallStep: hooks.recordCallStep,
+            }),
+          }
+        : {}),
+    };
+
+    const maxToolRounds = computeSynthAnswerMaxToolRounds(ctx, deps);
+    const result = await runtime.execute({
+      systemPrompt: request.systemPrompt,
+      input: wireInput,
+      profile: piConfigToExecutionProfile(config, "synth.answer", {
+        maxToolRounds,
+        stopAfterToolReceipt: false,
+      }),
+      tools: (hooks) => buildSynthAnswerTools(ctx, deps, hooks),
+      signal: request.signal,
+      onToolAttempt: request.onToolAttempt,
+    });
+
+    return {
+      answer: result.text,
+      ...(result.reasoningText !== undefined ? { reasoningText: result.reasoningText } : {}),
+      toolSteps: result.toolSteps,
+      toolAttempts: result.toolAttempts,
+    };
+  };
 }

@@ -260,6 +260,7 @@ export async function gradeEvalRun(options: GradeEvalRunOptions): Promise<GradeE
               rawOutput = prior?.raw ?? await runGrader({
                 signal: workerSignal,
                 role: "eval_grader",
+                roleId: "eval.eval_grader",
                 systemPrompt: graderPrompt,
                 input: gradeInput,
               });
