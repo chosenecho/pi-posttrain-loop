@@ -30,6 +30,7 @@ if (!interpreter) {
 
 const suites = [
   ["scripts/weimingzi", "test_export_weimingzi.py"],
+  ["scripts/weimingzi", "test_prepare_polished_corpus.py"],
   ["scripts", "test_publish_modelscope.py"],
 ];
 for (const [directory, pattern] of suites) {
