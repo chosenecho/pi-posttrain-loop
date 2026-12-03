@@ -3,12 +3,14 @@ import { fileURLToPath } from "node:url";
 import { errorMessage } from "../shared/schema.js";
 import { runCotCli } from "./cot.js";
 import { runEvalCli } from "./eval.js";
+import { runIngestCli } from "./ingest.js";
 import { runSftCli } from "./sft.js";
 import { runStatusCli } from "./status.js";
 
 const ROOT_HELP = `pi-posttrain-loop 命令行入口（<流程> <语料集> <动作>）
 
-3 条独立流程（语料集：weimingzi | textbook）：
+4 条独立流程（语料集：weimingzi | textbook）：
+  npm run ingest -- <weimingzi|textbook> <动作>  独立语料拉取、防泄漏聚类去重与入库
   npm run sft -- <weimingzi|textbook> <动作>     SFT 数据制作
   npm run cot -- <weimingzi|textbook> <动作>     CoT 脱稿思考链制作
   npm run eval -- <weimingzi|textbook> <动作>    Eval 造卷、盲测与对比
@@ -17,6 +19,9 @@ const ROOT_HELP = `pi-posttrain-loop 命令行入口（<流程> <语料集> <动
   npm run status                                 一键查看全部语料与 SQLite 进度
 
 常用示例：
+  npm run ingest -- weimingzi fetch
+  npm run ingest -- weimingzi run
+  npm run ingest -- weimingzi status
   npm run sft -- weimingzi questions --profile medium --limit 10
   npm run sft -- weimingzi dialogue --profile medium --only-unjudged
   npm run sft -- weimingzi export --out output/train.jsonl
@@ -26,7 +31,7 @@ const ROOT_HELP = `pi-posttrain-loop 命令行入口（<流程> <语料集> <动
   npm run eval -- weimingzi build --limit 10
   npm run eval -- weimingzi evaluate --suite eval-v1 --candidate sft-v1 --out output/eval/sft-v1.md
 
-使用 npm run <sft|cot|eval> -- --help 查看各流程详细动作。
+使用 npm run <ingest|sft|cot|eval> -- --help 查看各流程详细动作。
 `;
 
 export async function runCli(args: string[]): Promise<void> {
@@ -42,6 +47,10 @@ export async function runCli(args: string[]): Promise<void> {
     await runStatusCli(rest);
     return;
   }
+  if (group === "ingest") {
+    await runIngestCli(rest);
+    return;
+  }
   if (group === "sft") {
     await runSftCli(rest);
     return;
@@ -55,7 +64,7 @@ export async function runCli(args: string[]): Promise<void> {
     return;
   }
 
-  throw new Error(`未知流程：${args[0]}（可选：sft、cot、eval、status；使用 --help 查看说明）`);
+  throw new Error(`未知流程：${args[0]}（可选：ingest、sft、cot、eval、status；使用 --help 查看说明）`);
 }
 
 const isEntrypoint = process.argv[1] !== undefined

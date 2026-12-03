@@ -62,31 +62,35 @@ test("unified CLI entrypoint prints help and reports unknown commands offline", 
 
 test("offline dm status inspects all stores read-only without creating missing SQLite files", async (t) => {
   const root = await workspace(t);
+  const corpusDbPath = join(root, "weimingzi-corpus.sqlite");
   const dbPath = join(root, "weimingzi-sft-cot.sqlite");
   const evalDbPath = join(root, "weimingzi-eval.sqlite");
   const textbookDbPath = join(root, "textbook.sqlite");
   const cleanEnv = { LLM_API_KEY: "", LLM_MODEL: "" };
 
   const textRes = await dm(
-    ["status", "--db", dbPath, "--eval-db", evalDbPath, "--textbook-db", textbookDbPath],
+    ["status", "--corpus-db", corpusDbPath, "--db", dbPath, "--eval-db", evalDbPath, "--textbook-db", textbookDbPath],
     cleanEnv,
   );
   assert.equal(textRes.code, 0, textRes.stderr);
   assert.match(textRes.stdout, /pi-posttrain-loop 全局状态/);
+  assert.match(textRes.stdout, /weimingzi-corpus\.sqlite/);
   assert.match(textRes.stdout, /weimingzi-sft-cot\.sqlite/);
   assert.match(textRes.stdout, /weimingzi-eval\.sqlite/);
   assert.match(textRes.stdout, /npm run sft -- <weimingzi\|textbook>/);
 
   const jsonRes = await dm(
-    ["status", "--json", "--db", dbPath, "--eval-db", evalDbPath, "--textbook-db", textbookDbPath],
+    ["status", "--json", "--corpus-db", corpusDbPath, "--db", dbPath, "--eval-db", evalDbPath, "--textbook-db", textbookDbPath],
     cleanEnv,
   );
   assert.equal(jsonRes.code, 0, jsonRes.stderr);
   const parsed = JSON.parse(jsonRes.stdout) as {
+    corpusDb: { exists: boolean };
     mainDb: { exists: boolean };
     evalDb: { exists: boolean };
     textbookDb: { exists: boolean };
   };
+  assert.equal(parsed.corpusDb.exists, false);
   assert.equal(parsed.mainDb.exists, false);
   assert.equal(parsed.evalDb.exists, false);
   assert.equal(parsed.textbookDb.exists, false);

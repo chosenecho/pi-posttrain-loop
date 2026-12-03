@@ -2,9 +2,11 @@
 
 SQLite-backed post-training SFT synthesis, source-blind CoT reasoning backfill, and adversarial blind evaluation built on `@earendil-works/pi-agent-core` and `@earendil-works/pi-ai`.
 
-## Pipelines (`npm run <sft|cot|eval> -- <weimingzi|textbook> <action>`)
+## Pipelines (`npm run <ingest|sft|cot|eval> -- <weimingzi|textbook> <action>`)
 
-Three independent pipelines over two parallel corpora (`weimingzi` video transcripts & `textbook` compiled textbooks), plus a unified read-only `npm run status`:
+Four independent pipelines over two parallel corpora (`weimingzi` video transcripts & `textbook` compiled textbooks), plus a unified read-only `npm run status`:
+
+- **`ingest`** (`src/ingest/`, `data/releases/`, `data/weimingzi-corpus.sqlite`): Standalone release fetcher (`SHA256SUMS.txt` + `MANIFEST.json` verification, pure-Node safe `.tar.gz` extraction), leak-proof clustering & deduplication, lightweight rule-based classification (`doc_kind` / `usable` / `exclude_reason`, non-destructive), and pipeline-neutral corpus SQLite storage (`weimingzi`; `textbook` reserved; completely independent of `sft`/`eval`/`cot`).
 
 - **`sft`** (`src/sft/` + `src/textbook/`):
   - `weimingzi` (`data/weimingzi-sft-cot.sqlite`): Pure DB-backed atomic stages (`status`, `questions`, `dialogue`, `export`) across 8 Skill-driven profiles (`short`, `medium`, `long`, `xlong`, `trap`, `search`, `todo`, `clarify`) with decoupled skill-via-input injection.

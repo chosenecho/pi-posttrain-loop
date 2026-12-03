@@ -8,6 +8,7 @@ export const DEFAULT_WEIMINGZI_CORPUS_DB = join(PROJECT_ROOT, "data/weimingzi-co
 export const DEFAULT_MAIN_DB = join(PROJECT_ROOT, "data/weimingzi-sft-cot.sqlite");
 export const DEFAULT_EVAL_DB = join(PROJECT_ROOT, "data/weimingzi-eval.sqlite");
 export const DEFAULT_TEXTBOOK_DB = join(PROJECT_ROOT, "data/textbook.sqlite");
+export const DEFAULT_RELEASES_DIR = join(PROJECT_ROOT, "data/releases");
 export const DEFAULT_PROMPTS_DIR = join(PROJECT_ROOT, "prompts");
 export const DEFAULT_EVAL_PROMPTS_DIR = join(PROJECT_ROOT, "prompts/eval");
 export const DEFAULT_TEXTBOOK_PROMPTS_DIR = join(PROJECT_ROOT, "prompts/textbook");

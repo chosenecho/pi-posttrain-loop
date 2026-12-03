@@ -3,16 +3,35 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { getCotStatus } from "../cot/workflows.js";
 import { listEvalSuitesWorkflow } from "../eval/workflows.js";
+import { getWeimingziCorpusStatusWorkflow } from "../ingest/workflows.js";
 import {
   DEFAULT_EVAL_DB,
   DEFAULT_MAIN_DB,
   DEFAULT_TEXTBOOK_DB,
+  DEFAULT_WEIMINGZI_CORPUS_DB,
 } from "../shared/paths.js";
 import { ALL_SFT_PROFILES } from "../shared/types.js";
 import { getSftStatus } from "../sft/workflows.js";
 import { getTextbookStatus } from "../textbook/workflows.js";
 
 export interface UnifiedStatusReport {
+  corpusDb: {
+    path: string;
+    exists: boolean;
+    sizeBytes: number;
+    totalDocuments?: number;
+    keptDocuments?: number;
+    dedupedDocuments?: number;
+    totalClusters?: number;
+    latestReleaseTag?: string | null;
+    cleaning?: {
+      cleanedDocs: number;
+      uncleanedDocs: number;
+      usableDocs: number;
+      excludedDocs: number;
+      byDocKind: Record<string, number>;
+    } | null;
+  };
   mainDb: {
     path: string;
     exists: boolean;
@@ -52,19 +71,42 @@ function formatBytes(bytes: number): string {
 }
 
 export async function getUnifiedStatus(options: {
+  corpusDbPath?: string;
   dbPath?: string;
   evalDbPath?: string;
   textbookDbPath?: string;
 } = {}): Promise<UnifiedStatusReport> {
+  const corpusDbPath = resolve(options.corpusDbPath ?? DEFAULT_WEIMINGZI_CORPUS_DB);
   const mainDbPath = resolve(options.dbPath ?? DEFAULT_MAIN_DB);
   const evalDbPath = resolve(options.evalDbPath ?? DEFAULT_EVAL_DB);
   const textbookDbPath = resolve(options.textbookDbPath ?? DEFAULT_TEXTBOOK_DB);
 
   const report: UnifiedStatusReport = {
+    corpusDb: fileInfo(corpusDbPath),
     mainDb: fileInfo(mainDbPath),
     evalDb: fileInfo(evalDbPath),
     textbookDb: fileInfo(textbookDbPath),
   };
+
+  if (report.corpusDb.exists) {
+    const corpus = getWeimingziCorpusStatusWorkflow({ corpusDbPath });
+    if (corpus.exists) {
+      report.corpusDb.totalDocuments = corpus.totalDocuments;
+      report.corpusDb.keptDocuments = corpus.keptDocuments;
+      report.corpusDb.dedupedDocuments = corpus.dedupedDocuments;
+      report.corpusDb.totalClusters = corpus.totalClusters;
+      report.corpusDb.latestReleaseTag = corpus.latestRun?.sourceTag ?? null;
+      report.corpusDb.cleaning = corpus.cleaning
+        ? {
+            cleanedDocs: corpus.cleaning.cleanedDocs,
+            uncleanedDocs: corpus.cleaning.uncleanedDocs,
+            usableDocs: corpus.cleaning.usableDocs,
+            excludedDocs: corpus.cleaning.excludedDocs,
+            byDocKind: corpus.cleaning.byDocKind,
+          }
+        : null;
+    }
+  }
 
   if (report.mainDb.exists) {
     const sft = await getSftStatus({ dbPath: mainDbPath });
@@ -104,7 +146,27 @@ export function formatUnifiedStatus(report: UnifiedStatusReport): string {
   const lines: string[] = ["pi-posttrain-loop 全局状态（只读）", ""];
 
   lines.push(
-    `[1] weimingzi SFT/CoT 库 weimingzi-sft-cot.sqlite：${report.mainDb.exists ? `就绪 (${formatBytes(report.mainDb.sizeBytes)})` : "尚未初始化"}`,
+    `[1] weimingzi 独立语料底库 weimingzi-corpus.sqlite：${report.corpusDb.exists ? `就绪 (${formatBytes(report.corpusDb.sizeBytes)})` : "尚未初始化"}`,
+  );
+  if (report.corpusDb.exists && report.corpusDb.totalDocuments !== undefined) {
+    const tagNote = report.corpusDb.latestReleaseTag ? ` | 来源：${report.corpusDb.latestReleaseTag}` : "";
+    lines.push(
+      `  - 总文稿：${report.corpusDb.totalDocuments}（去重保留 ${report.corpusDb.keptDocuments ?? 0}，标记重复 ${report.corpusDb.dedupedDocuments ?? 0}）| 独立簇：${report.corpusDb.totalClusters ?? 0}${tagNote}`,
+    );
+    if (report.corpusDb.cleaning) {
+      const c = report.corpusDb.cleaning;
+      const kinds = c.byDocKind;
+      lines.push(
+        `  - 清洗标注：可用 ${c.usableDocs} | 排除 ${c.excludedDocs}（lecture:${kinds.lecture ?? 0}, notice:${kinds.notice ?? 0}, music:${kinds.music ?? 0}, invalid:${kinds.invalid ?? 0}）`,
+      );
+    } else {
+      lines.push("  - 清洗标注：尚未执行（可运行 npm run ingest -- weimingzi clean）");
+    }
+  }
+
+  lines.push("");
+  lines.push(
+    `[2] weimingzi SFT/CoT 库 weimingzi-sft-cot.sqlite：${report.mainDb.exists ? `就绪 (${formatBytes(report.mainDb.sizeBytes)})` : "尚未初始化"}`,
   );
   if (report.mainDb.processedByProfile) {
     lines.push(`  - 已入库材料数：${report.mainDb.totalMaterials ?? 0}`);
@@ -122,7 +184,7 @@ export function formatUnifiedStatus(report: UnifiedStatusReport): string {
 
   lines.push("");
   lines.push(
-    `[2] weimingzi 评测库 weimingzi-eval.sqlite：${report.evalDb.exists ? `就绪 (${formatBytes(report.evalDb.sizeBytes)})` : "尚未初始化"}`,
+    `[3] weimingzi 评测库 weimingzi-eval.sqlite：${report.evalDb.exists ? `就绪 (${formatBytes(report.evalDb.sizeBytes)})` : "尚未初始化"}`,
   );
   if (report.evalDb.exists) {
     const suiteText = report.evalDb.suites && report.evalDb.suites.length > 0 ? report.evalDb.suites.join(", ") : "无";
@@ -133,7 +195,7 @@ export function formatUnifiedStatus(report: UnifiedStatusReport): string {
 
   lines.push("");
   lines.push(
-    `[3] textbook 教材库 textbook.sqlite：${report.textbookDb.exists ? `就绪 (${formatBytes(report.textbookDb.sizeBytes)})` : "未启用"}`,
+    `[4] textbook 教材库 textbook.sqlite：${report.textbookDb.exists ? `就绪 (${formatBytes(report.textbookDb.sizeBytes)})` : "未启用"}`,
   );
   if (report.textbookDb.exists && report.textbookDb.books !== undefined) {
     lines.push(
@@ -143,7 +205,7 @@ export function formatUnifiedStatus(report: UnifiedStatusReport): string {
 
   lines.push("");
   lines.push(
-    "流程入口：npm run sft -- <weimingzi|textbook> ... | npm run cot -- <weimingzi|textbook> ... | npm run eval -- <weimingzi|textbook> ...",
+    "流程入口：npm run ingest -- <weimingzi|textbook> ... | npm run sft -- <weimingzi|textbook> ... | npm run cot -- <weimingzi|textbook> ... | npm run eval -- <weimingzi|textbook> ...",
   );
   return lines.join("\n");
 }
@@ -153,6 +215,7 @@ export async function runStatusCli(args: string[]): Promise<void> {
     args,
     options: {
       json: { type: "boolean", default: false },
+      "corpus-db": { type: "string" },
       db: { type: "string" },
       "eval-db": { type: "string" },
       "textbook-db": { type: "string" },
@@ -168,6 +231,7 @@ export async function runStatusCli(args: string[]): Promise<void> {
   }
 
   const report = await getUnifiedStatus({
+    corpusDbPath: values["corpus-db"],
     dbPath: values.db,
     evalDbPath: values["eval-db"],
     textbookDbPath: values["textbook-db"],
