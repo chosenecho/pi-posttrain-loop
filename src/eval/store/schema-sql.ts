@@ -9,13 +9,13 @@ import { ensureBatchSchema } from "./batch-repo.js";
  *
  * Tables:
  *  1. eval_meta
- *  2. source_materials  (immutable; keeps video_key for synth/eval-guard.ts)
+ *  2. source_materials  (immutable; keeps video_key for sft/eval-guard.ts)
  *  3. probe_runs
  *  4. probes            (absorbs probe_specs + critic reviews + difficulty)
  *  5. probe_turns       (absorbs reference_answer + rubric_json + attempts)
  *  6. probe_calibrations
  *  7. suite_versions    (immutable frozen suites)
- *  8. suite_items       (immutable; keeps video_key for synth/eval-guard.ts)
+ *  8. suite_items       (immutable; keeps video_key for sft/eval-guard.ts)
  *  9. eval_runs
  * 10. eval_predictions
  * 11. eval_scores
@@ -31,12 +31,10 @@ CREATE TABLE IF NOT EXISTS source_materials (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   video_id TEXT NOT NULL,
   video_key TEXT NOT NULL,
-  main_material_id INTEGER,
   part_count INTEGER NOT NULL DEFAULT 1 CHECK(part_count >= 1),
   content TEXT NOT NULL,
   content_sha256 TEXT NOT NULL,
   source_path TEXT,
-  split_snapshot TEXT NOT NULL CHECK(split_snapshot = 'test'),
   imported_at TEXT NOT NULL,
   UNIQUE(video_id, content_sha256)
 );
@@ -265,7 +263,7 @@ export function ensureEvalSchema(db: DatabaseSync, readOnly: boolean): void {
   }
 
   if (readOnly) {
-    throw new Error("只读模式下评测库尚未初始化，请先运行 npm run dm -- eval make。");
+    throw new Error("只读模式下评测库尚未初始化，请先运行 npm run eval -- weimingzi make。");
   }
 
   db.exec(EVAL_SCHEMA_V3_SQL);
@@ -275,6 +273,3 @@ export function ensureEvalSchema(db: DatabaseSync, readOnly: boolean): void {
   ensureRunOwnerColumn(db, "eval_runs");
   db.prepare("INSERT INTO eval_meta (key, value) VALUES ('schema_version', ?)").run(EVAL_SCHEMA_VERSION);
 }
-
-/** Compatibility export for callers migrating to the version-independent initializer name. */
-export const ensureEvalSchemaV3 = ensureEvalSchema;

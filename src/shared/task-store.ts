@@ -136,7 +136,7 @@ export class TaskSession {
 
 /** Incremental metadata columns shared by domain constructors; called after ownership is acquired. */
 export function ensureRunOwnerColumn(db: DatabaseSync, table: string): void {
-  if (!["runs", "reasoning_runs", "probe_runs", "eval_runs"].includes(table)) throw new Error("Unknown run table");
+  if (!["runs", "cot_runs", "probe_runs", "eval_runs"].includes(table)) throw new Error("Unknown run table");
   const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   if (columns.length && !columns.some((column) => column.name === "owner_token")) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN owner_token TEXT`);

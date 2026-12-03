@@ -1,21 +1,92 @@
-import {
-  assembleRole,
-  createLoopSession,
-  type CheckpointAdapter,
-  type ExecutionProfile,
-  type PiRuntime,
-  type RoleSpec,
-} from "../engine/index.js";
+import type { PiClient } from "../engine/index.js";
 import { isOperationAborted, throwIfAborted } from "../shared/cancellation.js";
 import { createWarmupGate, runConcurrentPool } from "../shared/concurrency.js";
 import { publicErrorMessage, toPublicError } from "../shared/public-error.js";
-import { DEFAULT_CALL_MAX_ATTEMPTS, DEFAULT_CALL_RETRY_DELAY_MS, validateCallMaxAttempts, validateCallRetryDelayMs } from "../shared/retry.js";
+import {
+  DEFAULT_CALL_MAX_ATTEMPTS,
+  DEFAULT_CALL_RETRY_DELAY_MS,
+  runWithRetry,
+  validateCallMaxAttempts,
+  validateCallRetryDelayMs,
+} from "../shared/retry.js";
 import { asObject, nonEmpty, parseJson, validateConcurrency } from "../shared/schema.js";
-import type { EvalRole, RoleRunner } from "../shared/types.js";
-import type { EvalBuildPrompts, EvalSkillSnapshot } from "./eval-prompts.js";
-import { assertBuildCheckpoint, assertBuildSpec, probeBuildSpecHash } from "./probe-checkpoint.js";
+import type { EvalRole } from "../shared/types.js";
+import { sha256Hex } from "../shared/utils.js";
+import { findSkillBody, type EvalBuildPrompts, type EvalSkillSnapshot } from "./assets.js";
 import { parseAdversaryTurn, parseCriticReview, parseProbeDraftBatch, parseProbeRevision, parseVerifierResult, verifyAnchorInMaterial } from "./probe-schema.js";
-import { ADVERSARY_TACTICS, EvalStore, expectedBehaviorForTurn, PROBE_TYPES, type ProbeBuildCheckpoint, type ProbeBuildPlanRecord, type ProbeBuildSlotRecord, type ProbeBuildSlotStatus, type ProbeBuildSpec, type ProbeType, type SourceMaterialRecord } from "./store/index.js";
+import { ADVERSARY_TACTICS, EvalStore, expectedBehaviorForTurn, PROBE_TYPES, type ProbeBuildCheckpoint, type ProbeBuildPlanRecord, type ProbeBuildSlotRecord, type ProbeBuildSlotStatus, type ProbeBuildSpec, type ProbeRecord, type ProbeTurnRecord, type ProbeType, type SourceMaterialRecord } from "./store/index.js";
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export function probeBuildSpecHash(spec: ProbeBuildSpec, sourceSha256: string): string {
+  return sha256Hex(stableJson({ spec, sourceSha256 }));
+}
+
+export function assertBuildSpec(plan: ProbeBuildPlanRecord, sourceSha256: string): asserts plan is ProbeBuildPlanRecord & { spec: ProbeBuildSpec } {
+  if (!plan.spec || plan.spec.version !== 1 || !plan.spec.prompts || Object.values(plan.spec.prompts).some((v) => typeof v !== "string" || !v.trim())) {
+    throw new Error(`build_snapshot_missing: plan #${plan.id}`);
+  }
+  if (plan.sourceSha256 !== sourceSha256 || probeBuildSpecHash(plan.spec, sourceSha256) !== plan.specHash) {
+    throw new Error(`checkpoint_invalid: plan #${plan.id} spec hash`);
+  }
+}
+
+/** Only a legal continuous prefix can seed history; successful turns are never overwritten. */
+export function assertBuildCheckpoint(checkpoint: ProbeBuildCheckpoint, probe: ProbeRecord, turns: ProbeTurnRecord[], spec: ProbeBuildSpec): void {
+  const invalid = () => { throw new Error(`checkpoint_invalid: probe #${probe.id}`); };
+  if (checkpoint.version !== 1 || !["critic", "revision", "adversary", "reference", "verifier", "done"].includes(checkpoint.stage)) invalid();
+  if (!Number.isInteger(checkpoint.roundNo) || checkpoint.roundNo < 1 || checkpoint.roundNo > spec.maxRevisions + 1 ||
+      !Number.isInteger(checkpoint.attempt) || checkpoint.attempt < 1 || checkpoint.attempt > spec.maxAnswerAttempts ||
+      !Number.isInteger(checkpoint.turnNo) || checkpoint.turnNo < 1 || checkpoint.turnNo > probe.targetTurns + 1) invalid();
+  turns.forEach((turn, index) => {
+    if (turn.turnNo !== index + 1 || turn.turnNo > probe.targetTurns || turn.expectedBehavior !== expectedBehaviorForTurn(probe.probeType, turn.turnNo) || !turn.referenceAnswer.trim() || !turn.userContent.trim() || turn.rubric.expectedBehavior !== turn.expectedBehavior || !turn.rubric.stance?.trim() || (turn.turnNo > 1 && !turn.tactic)) invalid();
+  });
+  if (["critic", "revision"].includes(checkpoint.stage)) {
+    if (turns.length || checkpoint.turnNo !== 1 || checkpoint.attempt !== 1) invalid();
+    if (checkpoint.stage === "revision" && (!checkpoint.review || probe.revisions >= spec.maxRevisions)) invalid();
+  } else if (checkpoint.stage !== "done") {
+    if (checkpoint.turnNo !== turns.length + 1) invalid();
+    if (checkpoint.stage === "adversary" && checkpoint.turnNo < 2) invalid();
+    if (["reference", "verifier"].includes(checkpoint.stage) && !checkpoint.userContent?.trim()) invalid();
+    if (checkpoint.stage === "verifier" && !checkpoint.answer?.trim()) invalid();
+  }
+}
+
+function buildSkillInputFields(skills: ProbeBuildSpec["skills"], role: EvalRole): Record<string, unknown> {
+  const lookup = (name: string) => findSkillBody(skills as EvalSkillSnapshot[], name);
+  if (role === "probe_writer") {
+    const skill = lookup("probe-design");
+    return skill ? { skill } : {};
+  }
+  if (role === "probe_critic") {
+    const skill = lookup("probe-critic");
+    return skill ? { skill } : {};
+  }
+  if (role === "reference") {
+    const answerStyle = lookup("answer-style");
+    const probeAnswer = lookup("probe-answer");
+    const bundle = {
+      ...(answerStyle ? { answerStyle } : {}),
+      ...(probeAnswer ? { probeAnswer } : {}),
+    };
+    return Object.keys(bundle).length > 0 ? { skills: bundle } : {};
+  }
+  if (role === "verifier") {
+    const skill = lookup("reference-verifier");
+    return skill ? { skill } : {};
+  }
+  if (role === "adversary") {
+    const skill = lookup("adversary-tactics");
+    return skill ? { skill } : {};
+  }
+  return {};
+}
 
 export const DEFAULT_MAX_PROBES_PER_VIDEO = 5;
 export const DEFAULT_MAX_CRITIC_REVISIONS = 2;
@@ -37,7 +108,7 @@ export interface RunProbeBuildLoopOptions {
   prompts: EvalBuildPrompts;
   skills: EvalSkillSnapshot[];
   modelId: string;
-  runRole: RoleRunner;
+  client: PiClient;
   allowedTypes?: readonly ProbeType[];
   maxProbesPerVideo?: number;
   maxRevisions?: number;
@@ -74,12 +145,11 @@ export interface RunProbeBuildLoopSummary {
   executionCompleted: boolean;
   planIds: number[];
   probeIds: number[];
-  incompleteLegacyPlans: number[];
 }
 
 function errorCode(error: unknown): string {
   if (error instanceof Error) {
-    for (const code of ["checkpoint_invalid", "build_snapshot_missing", "legacy_plan_incomplete", "build_config_conflict", "operation_aborted"]) {
+    for (const code of ["checkpoint_invalid", "build_snapshot_missing", "build_config_conflict", "operation_aborted"]) {
       if (error.message.startsWith(code)) return code;
     }
   }
@@ -95,17 +165,8 @@ function parseCompleteBatch(raw: string, spec: ProbeBuildSpec) {
   return parseProbeDraftBatch(raw, { maxProbes: spec.maxProbesPerVideo, allowedTypes: spec.allowedTypes });
 }
 
-function delegatedEvalProfile(role: EvalRole): ExecutionProfile {
-  return {
-    endpoint: { baseUrl: "delegated://eval", modelId: role, apiKey: "EMPTY", contextWindow: 1_048_576 },
-    thinkingLevel: "high",
-    maxTokens: 2048,
-    timeoutMs: 90_000,
-  };
-}
-
 export async function runProbeBuildLoop(options: RunProbeBuildLoopOptions): Promise<RunProbeBuildLoopSummary> {
-  const { evalStore, sources, runRole } = options;
+  const { evalStore, sources, client } = options;
   const signals = [options.signal, evalStore.signal].filter((value): value is AbortSignal => value !== undefined);
   const signal = signals.length ? AbortSignal.any(signals) : undefined;
   const concurrency = validateConcurrency(options.concurrency ?? 4);
@@ -119,7 +180,7 @@ export async function runProbeBuildLoop(options: RunProbeBuildLoopOptions): Prom
     maxRevisions: options.maxRevisions ?? DEFAULT_MAX_CRITIC_REVISIONS,
     maxAnswerAttempts: options.maxAnswerAttempts ?? DEFAULT_MAX_ANSWER_ATTEMPTS,
     prompts: options.prompts,
-    skills: options.skills.map(({ name, status, sha256 }) => ({ name, status, sha256 })),
+    skills: options.skills.map(({ name, status, sha256, body }) => ({ name, status, sha256, body })),
   };
   if (
     !Number.isSafeInteger(currentSpec.maxProbesPerVideo) ||
@@ -144,11 +205,9 @@ export async function runProbeBuildLoop(options: RunProbeBuildLoopOptions): Prom
     if (options.resumeBuildRunId !== undefined && !plan) throw new Error(`build_snapshot_missing: source #${source.id}`);
     if (plan && !["done", "skipped"].includes(plan.status)) {
       if (plan.errorCode === "checkpoint_invalid") throw new Error(`checkpoint_invalid: plan #${plan.id}`);
-      if (plan.spec !== null || options.resumeBuildRunId !== undefined || plan.errorCode !== "legacy_plan_incomplete") {
-        assertBuildSpec(plan, source.contentSha256);
-        if (options.resumeBuildRunId === undefined && plan.specHash !== probeBuildSpecHash(currentSpec, source.contentSha256)) {
-          throw new Error(`build_config_conflict: plan #${plan.id}`);
-        }
+      assertBuildSpec(plan, source.contentSha256);
+      if (options.resumeBuildRunId === undefined && plan.specHash !== probeBuildSpecHash(currentSpec, source.contentSha256)) {
+        throw new Error(`build_config_conflict: plan #${plan.id}`);
       }
     }
     return { source, plan };
@@ -200,12 +259,12 @@ export async function runProbeBuildLoop(options: RunProbeBuildLoopOptions): Prom
     executionCompleted: false,
     planIds: [],
     probeIds: [],
-    incompleteLegacyPlans: [],
   };
 
   /**
-   * Executes one eval build role through `LoopSession`, binding `evalStore`'s durable
-   * agent-call checkpointing onto the engine's `CheckpointAdapter` and `PiRuntime` seams.
+   * Executes one eval build role with explicit crash-safe SQLite ordering:
+   * 1) replay completed output from `evalStore` if present;
+   * 2) otherwise inside `runWithRetry`: `startCall` -> `client.execute` -> `finishCall(raw)` -> `parse`.
    */
   async function invoke<T>(
     plan: ProbeBuildPlanRecord,
@@ -219,105 +278,74 @@ export async function runProbeBuildLoop(options: RunProbeBuildLoopOptions): Prom
     operationSignal: AbortSignal | undefined = signal,
   ): Promise<{ callId: number; result: T; raw: string }> {
     const savedId = slot ? cp?.pendingCallId : plan.writerCallId;
-    let resolvedCallId = savedId ?? 0;
-
-    const stepRoleSpec: RoleSpec<Record<string, unknown>, T> = {
-      id: `eval.${role}`,
-      prompt: { kind: "inline", text: systemPrompt, label: `eval.${role}` },
-      buildInput: (ctx) => ctx,
-      parseOutput: (raw) => parse(raw),
-    };
-    const compiled = await assembleRole(stepRoleSpec);
-
-    const checkpointAdapter: CheckpointAdapter = {
-      get() {
-        const saved = savedId ? evalStore.getAgentCall(savedId) : undefined;
-        if (saved && saved.output !== null && saved.error === null) {
-          resolvedCallId = saved.id;
-          return { roleId: compiled.spec.id, rawOutput: saved.output };
-        }
-        return undefined;
-      },
-      save() {
-        // Already committed atomically inside the attempt runtime before parsing.
-      },
-      recordInvalid(_stepKey, record) {
-        if (resolvedCallId) {
-          evalStore.finishCall(resolvedCallId, { output: record.rawOutput, error: record.reason });
-        }
-      },
-    };
-
-    const evalCallRuntime: PiRuntime = {
-      async execute(request) {
-        const started = performance.now();
-        checkAbort(request.signal);
-        const callInput = {
-          runRef,
-          role,
-          model: spec.modelId,
-          inputRefs: {
-            source_material_id: plan.sourceMaterialId,
-            plan_id: plan.id,
-            ...(slot && cp
-              ? { slot_id: slot.id, probe_id: slot.probeId, stage: cp.stage, turn_no: cp.turnNo, attempt: cp.attempt, round_no: cp.roundNo }
-              : { stage: "planning", mode: "draft" }),
-          },
-        };
-        const callId = slot && cp
-          ? evalStore.startBuildSlotCall(slot.id, runId, cp, callInput)
-          : evalStore.startBuildPlanning(plan.id, callInput);
-        resolvedCallId = callId;
-        if (cp) cp.pendingCallId = callId;
-
-        let raw: string | undefined;
+    if (savedId) {
+      const saved = evalStore.getAgentCall(savedId);
+      if (saved && saved.output !== null && saved.error === null) {
         try {
-          raw = await runRole({
-            role,
-            roleId: `eval.${role}`,
-            systemPrompt: request.systemPrompt,
-            input: request.input,
-            signal: request.signal,
-          });
-          checkAbort(request.signal);
-          // Retain a complete remote response even if the process exits before parsing/committing its next checkpoint.
-          evalStore.finishCall(callId, { output: raw });
-          return {
-            text: raw,
-            toolSteps: [],
-            toolAttempts: [],
-            durationMs: Math.round(performance.now() - started),
-          };
+          return { callId: saved.id, result: parse(saved.output), raw: saved.output };
         } catch (error) {
-          evalStore.finishCall(callId, { output: raw, error: publicErrorMessage(error) });
-          checkAbort(request.signal);
-          if (isOperationAborted(error)) throw error;
-          throw toPublicError(error);
+          const publicErr = toPublicError(error, "model_output_invalid");
+          evalStore.finishCall(saved.id, { output: saved.output, error: publicErrorMessage(publicErr) });
+          throw publicErr;
         }
+      }
+    }
+
+    const callInput = {
+      runRef,
+      role,
+      model: spec.modelId,
+      inputRefs: {
+        source_material_id: plan.sourceMaterialId,
+        plan_id: plan.id,
+        ...(slot && cp
+          ? { slot_id: slot.id, probe_id: slot.probeId, stage: cp.stage, turn_no: cp.turnNo, attempt: cp.attempt, round_no: cp.roundNo }
+          : { stage: "planning", mode: "draft" }),
       },
     };
 
-    const session = createLoopSession({
-      taskId: `plan:${plan.id}${slot ? `:slot:${slot.id}` : ""}`,
-      runtime: evalCallRuntime,
-      policy: {
-        callRetry: { maxAttempts: callMaxAttempts, delayMs: callRetryDelayMs },
-        warmup: { enabled: true },
-        resolveExecution: () => delegatedEvalProfile(role),
-      },
-      signal: operationSignal,
-      checkpoint: checkpointAdapter,
-      warmupGate: warmup,
-    });
+    return warmup.run(
+      role,
+      true,
+      () => runWithRetry({
+        maxAttempts: callMaxAttempts,
+        delayMs: callRetryDelayMs,
+        signal: operationSignal,
+        run: async () => {
+          checkAbort(operationSignal);
+          const callId = slot && cp
+            ? evalStore.startBuildSlotCall(slot.id, runId, cp, callInput)
+            : evalStore.startBuildPlanning(plan.id, callInput);
+          if (cp) cp.pendingCallId = callId;
 
-    const step = await session.invoke(compiled, input, {
-      stage: cp?.stage ?? "planning",
-      turnNo: cp?.turnNo ?? 0,
-      attemptNo: cp?.attempt ?? 1,
-      discriminator: cp ? `r${cp.roundNo}` : undefined,
-      warmupKey: role,
-    });
-    return { callId: resolvedCallId, result: step.parsed, raw: step.rawText };
+          let raw: string | undefined;
+          try {
+            const res = await client.execute({
+              roleId: `eval.${role}`,
+              systemPrompt,
+              input: { ...input, ...buildSkillInputFields(spec.skills, role) },
+              signal: operationSignal,
+            });
+            raw = res.text;
+            checkAbort(operationSignal);
+            // Retain a complete remote response even if the process exits before parsing/committing its next checkpoint.
+            evalStore.finishCall(callId, { output: raw });
+            try {
+              const result = parse(raw);
+              return { callId, result, raw };
+            } catch (parseErr) {
+              throw toPublicError(parseErr, "model_output_invalid");
+            }
+          } catch (error) {
+            evalStore.finishCall(callId, { output: raw, error: publicErrorMessage(error) });
+            checkAbort(operationSignal);
+            if (isOperationAborted(error)) throw error;
+            throw toPublicError(error);
+          }
+        },
+      }),
+      operationSignal,
+    );
   }
 
   async function processSlot(source: SourceMaterialRecord, plan: ProbeBuildPlanRecord, slot: ProbeBuildSlotRecord, spec: ProbeBuildSpec, workerSignal: AbortSignal): Promise<void> {
@@ -396,15 +424,10 @@ export async function runProbeBuildLoop(options: RunProbeBuildLoopOptions): Prom
           plan = evalStore.getBuildPlan(id)!;
         } else evalStore.linkBuildExecution(runId, plan.id);
         summary.planIds.push(plan.id);
-        if (plan.spec === null && !plan.planComplete && plan.errorCode === "legacy_plan_incomplete") {
-          summary.reusedTerminal += evalStore.listBuildSlots(plan.id).filter((s) => terminal(s.status)).length;
-          summary.sourcesProcessed++;
-          return;
-        }
         if (!["done", "skipped"].includes(plan.status)) {
           assertBuildSpec(plan, source.contentSha256);
           const spec = plan.spec;
-          if (!plan.planComplete && plan.errorCode !== "legacy_plan_incomplete" && !evalStore.listBuildSlots(plan.id).length) {
+          if (!plan.planComplete && !evalStore.listBuildSlots(plan.id).length) {
             const guidance = buildSoftTypeGuidance(evalStore.countProbesByType(["accepted", "draft"]), spec.allowedTypes);
             const existingQuestions = evalStore.listExistingQuestionsForSource(source.id);
             const { callId, result: batch, raw } = await invoke(plan, undefined, undefined, spec, "probe_writer", spec.prompts.probeWriter, { material: source.content, mode: "draft", videoId: source.videoId, partCount: source.partCount, maxProbes: spec.maxProbesPerVideo, allowedTypes: spec.allowedTypes, currentTypeCounts: guidance.currentTypeCounts, underrepresentedTypes: guidance.underrepresentedTypes, suggestedPersonas: DEFAULT_PERSONAS, ...(existingQuestions.length ? { existingQuestions } : {}) }, (r) => parseCompleteBatch(r, spec), workerSignal);
@@ -447,7 +470,6 @@ export async function runProbeBuildLoop(options: RunProbeBuildLoopOptions): Prom
           summary.pendingSlots += slots.filter((s) => !terminal(s.status)).length;
           summary.errorSlots += slots.filter((s) => s.status === "retryable").length;
           if (!finalPlan.planComplete || !["done", "skipped"].includes(finalPlan.status)) summary.plansComplete = false;
-          if (!finalPlan.planComplete && finalPlan.errorCode === "legacy_plan_incomplete") summary.incompleteLegacyPlans.push(finalPlan.id);
         }
       }
     }, { signal });

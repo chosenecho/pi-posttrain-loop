@@ -1,31 +1,36 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { extractVideoKey, loadVideoChunks, queryProcessedVideoIndex, scanCorpusVideos } from "../src/synth/corpus.js";
-import { runCorpusQuestionGeneration } from "../src/synth/corpus-questions.js";
-import { DataMakerStore } from "../src/synth/store/index.js";
+import { queryProcessedVideoIndex, runQuestionGeneration } from "../src/sft/question-gen.js";
+import { DataMakerStore } from "../src/sft/store/index.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 async function tempDir(t: TestContext): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "data-maker-corpus-"));
+  const dir = await mkdtemp(join(tmpdir(), "data-maker-sft-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
 }
 
-test("batch-cli runs end-to-end video selection, question generation, 2-turn judge, export, and skips processed videos on repeat", async (t) => {
+test("atomic SFT CLI runs questions -> dialogue -> export over pre-ingested DB materials with decoupled skill input", async (t) => {
   const dir = await tempDir(t);
-  const corpusDir = join(dir, "corpus");
   const dbPath = join(dir, "batch.sqlite");
   const exportPath = join(dir, "batch-train.jsonl");
-  await mkdir(join(corpusDir, "by_bv", "BV_BATCH"), { recursive: true });
-  await writeFile(join(corpusDir, "by_bv", "BV_BATCH", "P001.md"), "# 打包测试\n\n## P001\n上集核心观点");
-  await writeFile(join(corpusDir, "by_bv", "BV_BATCH", "P002.md"), "# 打包测试\n\n## P002\n下集补充观点");
+
+  const seed = new DataMakerStore(dbPath);
+  try {
+    seed.upsertMaterial({
+      videoId: "BV_BATCH",
+      content: "# 打包测试\n\n## P001\n上集核心观点\n\n## P002\n下集补充观点",
+    });
+  } finally {
+    seed.close();
+  }
 
   let callCount = 0;
   const server = createServer((req, res) => {
@@ -33,10 +38,24 @@ test("batch-cli runs end-to-end video selection, question generation, 2-turn jud
     req.setEncoding("utf8");
     req.on("data", (chunk: string) => { body += chunk; });
     req.on("end", () => {
-      const payload = JSON.parse(body) as { tools?: Array<unknown>; messages: Array<{ content: string | Array<{ text?: string }> }> };
+      const payload = JSON.parse(body) as {
+        tools?: Array<{ function?: { name?: string } }>;
+        messages: Array<{ content: string | Array<{ text?: string }> }>;
+      };
       callCount++;
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      if (payload.tools && payload.tools.length > 0) {
+      const sysRaw = payload.messages[0]!.content;
+      const sysText = typeof sysRaw === "string" ? sysRaw : sysRaw.map((p) => p.text ?? "").join("");
+      const userRaw = payload.messages[1]!.content;
+      const userText = typeof userRaw === "string" ? userRaw : userRaw.map((p) => p.text ?? "").join("");
+      const userInput = JSON.parse(userText) as Record<string, unknown>;
+
+      // Verify systemPrompt stays pure prompts/*.md while skill is injected separately into input.skill
+      assert.doesNotMatch(sysText, /<(question-design|answer-style|judging-skill|followup-strategy)>/);
+      assert.equal(typeof userInput.skill, "string");
+      assert.ok((userInput.skill as string).trim().length > 0);
+
+      if (payload.tools?.some((tool) => tool.function?.name === "save_questions")) {
         const args = JSON.stringify({ video_id: "BV_BATCH", questions: ["上下集核心观点是什么？"] });
         res.write(`data: ${JSON.stringify({
           id: "q", object: "chat.completion.chunk", created: 1, model: "fixture",
@@ -50,16 +69,10 @@ test("batch-cli runs end-to-end video selection, question generation, 2-turn jud
         return;
       }
 
-      const sysRaw = payload.messages[0].content;
-      const sysText = typeof sysRaw === "string" ? sysRaw : sysRaw.map((p) => p.text ?? "").join("");
-      const userRaw = payload.messages[1].content;
-      const userText = typeof userRaw === "string" ? userRaw : userRaw.map((p) => p.text ?? "").join("");
-      const userInput = JSON.parse(userText) as Record<string, unknown>;
-
       let text: string;
-      if (sysText.includes("<judging-skill>")) {
+      if (sysText.includes("# 质检 Agent")) {
         text = '{"decision":"pass","issues":[],"feedback":""}';
-      } else if (sysText.includes("<followup-strategy>")) {
+      } else if (sysText.includes("# 多轮追问 Agent")) {
         text = '{"action":"followup","user":"下集和上集的衔接点在哪里？"}';
       } else {
         text = userInput.history ? "下集补充了上集的边界条件。" : "上集提出核心观点，下集展开补充。";
@@ -91,8 +104,8 @@ test("batch-cli runs end-to-end video selection, question generation, 2-turn jud
     LLM_TIMEOUT_MS: "5000",
   };
 
-  const runBatch = async (args: string[]) => {
-    const child = spawn(process.execPath, ["--import", "tsx", "src/cli/index.ts", "synth", "run", ...args], {
+  const runSft = async (action: string, args: string[]) => {
+    const child = spawn(process.execPath, ["--import", "tsx", "src/cli/index.ts", "sft", "weimingzi", action, ...args], {
       cwd: ROOT,
       env: { ...process.env, LLM_API_KEY: "fixture-key", LLM_MODEL: "fixture", ...env },
       stdio: ["ignore", "pipe", "pipe"],
@@ -108,15 +121,23 @@ test("batch-cli runs end-to-end video selection, question generation, 2-turn jud
     return { code, stdout, stderr };
   };
 
-  // Run 1: generates question + runs 2-turn judge + exports 1 strict 2-turn JSONL line
-  const first = await runBatch(["--input-dir", corpusDir, "--db", dbPath, "--limit", "5", "--max-turns", "2", "--export", exportPath]);
-  assert.equal(first.code, 0, first.stderr);
+  // Stage 1: questions
+  const q1 = await runSft("questions", ["--db", dbPath, "--profile", "medium", "--limit", "5"]);
+  assert.equal(q1.code, 0, q1.stderr);
+  assert.equal(callCount, 1);
+
+  // Stage 2: dialogue (2 turns)
+  const d1 = await runSft("dialogue", ["--db", dbPath, "--profile", "medium", "--max-turns", "2", "--no-search"]);
+  assert.equal(d1.code, 0, d1.stderr);
   assert.equal(callCount, 6); // 1 question + 2 answer + 2 judge + 1 followup
 
-  const { readFile } = await import("node:fs/promises");
+  // Stage 3: export
+  const e1 = await runSft("export", ["--db", dbPath, "--out", exportPath]);
+  assert.equal(e1.code, 0, e1.stderr);
+
   const lines = (await readFile(exportPath, "utf8")).trimEnd().split("\n");
   assert.equal(lines.length, 1);
-  assert.deepEqual(JSON.parse(lines[0]), {
+  assert.deepEqual(JSON.parse(lines[0]!), {
     messages: [
       { role: "user", content: "上下集核心观点是什么？" },
       { role: "assistant", content: "上集提出核心观点，下集展开补充。" },
@@ -125,120 +146,90 @@ test("batch-cli runs end-to-end video selection, question generation, 2-turn jud
     ],
   });
 
-  // Run 2: all videos already processed -> 0 extra model calls!
-  const second = await runBatch(["--input-dir", corpusDir, "--db", dbPath, "--limit", "5"]);
-  assert.equal(second.code, 0, second.stderr);
+  // Re-running Stage 1 skips already-processed materials -> 0 extra calls
+  const q2 = await runSft("questions", ["--db", dbPath, "--profile", "medium", "--limit", "5"]);
+  assert.equal(q2.code, 0, q2.stderr);
   assert.equal(callCount, 6);
-  assert.match(second.stdout, /"selectedVideos": 0/);
+  assert.match(q2.stdout, /"selectedMaterials": 0/);
 });
 
-test("loadVideoChunks keeps normal multi-P merged and splits oversized multi-P series along part boundaries", async (t) => {
+test("per-profile dedup runs independently and injects skill via input without mutating systemPrompt", async (t) => {
   const dir = await tempDir(t);
-  const videoDir = join(dir, "by_bv", "BV_LONG_SERIES");
-  await mkdir(videoDir, { recursive: true });
-
-  const p1 = "# 系列课\n\n## P001\n" + "甲".repeat(400);
-  const p2 = "# 系列课\n\n## P002\n" + "乙".repeat(400);
-  const p3 = "# 系列课\n\n## P003\n" + "丙".repeat(900);
-  await writeFile(join(videoDir, "P001.md"), p1);
-  await writeFile(join(videoDir, "P002.md"), p2);
-  await writeFile(join(videoDir, "P003.md"), p3);
-
-  const [unit] = await scanCorpusVideos(dir);
-  assert.equal(unit.videoId, "BV_LONG_SERIES");
-
-  // Default maxChunkChars (32,000) keeps all 3 parts merged as 1 unit
-  const singleChunk = await loadVideoChunks(unit);
-  assert.equal(singleChunk.length, 1);
-  assert.equal(singleChunk[0].videoId, "BV_LONG_SERIES");
-  assert.equal(singleChunk[0].partCount, 3);
-
-  // With maxChunkChars = 1000, P001+P002 (~830 chars) merge into P001-P002, and P003 (~920 chars) becomes P003
-  const splitChunks = await loadVideoChunks(unit, { maxChunkChars: 1000 });
-  assert.equal(splitChunks.length, 2);
-  assert.equal(splitChunks[0].videoId, "BV_LONG_SERIES/P001-P002");
-  assert.equal(splitChunks[0].partCount, 2);
-  assert.equal(splitChunks[1].videoId, "BV_LONG_SERIES/P003");
-  assert.equal(splitChunks[1].partCount, 1);
-
-  // extractVideoKey normalizes both range and single-part chunk IDs back to BV_LONG_SERIES
-  assert.equal(extractVideoKey(splitChunks[0].videoId), "BV_LONG_SERIES");
-  assert.equal(extractVideoKey(splitChunks[1].videoId), "BV_LONG_SERIES");
-});
-
-test("per-profile dedup allows running the same video across short, medium, long, xlong, trap independently", async (t) => {
-  const dir = await tempDir(t);
-  const videoDir = join(dir, "by_bv", "BV_MULTI_PROFILE");
-  await mkdir(videoDir, { recursive: true });
-  await writeFile(join(videoDir, "P001.md"), "这是一段用于测试多套 Skill 独立去重的视频正文。".repeat(40));
-
-  const units = await scanCorpusVideos(dir);
-  assert.equal(units.length, 1);
-
   const store = new DataMakerStore(join(dir, "multi-profile.sqlite"));
   try {
-    const observedMaxQuestions: Record<string, number> = {};
-    const makeRunner = (profile: string, questionText: string) =>
-      (tools: Array<{ execute: (id: string, input: unknown) => Promise<unknown> }>) =>
-        async (req: { input: Record<string, unknown> }) => {
-          observedMaxQuestions[profile] = Number(req.input.max_questions);
-          await tools[0]!.execute("call-1", {
-            video_id: req.input.video_id,
-            questions: [questionText],
-          });
-          return "saved";
-        };
-
-    const shortRes = await runCorpusQuestionGeneration({
-      store,
-      config: { baseUrl: "http://127.0.0.1/v1", apiKey: "k", modelId: "fixture", maxTokens: 256, contextWindow: 8192, timeoutMs: 5000 },
-      systemPrompt: "short-q",
-      skills: [],
-      candidates: units,
-      concurrency: 1,
-      split: "train",
-      profile: "short",
-      createRunner: makeRunner("short", "这事靠谱吗？"),
+    const materials = [{
+      videoId: "BV_MULTI_PROFILE",
+      content: "这是一段用于测试多套 Skill 独立去重的视频正文。".repeat(40),
+    }];
+    const observed: Array<{ profile: string; systemPrompt: string; skill: unknown; maxQuestions: number }> = [];
+    const makeClient = (profile: string, questionText: string) => ({
+      async execute(req: { systemPrompt: string; input: Record<string, unknown>; tools?: unknown }) {
+        observed.push({
+          profile,
+          systemPrompt: req.systemPrompt,
+          skill: req.input.skill,
+          maxQuestions: Number(req.input.max_questions),
+        });
+        const tools = (Array.isArray(req.tools) ? req.tools : []) as Array<{ execute: (id: string, input: unknown) => Promise<unknown> }>;
+        await tools[0]!.execute("call-1", {
+          video_id: req.input.video_id,
+          questions: [questionText],
+        });
+        return { text: "saved", toolSteps: [], toolAttempts: [], durationMs: 0 };
+      },
     });
-    assert.equal(shortRes.processedVideos, 1);
-    assert.equal(shortRes.savedQuestions, 1);
-    assert.equal(observedMaxQuestions.short, 8);
+    const fixtureConfig = {
+      endpoint: { baseUrl: "http://127.0.0.1/v1", apiKey: "k", modelId: "fixture", contextWindow: 8192 },
+      maxTokens: 256,
+      timeoutMs: 5000,
+      thinkingLevel: "high" as const,
+    };
 
-    // Same video is marked processed for "short" but NOT for "medium"
+    const shortRes = await runQuestionGeneration({
+      store,
+      config: fixtureConfig,
+      systemPrompt: "PURE_SYSTEM_PROMPT",
+      skill: { name: "question-design", status: "ready", body: "SHORT_SKILL_BODY", sha256: "a" },
+      materials,
+      concurrency: 1,
+      profile: "short",
+      client: makeClient("short", "这事靠谱吗？"),
+    });
+    assert.equal(shortRes.processedMaterials, 1);
+    assert.equal(shortRes.savedQuestions, 1);
+    assert.equal(observed[0]!.systemPrompt, "PURE_SYSTEM_PROMPT");
+    assert.equal(observed[0]!.skill, "SHORT_SKILL_BODY");
+    assert.equal(observed[0]!.maxQuestions, 8);
+
     assert.equal(queryProcessedVideoIndex(store, "short").processedVideoKeys.has("BV_MULTI_PROFILE"), true);
     assert.equal(queryProcessedVideoIndex(store, "medium").processedVideoKeys.has("BV_MULTI_PROFILE"), false);
 
-    // Running "medium" on the exact same video must NOT be skipped by sha256 or video_key
-    const mediumRes = await runCorpusQuestionGeneration({
+    const mediumRes = await runQuestionGeneration({
       store,
-      config: { baseUrl: "http://127.0.0.1/v1", apiKey: "k", modelId: "fixture", maxTokens: 256, contextWindow: 8192, timeoutMs: 5000 },
-      systemPrompt: "medium-q",
-      skills: [],
-      candidates: units,
+      config: fixtureConfig,
+      systemPrompt: "PURE_SYSTEM_PROMPT",
+      skill: { name: "question-design", status: "ready", body: "MEDIUM_SKILL_BODY", sha256: "b" },
+      materials,
       concurrency: 1,
-      split: "train",
       profile: "medium",
-      createRunner: makeRunner("medium", "这种现象背后的运作机制到底是什么？"),
+      client: makeClient("medium", "这种现象背后的运作机制到底是什么？"),
     });
-    assert.equal(mediumRes.processedVideos, 1);
+    assert.equal(mediumRes.processedMaterials, 1);
     assert.equal(mediumRes.skippedBySha256, 0);
     assert.equal(mediumRes.savedQuestions, 1);
-    assert.equal(observedMaxQuestions.medium, 8);
+    assert.equal(observed[1]!.skill, "MEDIUM_SKILL_BODY");
     assert.equal(queryProcessedVideoIndex(store, "medium").processedVideoKeys.has("BV_MULTI_PROFILE"), true);
 
-    // Re-running "short" without --force skips by sha256 under the same profile
-    const shortAgain = await runCorpusQuestionGeneration({
+    const shortAgain = await runQuestionGeneration({
       store,
-      config: { baseUrl: "http://127.0.0.1/v1", apiKey: "k", modelId: "fixture", maxTokens: 256, contextWindow: 8192, timeoutMs: 5000 },
-      systemPrompt: "short-q",
-      skills: [],
-      candidates: units,
+      config: fixtureConfig,
+      systemPrompt: "PURE_SYSTEM_PROMPT",
+      materials,
       concurrency: 1,
-      split: "train",
       profile: "short",
-      createRunner: makeRunner("short-2", "不应被执行"),
+      client: makeClient("short-2", "不应被执行"),
     });
-    assert.equal(shortAgain.processedVideos, 0);
+    assert.equal(shortAgain.processedMaterials, 0);
     assert.equal(shortAgain.skippedBySha256, 1);
   } finally {
     store.close();

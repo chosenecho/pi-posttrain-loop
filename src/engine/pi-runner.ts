@@ -1,0 +1,424 @@
+import { randomUUID } from "node:crypto";
+import { Agent, type AgentTool } from "@earendil-works/pi-agent-core";
+import { createModels, createProvider, type Model } from "@earendil-works/pi-ai";
+import * as completions from "@earendil-works/pi-ai/api/openai-completions";
+import { combineSignals, createAttemptCancellation, throwIfAborted } from "../shared/cancellation.js";
+import {
+  DEFAULT_REQUEST_MIN_INTERVAL_MS,
+  getSharedRequestPacer,
+  parseRetryAfterMs,
+  validateRequestMinIntervalMs,
+} from "../shared/concurrency.js";
+import { PublicError, toPublicError } from "../shared/public-error.js";
+import type { ToolAttempt, ToolStep } from "../shared/types.js";
+import type { EndpointConfig, EngineConfig, ThinkingLevel } from "./config.js";
+import { createEnvLogger, type Logger } from "./logger.js";
+import { createToolAuditTracker, type ToolRuntimeHooks } from "./tool-audit.js";
+
+export type ToolsFactory = (hooks: ToolRuntimeHooks) => readonly AgentTool[];
+
+/**
+ * Per-call Pi model & transport parameters.
+ *
+ * Callers define model ID, thinking level, context window, output token limit,
+ * timeout, and optional endpoint overrides directly on each invocation; omitted
+ * fields fall back to the client's global `EngineConfig` defaults.
+ */
+export interface PiModelOptions {
+  readonly baseUrl?: string;
+  readonly apiKey?: string;
+  readonly modelId?: string;
+  readonly contextWindow?: number;
+  readonly maxTokens?: number;
+  readonly thinkingLevel?: ThinkingLevel;
+  readonly timeoutMs?: number;
+  readonly minIntervalMs?: number;
+}
+
+/** Options meaningful to a single isolated Pi Agent invocation (zero loop/DB metadata). */
+export interface PiCallOptions extends PiModelOptions {
+  readonly tools?: readonly AgentTool[] | ToolsFactory;
+  /** Maximum tool-calling rounds per invocation when tools are mounted. */
+  readonly maxToolRounds?: number;
+  /** When true, stop immediately after tool execution and return tool receipts as `text`. */
+  readonly stopAfterToolReceipt?: boolean;
+  /** When true, verify systemPrompt + serialized input + maxTokens fit inside endpoint.contextWindow. */
+  readonly enforceContextBudget?: boolean;
+  readonly signal?: AbortSignal;
+  /** Synchronous runtime audit sink invoked on every tool call start and completion. */
+  readonly onToolAttempt?: (attempt: Readonly<ToolAttempt>) => void;
+  /** Optional per-call logger overriding the client's default logger. */
+  readonly logger?: Logger;
+}
+
+export interface PiRequest extends PiCallOptions {
+  readonly roleId: string;
+  readonly systemPrompt: string;
+  readonly input: Record<string, unknown>;
+}
+
+export interface PiCallResult {
+  readonly text: string;
+  /** Native upstream thinking/reasoning content from the assistant message, when present. */
+  readonly reasoningText?: string;
+  /** Successful training-projected tool steps in execution order. */
+  readonly toolSteps: ToolStep[];
+  /** Full per-call tool attempt audit log (succeeded, failed, limit_reached, cancelled, invalid). */
+  readonly toolAttempts: ToolAttempt[];
+  readonly durationMs: number;
+}
+
+export interface PiClient {
+  execute(request: PiRequest): Promise<PiCallResult>;
+}
+
+export interface CreatePiClientOptions {
+  readonly logger?: Logger;
+}
+
+/** Structural role contract accepted by `callRole` (decoupled from prompt/skill loading). */
+export interface RoleCallable<TInput> {
+  readonly id: string;
+  readonly systemPrompt: string;
+  readonly toPayload: (input: TInput) => Record<string, unknown>;
+}
+
+interface ResolvedCallParams {
+  readonly endpoint: EndpointConfig;
+  readonly maxTokens: number;
+  readonly timeoutMs: number;
+  readonly thinkingLevel: ThinkingLevel;
+}
+
+function resolveCallParams(defaults: EngineConfig, request: PiModelOptions): ResolvedCallParams {
+  return {
+    endpoint: {
+      baseUrl: request.baseUrl ?? defaults.endpoint.baseUrl,
+      modelId: request.modelId ?? defaults.endpoint.modelId,
+      apiKey: request.apiKey ?? defaults.endpoint.apiKey,
+      contextWindow: request.contextWindow ?? defaults.endpoint.contextWindow,
+      minIntervalMs: request.minIntervalMs ?? defaults.endpoint.minIntervalMs,
+    },
+    maxTokens: request.maxTokens ?? defaults.maxTokens,
+    timeoutMs: request.timeoutMs ?? defaults.timeoutMs,
+    thinkingLevel: request.thinkingLevel ?? defaults.thinkingLevel,
+  };
+}
+
+/** The awaited tool promise is the cleanup contract; no race can declare an ignoring tool idle. */
+function withCancellation(tool: AgentTool, signal: AbortSignal): AgentTool {
+  return {
+    ...tool,
+    async execute(id, input, sdkSignal, onUpdate) {
+      const combined = combineSignals(signal, sdkSignal);
+      throwIfAborted(combined);
+      return tool.execute(id, input, combined, onUpdate);
+    },
+  };
+}
+
+function createModelRegistry(endpoint: EndpointConfig, maxTokens: number): {
+  model: Model<"openai-completions">;
+  models: ReturnType<typeof createModels>;
+} {
+  const model: Model<"openai-completions"> = {
+    id: endpoint.modelId,
+    name: endpoint.modelId,
+    provider: "pi-posttrain-loop",
+    api: "openai-completions",
+    baseUrl: endpoint.baseUrl,
+    input: ["text"],
+    reasoning: true,
+    thinkingLevelMap: { max: "max" },
+    contextWindow: endpoint.contextWindow,
+    maxTokens,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    compat: {
+      supportsStore: false,
+      supportsDeveloperRole: false,
+      supportsReasoningEffort: true,
+      maxTokensField: "max_tokens",
+    },
+  };
+  const models = createModels();
+  models.setProvider(createProvider({
+    id: "pi-posttrain-loop",
+    baseUrl: endpoint.baseUrl,
+    auth: {
+      apiKey: {
+        name: "LLM_API_KEY",
+        resolve: async () => ({ auth: { apiKey: endpoint.apiKey }, source: "LLM_API_KEY" }),
+      },
+    },
+    models: [model],
+    api: completions,
+  }));
+  return { model, models };
+}
+
+function extractThinkingText(content: ReadonlyArray<{ type: string; thinking?: string }>): string | undefined {
+  const parts = content
+    .filter((part): part is { type: "thinking"; thinking: string } => part.type === "thinking" && typeof part.thinking === "string")
+    .map((part) => part.thinking)
+    .filter((text) => text.length > 0);
+  if (parts.length === 0) return undefined;
+  return parts.join("\n");
+}
+
+/**
+ * Pure Pi Agent orchestrator backed by `@earendil-works/pi-agent-core`.
+ *
+ * Responsibilities:
+ * - Resolves per-call Pi model/thinking/token/timeout parameters against global defaults;
+ * - Enforces shared per-`baseUrl` dispatch pacing + 429 `Retry-After` cooldown;
+ * - Isolates every invocation in a fresh `Agent` with `redirect: "manual"` fetch;
+ * - Orchestrates tool rounds, cancellation, `agent.waitForIdle()` cleanup, and structured logging.
+ */
+export function createPiClient(defaults: EngineConfig, clientOptions: CreatePiClientOptions = {}): PiClient {
+  const defaultLogger = clientOptions.logger ?? createEnvLogger();
+
+  return {
+    async execute(request: PiRequest): Promise<PiCallResult> {
+      const { systemPrompt, input, signal } = request;
+      throwIfAborted(signal);
+
+      const { endpoint, maxTokens, timeoutMs, thinkingLevel } = resolveCallParams(defaults, request);
+      const attemptId = randomUUID();
+      const log = (request.logger ?? defaultLogger).child({
+        roleId: request.roleId,
+        modelId: endpoint.modelId,
+        attemptId,
+      });
+
+      const serializedInput = JSON.stringify(input);
+      if (request.enforceContextBudget) {
+        const inputBytes = Buffer.byteLength(systemPrompt) + Buffer.byteLength(serializedInput);
+        if (inputBytes + 1024 + maxTokens > endpoint.contextWindow) {
+          log.warn("pi.context_budget_exceeded", {
+            inputBytes,
+            maxTokens,
+            contextWindow: endpoint.contextWindow,
+          });
+          throw new Error("输入证据与输出预留超过 LLM_CONTEXT_WINDOW 的保守预算，请使用支持更长上下文的模型配置");
+        }
+      }
+
+      const minIntervalMs = validateRequestMinIntervalMs(endpoint.minIntervalMs ?? DEFAULT_REQUEST_MIN_INTERVAL_MS);
+      const pacer = getSharedRequestPacer(endpoint.baseUrl);
+      // Pace outgoing dispatches before starting the per-attempt timeout clock so queueing
+      // behind peer workers never gets misreported as an upstream model timeout.
+      const queueStartedAt = performance.now();
+      await pacer.acquire(minIntervalMs, signal);
+      throwIfAborted(signal);
+      const queueWaitMs = Math.round(performance.now() - queueStartedAt);
+
+      const startedAt = performance.now();
+      const timeout = createAttemptCancellation(signal, timeoutMs);
+      const { model, models } = createModelRegistry(endpoint, maxTokens);
+
+      log.debug("pi.call.start", {
+        baseUrl: endpoint.baseUrl,
+        thinkingLevel,
+        maxTokens,
+        timeoutMs,
+        queueWaitMs,
+      });
+
+      try {
+        let initialPermitConsumed = false;
+        let httpStatus: number | undefined;
+        let toolRounds = 0;
+
+        let abortAgentRef: (() => void) | undefined;
+        const audit = createToolAuditTracker({
+          attemptId,
+          signal: timeout.signal,
+          onToolAttempt: request.onToolAttempt,
+          onAuditFailure: () => abortAgentRef?.(),
+        });
+
+        const rawTools = typeof request.tools === "function"
+          ? request.tools(audit.hooks)
+          : (request.tools ?? []);
+        const tools = rawTools.map((tool) => withCancellation(tool, timeout.signal));
+        const hasTools = tools.length > 0;
+        const stopAfterToolReceipt = Boolean(request.stopAfterToolReceipt);
+        const maxToolRounds = request.maxToolRounds ?? (hasTools && !stopAfterToolReceipt ? 5 : 0);
+
+        const agent = new Agent({
+          initialState: {
+            systemPrompt,
+            model,
+            tools,
+            thinkingLevel,
+          },
+          finishTurn: (turn) => {
+            if (stopAfterToolReceipt || !hasTools) return { action: "end" };
+            if (timeout.signal.aborted) return { action: "end" };
+            if (turn.toolResults.length === 0) return { action: "end" };
+            toolRounds++;
+            if (toolRounds > maxToolRounds) {
+              return { action: "end" };
+            }
+            return undefined;
+          },
+          streamFn: (selectedModel, context, streamOptions) => models.streamSimple(selectedModel, context, {
+            ...streamOptions,
+            signal: combineSignals(timeout.signal, streamOptions?.signal),
+            maxTokens,
+            timeoutMs,
+            maxRetries: 0,
+            fetch: async (req, init) => {
+              if (initialPermitConsumed) {
+                await pacer.acquire(minIntervalMs, combineSignals(timeout.signal, init?.signal ?? undefined));
+              } else {
+                initialPermitConsumed = true;
+              }
+              // Redirects could forward model inputs or credentials beyond the configured API root.
+              const response = await globalThis.fetch(req, { ...init, redirect: "manual" });
+              httpStatus = response.status;
+              if (response.status === 429) {
+                const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+                const cooldownMs = retryAfterMs ?? Math.max(minIntervalMs * 2, 1000);
+                pacer.cooldown(cooldownMs);
+                log.warn("pi.rate_limit", { httpStatus: 429, cooldownMs, baseUrl: endpoint.baseUrl });
+              }
+              return response;
+            },
+          }),
+        });
+
+        abortAgentRef = () => agent.abort();
+        const unsubscribe = agent.subscribe((event) => audit.handleEvent(event));
+        timeout.signal.addEventListener("abort", abortAgentRef, { once: true });
+
+        try {
+          throwIfAborted(timeout.signal);
+          await agent.prompt(serializedInput);
+          const failure = audit.getAuditFailure();
+          if (failure.failed) throw failure.error;
+          throwIfAborted(timeout.signal);
+
+          const last = agent.state.messages.findLast((message) => message.role === "assistant");
+          if (!last || last.role !== "assistant") {
+            throw new PublicError("model_missing_message", { httpStatus });
+          }
+
+          const reasoningText = extractThinkingText(last.content as ReadonlyArray<{ type: string; thinking?: string }>);
+          const durationMs = Math.round(performance.now() - startedAt);
+          const toolSteps = audit.getToolSteps();
+          const toolAttempts = audit.getToolAttempts();
+
+          if (stopAfterToolReceipt && last.stopReason === "toolUse" && hasTools) {
+            const results = agent.state.messages.filter((message) => message.role === "toolResult");
+            if (results.length === 0) throw new PublicError("model_tool_missing_receipt", { httpStatus });
+            const receipt = results
+              .flatMap((message) => message.content)
+              .filter((part) => part.type === "text")
+              .map((part) => part.text)
+              .join("\n");
+            if (results.some((message) => message.isError)) {
+              throw new PublicError("model_tool_failed", { httpStatus });
+            }
+            log.info("pi.call.done", {
+              durationMs,
+              toolRounds,
+              toolAttempts: toolAttempts.length,
+              stopReason: "tool_receipt",
+            });
+            return {
+              text: receipt,
+              ...(reasoningText !== undefined ? { reasoningText } : {}),
+              toolSteps,
+              toolAttempts,
+              durationMs,
+            };
+          }
+
+          if (last.stopReason !== "stop") {
+            throw new PublicError("model_incomplete", { httpStatus, stopReason: last.stopReason });
+          }
+
+          const text = last.content
+            .filter((part) => part.type === "text")
+            .map((part) => part.text)
+            .join("");
+          if (!text.trim()) throw new PublicError("model_empty_output", { httpStatus });
+
+          log.info("pi.call.done", {
+            durationMs,
+            toolRounds,
+            toolAttempts: toolAttempts.length,
+            outputChars: text.length,
+          });
+          return {
+            text,
+            ...(reasoningText !== undefined ? { reasoningText } : {}),
+            toolSteps,
+            toolAttempts,
+            durationMs,
+          };
+        } catch (error) {
+          const failure = audit.getAuditFailure();
+          const durationMs = Math.round(performance.now() - startedAt);
+          if (failure.failed) {
+            log.error("pi.call.audit_failed", { durationMs, error: failure.error });
+            throw failure.error;
+          }
+          if (timeout.signal.aborted) {
+            const abortReason = timeout.signal.reason;
+            log.warn("pi.call.aborted", {
+              durationMs,
+              code: abortReason instanceof PublicError ? abortReason.code : "aborted",
+            });
+            throwIfAborted(timeout.signal);
+          }
+          const publicErr = error instanceof PublicError
+            ? error
+            : new PublicError("model_request_failed", {
+                httpStatus: httpStatus ?? toPublicError(error).httpStatus,
+              });
+          log.warn("pi.call.error", {
+            durationMs,
+            code: publicErr.code,
+            httpStatus: publicErr.httpStatus,
+          });
+          throw publicErr;
+        } finally {
+          timeout.signal.removeEventListener("abort", abortAgentRef);
+          agent.abort();
+          try {
+            try {
+              await agent.waitForIdle();
+            } catch {
+              throw new PublicError("adapter_cleanup_failed");
+            }
+          } finally {
+            try {
+              audit.finalizePending();
+            } finally {
+              unsubscribe();
+            }
+          }
+        }
+      } finally {
+        timeout.dispose();
+      }
+    },
+  };
+}
+
+/** Thin bridge applying a role's `toPayload` projection before invoking `PiClient.execute`. */
+export function callRole<TInput>(
+  client: PiClient,
+  role: RoleCallable<TInput>,
+  input: TInput,
+  options: PiCallOptions = {},
+): Promise<PiCallResult> {
+  return client.execute({
+    roleId: role.id,
+    systemPrompt: role.systemPrompt,
+    input: role.toPayload(input),
+    ...options,
+  });
+}

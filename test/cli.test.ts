@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runCli } from "../src/cli/index.js";
-import { DataMakerStore } from "../src/synth/store/index.js";
+import { DataMakerStore } from "../src/sft/store/index.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -44,53 +44,77 @@ test("unified CLI entrypoint prints help and reports unknown commands offline", 
   const cleanEnv = { LLM_API_KEY: "", LLM_MODEL: "" };
   const help = await dm(["--help"], cleanEnv);
   assert.equal(help.code, 0, help.stderr);
-  for (const group of ["synth", "cot", "eval", "presets"]) assert.ok(help.stdout.includes(group), group);
+  for (const token of ["sft", "cot", "eval", "status", "weimingzi", "textbook"]) {
+    assert.ok(help.stdout.includes(token), token);
+  }
+
+  // Case-insensitive pipeline entrypoints
+  const sftHelp = await dm(["SFT", "--help"], cleanEnv);
+  assert.equal(sftHelp.code, 0, sftHelp.stderr);
+  assert.match(sftHelp.stdout, /weimingzi/);
+  assert.match(sftHelp.stdout, /textbook/);
 
   const failure = await dm(["unknown-group"], cleanEnv);
   assert.equal(failure.code, 1);
-  assert.match(failure.stderr, /未知命令组：unknown-group/);
+  assert.match(failure.stderr, /未知流程：unknown-group/);
   assert.equal(failure.stdout, "");
 });
 
-test("offline dm demo writes unified SQLite results and outcomes with training_enabled=false", async (t) => {
+test("offline dm status inspects all stores read-only without creating missing SQLite files", async (t) => {
   const root = await workspace(t);
-  const dbPath = join(root, "demo.sqlite");
-  const result = await dm(["demo", "--db", dbPath], { LLM_API_KEY: "", LLM_MODEL: "" });
-  assert.equal(result.code, 0, result.stderr);
+  const dbPath = join(root, "weimingzi-sft-cot.sqlite");
+  const evalDbPath = join(root, "weimingzi-eval.sqlite");
+  const textbookDbPath = join(root, "textbook.sqlite");
+  const cleanEnv = { LLM_API_KEY: "", LLM_MODEL: "" };
 
-  const store = new DataMakerStore(dbPath, { readOnly: true });
-  try {
-    assert.equal(store.checkIntegrity().ok, true);
-    const runs = storeConnection(store).prepare("SELECT id, kind, status, export_policy_json, skills_json FROM runs ORDER BY id").all() as Array<{
-      id: number; kind: string; status: string; export_policy_json: string; skills_json: string;
-    }>;
-    assert.deepEqual(runs.map((r) => [r.kind, r.status]), [
-      ["question_generation", "completed"],
-      ["answer_judge", "completed"],
-    ]);
-    assert.deepEqual(JSON.parse(runs[1].export_policy_json), { format: "messages_jsonl", training_enabled: false });
-    assert.deepEqual(store.queryOutcomeCounts(runs[1].id), { pass: 2, drop: 1 });
-    assert.equal(store.exportRunSamples(runs[1].id).length, 2);
+  const textRes = await dm(
+    ["status", "--db", dbPath, "--eval-db", evalDbPath, "--textbook-db", textbookDbPath],
+    cleanEnv,
+  );
+  assert.equal(textRes.code, 0, textRes.stderr);
+  assert.match(textRes.stdout, /pi-posttrain-loop 全局状态/);
+  assert.match(textRes.stdout, /weimingzi-sft-cot\.sqlite/);
+  assert.match(textRes.stdout, /weimingzi-eval\.sqlite/);
+  assert.match(textRes.stdout, /npm run sft -- <weimingzi\|textbook>/);
 
-  } finally {
-    store.close();
-  }
-});
-
-test("unified CLI rejects invalid synth options before creating SQLite database", async (t) => {
-  const root = await workspace(t);
-  const db = ["--db", join(root, "should-not-exist.sqlite")];
-  await assert.rejects(runCli(["demo", "--max-attempts", "0", ...db]), /--max-attempts/);
-  await assert.rejects(runCli(["synth", "run", "--preset", "nonexistent", ...db]), /未知 synth 预设/);
-  await assert.rejects(runCli(["synth", "run", "--split", "test", ...db]), /test 分区仅供 eval/);
-  for (const value of ["0", "501"]) {
-    await assert.rejects(runCli(["synth", "run", "--concurrency", value, ...db]), /concurrency/);
-  }
-  await assert.rejects(runCli(["synth", "judge", "--prompts", join(root, "missing"), ...db]), /missing/);
+  const jsonRes = await dm(
+    ["status", "--json", "--db", dbPath, "--eval-db", evalDbPath, "--textbook-db", textbookDbPath],
+    cleanEnv,
+  );
+  assert.equal(jsonRes.code, 0, jsonRes.stderr);
+  const parsed = JSON.parse(jsonRes.stdout) as {
+    mainDb: { exists: boolean };
+    evalDb: { exists: boolean };
+    textbookDb: { exists: boolean };
+  };
+  assert.equal(parsed.mainDb.exists, false);
+  assert.equal(parsed.evalDb.exists, false);
+  assert.equal(parsed.textbookDb.exists, false);
   assert.deepEqual(await readdir(root), []);
 });
 
-test("live synth judge isolates role inputs, exports the revised answer and records training eligibility", async (t) => {
+test("unified CLI rejects invalid or legacy options before creating SQLite database", async (t) => {
+  const root = await workspace(t);
+  const db = ["--db", join(root, "should-not-exist.sqlite")];
+  await assert.rejects(runCli(["synth", ...db]), /未知流程/);
+  await assert.rejects(runCli(["stem", ...db]), /未知流程/);
+  await assert.rejects(runCli(["textbook", ...db]), /未知流程/);
+  await assert.rejects(runCli(["sft", "unknown-corpus", ...db]), /未知 sft 语料集/);
+  await assert.rejects(runCli(["sft", "weimingzi", "suite", ...db]), /未知 sft weimingzi 动作/);
+  await assert.rejects(runCli(["sft", "weimingzi", "all", ...db]), /未知 sft weimingzi 动作/);
+  await assert.rejects(runCli(["sft", "weimingzi", "dpo", ...db]), /未知 sft weimingzi 动作/);
+  await assert.rejects(runCli(["sft", "weimingzi", "questions", "--profile", "easy", ...db]), /--profile 仅支持/);
+  await assert.rejects(runCli(["sft", "weimingzi", "dialogue", "--max-attempts", "0", ...db]), /--max-attempts/);
+  for (const value of ["0", "501"]) {
+    await assert.rejects(runCli(["sft", "weimingzi", "dialogue", "--concurrency", value, ...db]), /concurrency/);
+  }
+  await assert.rejects(runCli(["sft", "weimingzi", "dialogue", "--prompts", join(root, "missing"), ...db]), /missing/);
+  await assert.rejects(runCli(["cot", "textbook", "status"]), /textbook 语料集的 CoT 制作流程尚未实现/);
+  await assert.rejects(runCli(["eval", "textbook", "suites"]), /textbook 语料集的 Eval 评测流程尚未实现/);
+  assert.deepEqual(await readdir(root), []);
+});
+
+test("live sft judge isolates role inputs, exports the revised answer and records training eligibility", async (t) => {
   const root = await workspace(t);
   const dbPath = join(root, "live.sqlite");
   const readySkillPath = join(root, "ready-judge.md");
@@ -155,46 +179,58 @@ test("live synth judge isolates role inputs, exports the revised answer and reco
   const env = { LLM_BASE_URL: `http://127.0.0.1:${address.port}/v1`, LLM_MAX_TOKENS: "256", LLM_CONTEXT_WINDOW: "32768", LLM_TIMEOUT_MS: "5000" };
 
   for (const ready of [false, true]) {
-    const exportPath = join(root, ready ? "ready.jsonl" : "placeholder.jsonl");
     const result = await dm([
-      "synth", "judge",
+      "sft", "weimingzi", "dialogue",
       "--db", dbPath,
       "--max-turns", "1",
       "--prompts", promptsDirectory,
       "--answer-style", style,
       "--quality-judge", ready ? readySkillPath : placeholderSkillPath,
-      "--export", exportPath,
+      "--no-search",
     ], env);
     assert.equal(result.code, 0, result.stderr);
 
     const offset = ready ? 4 : 0;
     const sent = sentSystems.slice(offset, offset + 4);
     const judgeRule = ready ? "检查回答是否覆盖问题的要求。" : "TODO 占位规则。";
+    // systemPrompt contains ONLY prompts/*.md (decoupled from skills)
     for (const prompt of [sent[0], sent[2]]) {
-      assert.ok(prompt.includes(styleBody));
+      assert.equal(prompt, "CUSTOM 回答 Agent");
+      assert.ok(!prompt.includes(styleBody));
       assert.ok(!prompt.includes(judgeRule));
     }
     for (const prompt of [sent[1], sent[3]]) {
-      assert.ok(prompt.includes(judgeRule));
+      assert.equal(prompt, "CUSTOM 质检 Agent");
+      assert.ok(!prompt.includes(judgeRule));
       assert.ok(!prompt.includes(styleBody));
     }
 
+    // Skill content is passed separately inside input.skill
     const inputs = sentInputs.slice(offset, offset + 4);
     assert.deepEqual(inputs, [
-      { material: "供电电压12V。", question },
-      { material: "供电电压12V。", question, answer: "请按要求供电。" },
-      { material: "供电电压12V。", question, previousAnswer: "请按要求供电。", feedback },
-      { material: "供电电压12V。", question, answer: "供电电压为12V。" },
+      { material: "供电电压12V。", question, skill: styleBody },
+      { material: "供电电压12V。", question, answer: "请按要求供电。", skill: judgeRule },
+      { material: "供电电压12V。", question, previousAnswer: "请按要求供电。", feedback, skill: styleBody },
+      { material: "供电电压12V。", question, answer: "供电电压为12V。", skill: judgeRule },
     ]);
 
-    const exportedLines = (await readFile(exportPath, "utf8")).trimEnd().split("\n");
-    assert.equal(exportedLines.length, 1);
-    assert.deepEqual(JSON.parse(exportedLines[0]), {
-      messages: [
-        { role: "user", content: question },
-        { role: "assistant", content: "供电电压为12V。" },
-      ],
-    });
+    if (ready) {
+      const exportPath = join(root, "ready.jsonl");
+      const exportRes = await dm([
+        "sft", "weimingzi", "export",
+        "--db", dbPath,
+        "--out", exportPath,
+      ], env);
+      assert.equal(exportRes.code, 0, exportRes.stderr);
+      const exportedLines = (await readFile(exportPath, "utf8")).trimEnd().split("\n");
+      assert.equal(exportedLines.length, 1);
+      assert.deepEqual(JSON.parse(exportedLines[0]!), {
+        messages: [
+          { role: "user", content: question },
+          { role: "assistant", content: "供电电压为12V。" },
+        ],
+      });
+    }
   }
 
   const store = new DataMakerStore(dbPath, { readOnly: true });
@@ -205,8 +241,8 @@ test("live synth judge isolates role inputs, exports the revised answer and reco
     ).all() as Array<{ id: number; config_json: string; skills_json: string; export_policy_json: string }>;
     assert.equal(judgeRuns.length, 2);
 
-    assert.deepEqual(JSON.parse(judgeRuns[0].export_policy_json), { format: "messages_jsonl", training_enabled: false });
-    assert.deepEqual(JSON.parse(judgeRuns[1].export_policy_json), { format: "messages_jsonl", training_enabled: true });
+    assert.deepEqual(JSON.parse(judgeRuns[0]!.export_policy_json), { format: "messages_jsonl", training_enabled: false });
+    assert.deepEqual(JSON.parse(judgeRuns[1]!.export_policy_json), { format: "messages_jsonl", training_enabled: true });
 
     for (const run of judgeRuns) {
       assert.equal(run.config_json.includes("test-project-key"), false);

@@ -1,103 +1,80 @@
 import { parseArgs } from "node:util";
 import {
+  buildEvalProbesWorkflow,
+  buildEvalReportWorkflow,
+  calibrateEvalProbesWorkflow,
+  evaluateEvalCandidateWorkflow,
+  freezeEvalSuiteWorkflow,
+  inspectEvalProbesWorkflow,
+  listEvalSuitesWorkflow,
+  parseEvalHistoryMode,
+  parseProbeTypeFilter,
+  parseProbeTypeList,
+} from "../eval/workflows.js";
+import {
   parseFloatOpt,
-  parseIdList,
   parseIntOpt,
   parseNonNegativeInt,
   parsePositiveInt,
   splitCsvOpt,
 } from "../shared/cli-helpers.js";
 import { nonEmpty } from "../shared/schema.js";
-import {
-  buildEvalReportWorkflow,
-  evaluateEvalCandidateWorkflow,
-  inspectEvalProbesWorkflow,
-  listEvalSuitesWorkflow,
-  makeEvalSuiteWorkflow,
-  parseEvalHistoryMode,
-  parseProbeTypeFilter,
-  parseProbeTypeList,
-} from "../eval/workflows.js";
 
-const EVAL_HELP = `独立评测库与盲测流水线（npm run dm -- eval <子命令>）
+const EVAL_HELP = `Eval 原子化造卷与盲测流水线（npm run eval -- <weimingzi|textbook> <动作>）
 
-子命令：
-  make       一键造卷（导入 test 分区 → 出题核验 → 难度标定 → 冻结套卷；可断点续跑，--no-freeze 可只造题不冻结）
-  evaluate   一键盲测（候选模型脱稿作答 + 批卷，可选 --out 直接输出报告）
-  report     汇总已批卷评测报告（支持 --suites / --candidates / --out / --json-out）
-  compare    对比两个候选模型（--baseline vs --target）分数 Δ 与逐题胜负
-  inspect    抽检考题详情与评分卡（--run 按创建者；--execution-run <id|latest> 按执行关联）
-  suites     只读查看评测库状态、所有已冻结套卷及最近评测记录
+语料集：
+  weimingzi    未明子视频语料（消费 weimingzi-eval.sqlite 已入库材料，原子化造题/标定/冻卷/盲测/对比）
+  textbook     教材语料（尚未实现）
+
+weimingzi 动作：
+  build        阶段 1：消费 weimingzi-eval.sqlite 中已入库材料（source_materials）出题、审题、核验
+  calibrate    阶段 2：对已通过（accepted）考题进行裸答 + 裁判难度标定
+  freeze       阶段 3：冻结已标定考题为不可变评测套卷（suite_versions）
+  evaluate     阶段 4：候选模型脱稿作答 + 批卷（可选 --out 直接输出报告）
+  report       汇总已批卷评测报告（支持 --suites / --candidates / --out / --json-out）
+  compare      对比两个候选模型（--baseline vs --target）分数 Δ 与逐题胜负
+  inspect      抽检考题详情与评分卡（--run 按创建者；--execution-run <id|latest> 按执行关联）
+  suites       只读查看评测库状态、所有已冻结套卷及最近评测记录
 
 常用示例：
-  npm run dm -- eval make --suite eval-v1
-  npm run dm -- eval make --suite eval-v1 --limit 10 --max-probes 4 --concurrency 6
-  npm run dm -- eval make --no-freeze --limit 5
-  npm run dm -- eval make --suite eval-v1 --resume-build 12
-  npm run dm -- eval make --suite eval-v2 --rebuild
-  npm run dm -- eval inspect --execution-run latest
-  npm run dm -- eval evaluate --suite eval-v1 --candidate sft-v2 --out output/eval/sft-v2.md
-  npm run dm -- eval compare --suites eval-v1 --baseline base --target sft-v2 --out output/eval/compare.md
-  npm run dm -- eval inspect --sample 10 --out output/eval/inspect.md
-  npm run dm -- eval suites
-
-运行规则：
-  --resume-build <originRunId> 使用持久化模型与提示词；--rebuild 创建新 generation。
-  未完成计划默认停止标定/冻结并返回非零；--allow-partial-build 显式冻结完整 accepted 子集并记录遗漏。
-  --allow-active-runs 不绕过数据库写会话。数据库 busy 时请等待当前任务退出。
-  evaluate --resume-run 恢复候选作答；--resume-grade <batchId> 仅恢复批卷，复用已保存规格。
-  make --resume-calibration <batchId> 仅恢复标定，不重新导入或造题；--no-freeze 可只续跑。
-  --recalibrate / --regrade 创建替换批次，未完成批次先续跑；更换规格先 --abandon-calibration / --abandon-grade <batchId>。
-  标定/批卷未完成返回非零，正式结果保留上一完整批次；首次未完成的正式指标为空。
-  legacy 缺失规格只读；旧标定须重新验证；候选缺失规格可用 --parent-run 新建关联评测。
-  compare 仅比较共同完整题目；historyMode 不同报错；裁判规格不同需显式 --allow-grader-mismatch（研究口径）。
-  report / compare / inspect / suites 均为只读查询；迁移请先 --dry-run，再 --backup PATH。
+  npm run eval -- weimingzi build --limit 10 --max-probes 4 --concurrency 6
+  npm run eval -- weimingzi calibrate --bare-model <bare> --grader-model <grader> --concurrency 6
+  npm run eval -- weimingzi freeze --suite eval-v1
+  npm run eval -- weimingzi evaluate --suite eval-v1 --candidate sft-v2 --out output/eval/sft-v2.md
+  npm run eval -- weimingzi compare --suites eval-v1 --baseline base --target sft-v2 --out output/eval/compare.md
+  npm run eval -- weimingzi inspect --sample 10 --out output/eval/inspect.md
+  npm run eval -- weimingzi suites
 `;
 
-export async function runEvalCli(args: string[]): Promise<void> {
+async function runWeimingziEvalCli(args: string[]): Promise<void> {
   if (args.length === 0 || args[0] === "-h" || args[0] === "--help") {
     console.log(EVAL_HELP);
     return;
   }
 
-  const sub = args[0]!;
+  const sub = args[0]!.toLowerCase();
   const rest = args.slice(1);
 
-  if (sub === "make") {
+  if (sub === "build") {
     const { values } = parseArgs({
       args: rest,
       options: {
         "eval-db": { type: "string" },
-        "main-db": { type: "string" },
-        suite: { type: "string" },
-        "no-freeze": { type: "boolean", default: false },
-        "input-dir": { type: "string" },
         video: { type: "string" },
         limit: { type: "string" },
         shuffle: { type: "boolean", default: false },
         seed: { type: "string" },
-        "max-chunk-chars": { type: "string" },
         types: { type: "string" },
         "max-probes": { type: "string" },
         "max-revisions": { type: "string" },
         "max-answer-attempts": { type: "string" },
         rebuild: { type: "boolean", default: false },
         "resume-build": { type: "string" },
-        "allow-partial-build": { type: "boolean", default: false },
-        recalibrate: { type: "boolean", default: false },
-        "resume-calibration": { type: "string" },
-        "abandon-calibration": { type: "string" },
-        "bare-model": { type: "string" },
-        "grader-model": { type: "string" },
-        "max-easy-ratio": { type: "string" },
-        "allow-uncalibrated": { type: "boolean", default: false },
-        "allow-active-runs": { type: "boolean", default: false },
-        "fail-on-train-sim": { type: "string" },
-        export: { type: "string" },
-        "manifest-out": { type: "string" },
         concurrency: { type: "string" },
         "call-attempts": { type: "string" },
         "retry-delay-ms": { type: "string" },
+        prompts: { type: "string" },
+        skills: { type: "string" },
         help: { type: "boolean", short: "h", default: false },
       },
       strict: true,
@@ -108,42 +85,119 @@ export async function runEvalCli(args: string[]): Promise<void> {
       return;
     }
 
-    const result = await makeEvalSuiteWorkflow({
+    const result = await buildEvalProbesWorkflow({
       evalDbPath: values["eval-db"],
-      mainDbPath: values["main-db"],
-      suiteName: values.suite,
-      noFreeze: values["no-freeze"],
-      inputDir: values["input-dir"],
       videoKeys: splitCsvOpt(values.video),
       limit: parsePositiveInt(values.limit, "--limit"),
       shuffle: values.shuffle,
       seed: parseIntOpt(values.seed, "--seed"),
-      maxChunkChars: parsePositiveInt(values["max-chunk-chars"], "--max-chunk-chars"),
       probeTypes: parseProbeTypeList(splitCsvOpt(values.types)),
       maxProbesPerVideo: parsePositiveInt(values["max-probes"], "--max-probes"),
       maxRevisions: parseNonNegativeInt(values["max-revisions"], "--max-revisions"),
       maxAnswerAttempts: parsePositiveInt(values["max-answer-attempts"], "--max-answer-attempts"),
       rebuild: values.rebuild,
       resumeBuildRunId: parsePositiveInt(values["resume-build"], "--resume-build"),
-      allowPartialBuild: values["allow-partial-build"],
+      concurrency: parsePositiveInt(values.concurrency, "--concurrency"),
+      callMaxAttempts: parsePositiveInt(values["call-attempts"], "--call-attempts"),
+      callRetryDelayMs: parseIntOpt(values["retry-delay-ms"], "--retry-delay-ms"),
+      promptsDir: values.prompts,
+      skillsDir: values.skills,
+      onProgress: (msg) => console.error(msg),
+    });
+    console.log(JSON.stringify(result, null, 2));
+    if (result.exitCode) process.exitCode = result.exitCode;
+    return;
+  }
+
+  if (sub === "calibrate") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        "eval-db": { type: "string" },
+        run: { type: "string" },
+        "execution-run": { type: "string" },
+        types: { type: "string" },
+        recalibrate: { type: "boolean", default: false },
+        "resume-calibration": { type: "string" },
+        "abandon-calibration": { type: "string" },
+        "bare-model": { type: "string" },
+        "grader-model": { type: "string" },
+        concurrency: { type: "string" },
+        "call-attempts": { type: "string" },
+        "retry-delay-ms": { type: "string" },
+        prompts: { type: "string" },
+        skills: { type: "string" },
+        help: { type: "boolean", short: "h", default: false },
+      },
+      strict: true,
+      allowPositionals: false,
+    });
+    if (values.help) {
+      console.log(EVAL_HELP);
+      return;
+    }
+
+    const result = await calibrateEvalProbesWorkflow({
+      evalDbPath: values["eval-db"],
+      runSpec: values.run,
+      executionRunSpec: values["execution-run"],
+      probeTypes: parseProbeTypeList(splitCsvOpt(values.types)),
       recalibrate: values.recalibrate,
       resumeCalibrationBatchId: parsePositiveInt(values["resume-calibration"], "--resume-calibration"),
       abandonCalibrationBatchId: parsePositiveInt(values["abandon-calibration"], "--abandon-calibration"),
       bareModel: values["bare-model"],
       graderModel: values["grader-model"],
-      maxEasyRatio: parseFloatOpt(values["max-easy-ratio"], "--max-easy-ratio"),
-      allowUncalibrated: values["allow-uncalibrated"],
-      allowActiveRuns: values["allow-active-runs"],
-      failOnTrainSim: parseFloatOpt(values["fail-on-train-sim"], "--fail-on-train-sim"),
-      exportPath: values.export,
-      manifestOutPath: values["manifest-out"],
       concurrency: parsePositiveInt(values.concurrency, "--concurrency"),
       callMaxAttempts: parsePositiveInt(values["call-attempts"], "--call-attempts"),
       callRetryDelayMs: parseIntOpt(values["retry-delay-ms"], "--retry-delay-ms"),
+      promptsDir: values.prompts,
+      skillsDir: values.skills,
       onProgress: (msg) => console.error(msg),
     });
     console.log(JSON.stringify(result, null, 2));
     if (result.exitCode) process.exitCode = result.exitCode;
+    return;
+  }
+
+  if (sub === "freeze") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        "eval-db": { type: "string" },
+        suite: { type: "string" },
+        run: { type: "string" },
+        "execution-run": { type: "string" },
+        types: { type: "string" },
+        "max-easy-ratio": { type: "string" },
+        "allow-uncalibrated": { type: "boolean", default: false },
+        "allow-active-runs": { type: "boolean", default: false },
+        "allow-partial-build": { type: "boolean", default: false },
+        export: { type: "string" },
+        "manifest-out": { type: "string" },
+        help: { type: "boolean", short: "h", default: false },
+      },
+      strict: true,
+      allowPositionals: false,
+    });
+    if (values.help) {
+      console.log(EVAL_HELP);
+      return;
+    }
+
+    const result = await freezeEvalSuiteWorkflow({
+      evalDbPath: values["eval-db"],
+      suiteName: nonEmpty(values.suite, "--suite"),
+      runSpec: values.run,
+      executionRunSpec: values["execution-run"],
+      probeTypes: parseProbeTypeList(splitCsvOpt(values.types)),
+      maxEasyRatio: parseFloatOpt(values["max-easy-ratio"], "--max-easy-ratio"),
+      allowUncalibrated: values["allow-uncalibrated"],
+      allowActiveRuns: values["allow-active-runs"],
+      allowPartialBuild: values["allow-partial-build"],
+      exportPath: values.export,
+      manifestOutPath: values["manifest-out"],
+    });
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
 
@@ -194,7 +248,7 @@ export async function runEvalCli(args: string[]): Promise<void> {
       modelId: values.model,
       baseUrl: values["base-url"],
       apiKey: values["api-key"],
-      historyMode: values["history-mode"] === undefined ? undefined : parseEvalHistoryMode(values["history-mode"]),
+      historyMode: values["history-mode"] !== undefined ? parseEvalHistoryMode(values["history-mode"]) : undefined,
       systemPrompt: values["system-prompt"],
       systemPromptFile: values["system-prompt-file"],
       noSystemPrompt: values["no-system-prompt"],
@@ -217,24 +271,19 @@ export async function runEvalCli(args: string[]): Promise<void> {
       onProgress: (msg) => console.error(msg),
     });
     console.log(JSON.stringify(result, null, 2));
-    if (result.grade.errors > 0 || result.grade.remaining > 0 || result.run.errorTurns > 0 || result.grade.status === "unavailable") process.exitCode = 1;
     return;
   }
 
   if (sub === "report" || sub === "compare") {
-    const isCompare = sub === "compare";
     const { values } = parseArgs({
       args: rest,
       options: {
         "eval-db": { type: "string" },
         suites: { type: "string" },
         candidates: { type: "string" },
-        runs: { type: "string" },
         baseline: { type: "string" },
         target: { type: "string" },
         "history-mode": { type: "string" },
-        "top-failures": { type: "string" },
-        "allow-grader-mismatch": { type: "boolean", default: false },
         out: { type: "string" },
         "json-out": { type: "string" },
         help: { type: "boolean", short: "h", default: false },
@@ -247,31 +296,24 @@ export async function runEvalCli(args: string[]): Promise<void> {
       return;
     }
 
-    let candidates = splitCsvOpt(values.candidates);
-    let baselineCandidate = values.baseline?.trim();
-    if (isCompare) {
-      baselineCandidate = nonEmpty(values.baseline, "--baseline");
-      const target = nonEmpty(values.target, "--target");
-      candidates = [baselineCandidate, target];
+    if (sub === "compare" && (!values.baseline || !values.target)) {
+      throw new Error("eval compare 需要同时指定 --baseline <候选名> 与 --target <候选名>");
     }
 
-    const built = await buildEvalReportWorkflow({
+    const result = await buildEvalReportWorkflow({
       evalDbPath: values["eval-db"],
       suites: splitCsvOpt(values.suites),
-      candidates,
-      runIds: parseIdList(values.runs, "--runs"),
-      baselineCandidate,
-      historyMode: values["history-mode"] !== undefined ? parseEvalHistoryMode(values["history-mode"]) : undefined,
-      topFailures: parsePositiveInt(values["top-failures"], "--top-failures"),
-      allowGraderMismatch: values["allow-grader-mismatch"],
+      candidates: splitCsvOpt(values.candidates),
+      baselineCandidate: values.baseline,
+      targetCandidate: values.target,
+      historyMode: values["history-mode"] ? parseEvalHistoryMode(values["history-mode"]) : undefined,
       outPath: values.out,
       jsonOutPath: values["json-out"],
     });
-
     if (values.out || values["json-out"]) {
-      console.log(JSON.stringify(built.summary, null, 2));
+      console.log(JSON.stringify(result.summary, null, 2));
     } else {
-      console.log(built.markdown);
+      console.log(result.markdown);
     }
     return;
   }
@@ -298,7 +340,7 @@ export async function runEvalCli(args: string[]): Promise<void> {
       return;
     }
 
-    const inspected = await inspectEvalProbesWorkflow({
+    const result = await inspectEvalProbesWorkflow({
       evalDbPath: values["eval-db"],
       runSpec: values.run,
       executionRunSpec: values["execution-run"],
@@ -308,11 +350,10 @@ export async function runEvalCli(args: string[]): Promise<void> {
       seed: parseIntOpt(values.seed, "--seed"),
       outPath: values.out,
     });
-
     if (values.out) {
-      console.log(JSON.stringify(inspected.summary, null, 2));
+      console.log(JSON.stringify(result.summary, null, 2));
     } else {
-      console.log(inspected.markdown);
+      console.log(result.markdown);
     }
     return;
   }
@@ -331,9 +372,33 @@ export async function runEvalCli(args: string[]): Promise<void> {
       console.log(EVAL_HELP);
       return;
     }
-    console.log(JSON.stringify(listEvalSuitesWorkflow({ evalDbPath: values["eval-db"] }), null, 2));
+
+    const result = listEvalSuitesWorkflow({ evalDbPath: values["eval-db"] });
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
 
-  throw new Error(`未知 eval 子命令：${sub}（可选：make、evaluate、report、compare、inspect、suites、migrate）`);
+  throw new Error(
+    `未知 eval weimingzi 动作：${args[0]}（可选：build、calibrate、freeze、evaluate、report、compare、inspect、suites）`,
+  );
+}
+
+export async function runEvalCli(args: string[]): Promise<void> {
+  if (args.length === 0 || args[0] === "-h" || args[0] === "--help") {
+    console.log(EVAL_HELP);
+    return;
+  }
+
+  const corpus = args[0]!.toLowerCase();
+  const rest = args.slice(1);
+
+  if (corpus === "weimingzi") {
+    await runWeimingziEvalCli(rest);
+    return;
+  }
+  if (corpus === "textbook") {
+    throw new Error("textbook 语料集的 Eval 评测流程尚未实现（当前仅支持 weimingzi）。");
+  }
+
+  throw new Error(`未知 eval 语料集：${args[0]}（可选：weimingzi、textbook；使用 --help 查看说明）`);
 }

@@ -58,23 +58,6 @@ function mapTurnRow(row: Record<string, unknown>): ProbeTurnRecord {
   };
 }
 
-function mapCalibrationRow(row: Record<string, unknown>): ProbeCalibrationRecord {
-  return {
-    id: Number(row.id),
-    probeId: Number(row.probe_id),
-    turnNo: Number(row.turn_no),
-    bareModel: String(row.bare_model),
-    graderModel: String(row.grader_model),
-    bareAnswer: String(row.bare_answer),
-    behaviorOk: Number(row.behavior_ok) === 1,
-    score: Number(row.score),
-    detail: parseJsonObject(String(row.detail_json)),
-    bareCallId: row.bare_call_id === null ? null : Number(row.bare_call_id),
-    graderCallId: row.grader_call_id === null ? null : Number(row.grader_call_id),
-    createdAt: String(row.created_at),
-  };
-}
-
 export class EvalProbeRepo {
   constructor(private readonly db: DatabaseSync) {}
 
@@ -152,12 +135,6 @@ export class EvalProbeRepo {
     this.db
       .prepare("UPDATE probes SET status = ?, reject_reason = ?, updated_at = ? WHERE id = ?")
       .run(status, rejectReason ?? null, nowIso(), probeId);
-  }
-
-  setProbeDifficulty(probeId: number, difficulty: DifficultyLevel): void {
-    this.db
-      .prepare("UPDATE probes SET difficulty = ?, updated_at = ? WHERE id = ?")
-      .run(difficulty, nowIso(), probeId);
   }
 
   getProbe(probeId: number): ProbeRecord | undefined {
@@ -276,96 +253,5 @@ export class EvalProbeRepo {
       .prepare("SELECT * FROM probe_turns WHERE probe_id = ? ORDER BY turn_no ASC")
       .all(probeId) as Array<Record<string, unknown>>;
     return rows.map(mapTurnRow);
-  }
-
-  saveCalibration(input: {
-    probeId: number;
-    turnNo: number;
-    bareModel: string;
-    graderModel: string;
-    bareAnswer: string;
-    behaviorOk: boolean;
-    score: number;
-    detail: Record<string, unknown>;
-    bareCallId?: number | null;
-    graderCallId?: number | null;
-  }): number {
-    const res = this.db
-      .prepare(
-        `INSERT INTO probe_calibrations
-         (probe_id, turn_no, bare_model, grader_model, bare_answer, behavior_ok, score, detail_json, bare_call_id, grader_call_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(probe_id, turn_no, bare_model, grader_model) DO UPDATE SET
-           bare_answer = excluded.bare_answer,
-           behavior_ok = excluded.behavior_ok,
-           score = excluded.score,
-           detail_json = excluded.detail_json,
-           bare_call_id = excluded.bare_call_id,
-           grader_call_id = excluded.grader_call_id,
-           created_at = excluded.created_at`,
-      )
-      .run(
-        input.probeId,
-        input.turnNo,
-        input.bareModel,
-        input.graderModel,
-        input.bareAnswer,
-        input.behaviorOk ? 1 : 0,
-        input.score,
-        JSON.stringify(input.detail),
-        input.bareCallId ?? null,
-        input.graderCallId ?? null,
-        nowIso(),
-      );
-    return Number(res.lastInsertRowid);
-  }
-
-  listCalibrationsForProbe(
-    probeId: number,
-    filter?: { bareModel?: string; graderModel?: string },
-  ): ProbeCalibrationRecord[] {
-    const clauses = ["probe_id = ?"];
-    const params: Array<string | number> = [probeId];
-    if (filter?.bareModel !== undefined) {
-      clauses.push("bare_model = ?");
-      params.push(filter.bareModel);
-    }
-    if (filter?.graderModel !== undefined) {
-      clauses.push("grader_model = ?");
-      params.push(filter.graderModel);
-    }
-    const rows = this.db
-      .prepare(`SELECT * FROM probe_calibrations WHERE ${clauses.join(" AND ")} ORDER BY turn_no ASC, id DESC`)
-      .all(...params) as Array<Record<string, unknown>>;
-    return rows.map(mapCalibrationRow);
-  }
-
-  /** Returns the latest complete model-pair calibration set for a probe (ordered by turn_no). */
-  listCompleteCalibrationsForProbe(probeId: number, expectedTurns: number): ProbeCalibrationRecord[] {
-    const all = this.listCalibrationsForProbe(probeId);
-    if (all.length === 0) return [];
-    const byPair = new Map<string, ProbeCalibrationRecord[]>();
-    for (const cal of all) {
-      const key = `${cal.bareModel}\0${cal.graderModel}`;
-      const list = byPair.get(key);
-      if (list) list.push(cal);
-      else byPair.set(key, [cal]);
-    }
-    let best: ProbeCalibrationRecord[] = [];
-    let bestMaxId = -1;
-    for (const list of byPair.values()) {
-      const uniqueTurns = new Map<number, ProbeCalibrationRecord>();
-      for (const cal of list) {
-        if (!uniqueTurns.has(cal.turnNo)) uniqueTurns.set(cal.turnNo, cal);
-      }
-      if (uniqueTurns.size < expectedTurns) continue;
-      const ordered = [...uniqueTurns.values()].sort((a, b) => a.turnNo - b.turnNo);
-      const maxId = Math.max(...ordered.map((c) => c.id));
-      if (maxId > bestMaxId) {
-        bestMaxId = maxId;
-        best = ordered;
-      }
-    }
-    return best;
   }
 }

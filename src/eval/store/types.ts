@@ -1,6 +1,6 @@
 import type { EvalRole } from "../../shared/types.js";
 
-export const EVAL_SCHEMA_VERSION = "5";
+export const EVAL_SCHEMA_VERSION = "6";
 export type BatchKind = "calibration" | "grading";
 export type BatchStatus = "pending" | "running" | "failed" | "interrupted" | "completed" | "abandoned";
 
@@ -42,7 +42,7 @@ export interface SaveBatchResultInput extends BatchResultRecord {
 export interface BatchState {
   pending: BatchRecord | null;
   published: BatchRecord | null;
-  provenance: "verified" | "legacy_unverified" | "unavailable";
+  provenance: "verified" | "unavailable";
   invalidated?: boolean;
 }
 
@@ -110,12 +110,10 @@ export interface SourceMaterialRecord {
   id: number;
   videoId: string;
   videoKey: string;
-  mainMaterialId: number | null;
   partCount: number;
   content: string;
   contentSha256: string;
   sourcePath: string | null;
-  splitSnapshot: string;
   importedAt: string;
 }
 
@@ -255,11 +253,9 @@ export interface EvalScoreRecord {
 export interface InsertSourceMaterialInput {
   videoId: string;
   videoKey?: string;
-  mainMaterialId?: number | null;
   partCount?: number;
   content: string;
   sourcePath?: string | null;
-  splitSnapshot?: string;
 }
 
 export interface CreateProbeInput {
@@ -331,7 +327,7 @@ export interface ProbeBuildSpec {
   maxRevisions: number;
   maxAnswerAttempts: number;
   prompts: { probeWriter: string; probeCritic: string; reference: string; verifier: string; adversary: string };
-  skills: Array<{ name: string; status: string; sha256: string }>;
+  skills: Array<{ name: string; status: string; sha256: string; body?: string }>;
 }
 
 export interface ProbeBuildPlanRecord {

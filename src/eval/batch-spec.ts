@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
+import {
+  readEngineConfig,
+  type EngineConfig,
+  type ThinkingLevel,
+} from "../engine/index.js";
 import { resolveApiEndpoint } from "../shared/api-config.js";
-import { formatRoleThinkingLevels, readPiConfig, type PiConfig, type ThinkingLevel } from "../shared/pi-runner.js";
 
 /** Persist only effective behavior. Credentials and transport timeouts stay operational. */
 export interface BatchRunnerBehavior {
@@ -9,17 +13,35 @@ export interface BatchRunnerBehavior {
   maxTokens: number;
   contextWindow: number;
   thinkingLevel: ThinkingLevel;
-  roleThinkingLevels: Record<string, ThinkingLevel>;
 }
 
-export function snapshotBatchRunnerBehavior(config: PiConfig): BatchRunnerBehavior {
+/** Evaluation roles (`EVAL_LLM_*`) may inherit credentials only for the same API root. */
+export function readEvalEngineConfig(env: NodeJS.ProcessEnv = process.env): EngineConfig {
+  const endpoint = resolveApiEndpoint({
+    baseUrl: env.EVAL_LLM_BASE_URL ?? env.LLM_BASE_URL,
+    apiKey: env.EVAL_LLM_API_KEY,
+    fallbacks: [{ baseUrl: env.LLM_BASE_URL, apiKey: env.LLM_API_KEY }],
+    baseUrlLabel: "EVAL_LLM_BASE_URL / LLM_BASE_URL",
+    apiKeyLabel: "EVAL_LLM_API_KEY",
+  });
+  return readEngineConfig({
+    ...env,
+    LLM_BASE_URL: endpoint.baseUrl,
+    LLM_API_KEY: endpoint.apiKey,
+    LLM_MODEL: env.EVAL_LLM_MODEL ?? env.LLM_MODEL,
+    LLM_TIMEOUT_MS: env.EVAL_LLM_TIMEOUT_MS ?? env.LLM_TIMEOUT_MS,
+    LLM_MIN_INTERVAL_MS: env.EVAL_LLM_MIN_INTERVAL_MS ?? env.LLM_MIN_INTERVAL_MS,
+    LLM_THINKING_LEVEL: env.EVAL_LLM_THINKING_LEVEL ?? env.LLM_THINKING_LEVEL,
+  });
+}
+
+export function snapshotBatchRunnerBehavior(config: EngineConfig): BatchRunnerBehavior {
   return {
-    endpoint: config.baseUrl,
-    modelId: config.modelId,
+    endpoint: config.endpoint.baseUrl,
+    modelId: config.endpoint.modelId,
     maxTokens: config.maxTokens,
-    contextWindow: config.contextWindow,
-    thinkingLevel: config.thinkingLevel ?? "high",
-    roleThinkingLevels: { ...config.roleThinkingLevels },
+    contextWindow: config.endpoint.contextWindow,
+    thinkingLevel: config.thinkingLevel,
   };
 }
 
@@ -41,11 +63,11 @@ export function batchSpecHash(spec: Record<string, unknown>): string {
 }
 
 /** Restore behavior first; current credentials may only follow the same API root. */
-export function restoreBatchPiConfig(
+export function restoreBatchEngineConfig(
   behavior: BatchRunnerBehavior,
   kind: "bare" | "grader",
   environment: NodeJS.ProcessEnv = process.env,
-): PiConfig {
+): EngineConfig {
   const endpoint = resolveApiEndpoint({
     baseUrl: behavior.endpoint,
     fallbacks: [
@@ -57,15 +79,13 @@ export function restoreBatchPiConfig(
     baseUrlLabel: "批次模型 API 地址",
     apiKeyLabel: kind === "grader" ? "EVAL_LLM_API_KEY" : "LLM_API_KEY",
   });
-  const roleLevels = formatRoleThinkingLevels(behavior.roleThinkingLevels);
-  return readPiConfig({
+  return readEngineConfig({
     LLM_BASE_URL: endpoint.baseUrl,
     LLM_API_KEY: endpoint.apiKey,
     LLM_MODEL: behavior.modelId,
     LLM_CONTEXT_WINDOW: String(behavior.contextWindow),
     LLM_MAX_TOKENS: String(behavior.maxTokens),
     LLM_THINKING_LEVEL: behavior.thinkingLevel,
-    ...(roleLevels ? { LLM_ROLE_THINKING_LEVELS: roleLevels } : {}),
     LLM_TIMEOUT_MS: kind === "grader"
       ? environment.EVAL_LLM_TIMEOUT_MS ?? environment.LLM_TIMEOUT_MS
       : environment.LLM_TIMEOUT_MS,

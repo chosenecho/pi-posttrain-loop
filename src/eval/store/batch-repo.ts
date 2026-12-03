@@ -10,8 +10,6 @@ export type {
   BatchKind, BatchStatus, BatchRecord, BatchResultRecord, BatchState, BeginBatchInput, SaveBatchResultInput,
 } from "./types.js";
 
-export const BATCH_TABLES = ["evaluation_batches", "evaluation_batch_results", "evaluation_batch_state"] as const;
-
 export function ensureBatchSchema(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS evaluation_batches (
@@ -158,14 +156,10 @@ export class EvalBatchRepo {
     const pending = row?.pending_id ? this.getBatch(Number(row.pending_id)) ?? null : null;
     const candidate = row?.published_id ? this.getBatch(Number(row.published_id)) ?? null : null;
     const published = candidate && this.valid(candidate) ? candidate : null;
-    const legacy = kind === "grading"
-      ? this.db.prepare(`SELECT 1 FROM eval_scores s JOIN eval_predictions p ON p.id=s.prediction_id
-          WHERE p.eval_run_id=? LIMIT 1`).get(objectId)
-      : this.db.prepare("SELECT 1 FROM probe_calibrations WHERE probe_id=? LIMIT 1").get(objectId);
     return {
       pending,
       published,
-      provenance: published ? "verified" : row ? "unavailable" : legacy ? "legacy_unverified" : "unavailable",
+      provenance: published ? "verified" : "unavailable",
       ...(candidate && !published ? { invalidated: true } : {}),
     };
   }

@@ -1,12 +1,9 @@
-import { assertDistinctDatabaseFiles } from "../shared/database-path.js";
-import { combineSignals, throwIfAborted } from "../shared/cancellation.js";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { createPiClient, readEngineConfig, type PiClient } from "../engine/index.js";
+import { combineSignals, throwIfAborted } from "../shared/cancellation.js";
 import { writeOutputFile } from "../shared/cli-helpers.js";
-import { DEFAULT_CORPUS_DIR, DEFAULT_EVAL_DB, DEFAULT_MAIN_DB } from "../shared/paths.js";
-import { createPiRunner, readEvalPiConfig } from "../shared/pi-runner.js";
-import { restoreBatchPiConfig, snapshotBatchRunnerBehavior, type BatchRunnerBehavior } from "./batch-spec.js";
-import { readEvaluationSpec } from "./evaluation-spec.js";
+import { DEFAULT_EVAL_DB } from "../shared/paths.js";
 import {
   DEFAULT_CALL_MAX_ATTEMPTS,
   DEFAULT_CALL_RETRY_DELAY_MS,
@@ -14,18 +11,25 @@ import {
   validateCallRetryDelayMs,
 } from "../shared/retry.js";
 import { nonEmpty, validateConcurrency } from "../shared/schema.js";
-import type { RoleRunner } from "../shared/types.js";
-import type { RunProbeCalibrationSummary } from "./calibrate.js";
-import { calibrateWorkflowProbes } from "./calibration-workflow.js";
+import { createSeededRng, shuffleInPlace } from "../shared/utils.js";
+import {
+  loadCalibrationAssets,
+  loadEvalBuildAssets,
+  resolveCandidateSystemPrompt,
+  type CalibrationPrompts,
+  type EvalSkillSnapshot,
+} from "./assets.js";
+import {
+  readEvalEngineConfig,
+  restoreBatchEngineConfig,
+  snapshotBatchRunnerBehavior,
+  type BatchRunnerBehavior,
+} from "./batch-spec.js";
+import { runProbeCalibration, type RunProbeCalibrationSummary } from "./calibrate.js";
 import type { CandidateFactory, CandidateRunner } from "./candidate-client.js";
 import { gradeEvalRun, type GradeEvalRunSummary } from "./eval-grader.js";
-import {
-  loadCalibrationPromptBundle,
-  loadEvalBuildPromptBundle,
-  resolveCandidateSystemPrompt,
-  type EvalSkillSnapshot,
-} from "./eval-prompts.js";
 import { extractSuiteDialogueTurns, runSuiteEvaluation, type RunSuiteEvaluationSummary } from "./eval-runner.js";
+import { readEvaluationSpec } from "./evaluation-spec.js";
 import { renderInspectMarkdown, stratifiedSampleProbes } from "./inspect.js";
 import {
   DEFAULT_MAX_ANSWER_ATTEMPTS,
@@ -35,12 +39,12 @@ import {
   type RunProbeBuildLoopSummary,
 } from "./probe-loop.js";
 import { buildEvalReport, renderEvalReportMarkdown, type EvalComparisonReport } from "./report.js";
-import { importTestSources, verifySourceSplits, type ImportTestSourcesReport } from "./source-import.js";
 import {
   EvalStore,
   PROBE_TYPES,
   type EvalHistoryMode,
   type EvalStoreSummary,
+  type ProbeRecord,
   type ProbeStatus,
   type ProbeType,
 } from "./store/index.js";
@@ -48,7 +52,7 @@ import { DEFAULT_MAX_EASY_RATIO, freezeEvalSuite, type FreezeSuiteReport } from 
 
 function requireEvalDbExists(evalDbPath: string): void {
   if (!existsSync(evalDbPath)) {
-    throw new Error(`评测库不存在：${evalDbPath}（请先运行 npm run dm -- eval make）`);
+    throw new Error(`评测库不存在：${evalDbPath}（请先初始化 weimingzi-eval.sqlite 并入库评测材料）`);
   }
 }
 
@@ -92,271 +96,370 @@ function resolveProbeRunFilter(store: EvalStore, raw: string | undefined): numbe
   return id;
 }
 
-export interface MakeEvalSuiteOptions {
+// ---------------------------------------------------------------------------
+// 1. Atomic Stage: `build` (source_materials -> accepted probes)
+// ---------------------------------------------------------------------------
+
+export interface BuildEvalProbesOptions {
   evalDbPath?: string;
-  mainDbPath?: string;
-  suiteName?: string;
-  noFreeze?: boolean;
-  inputDir?: string;
   videoKeys?: string[];
   limit?: number;
   shuffle?: boolean;
   seed?: number;
-  maxChunkChars?: number;
   probeTypes?: readonly ProbeType[];
   maxProbesPerVideo?: number;
   maxRevisions?: number;
   maxAnswerAttempts?: number;
   rebuild?: boolean;
   resumeBuildRunId?: number;
-  allowPartialBuild?: boolean;
-  recalibrate?: boolean;
-  resumeCalibrationBatchId?: number;
-  abandonCalibrationBatchId?: number;
-  environment?: NodeJS.ProcessEnv;
-  bareModel?: string;
-  graderModel?: string;
-  maxEasyRatio?: number;
-  allowUncalibrated?: boolean;
-  allowActiveRuns?: boolean;
-  failOnTrainSim?: number;
-  exportPath?: string;
-  manifestOutPath?: string;
   concurrency?: number;
   callMaxAttempts?: number;
   callRetryDelayMs?: number;
   promptsDir?: string;
   skillsDir?: string;
   answerStylePath?: string;
-  /** Optional injectable runners & model IDs for tests. */
-  runRole?: RoleRunner;
-  runBareModel?: RoleRunner;
-  runGrader?: RoleRunner;
+  environment?: NodeJS.ProcessEnv;
+  client?: PiClient;
   modelId?: string;
   signal?: AbortSignal;
   onProgress?: (message: string) => void;
 }
 
-export interface MakeEvalSuiteResult {
-  action: "make";
+export interface BuildEvalProbesResult {
+  action: "build";
   evalDb: string;
-  mainDb: string;
-  import: ImportTestSourcesReport | { skipped: true; reason: string };
   partial: boolean;
   exitCode: 0 | 1;
   build: RunProbeBuildLoopSummary | { skipped: true; reason: string };
-  calibrate: RunProbeCalibrationSummary | { skipped: true; reason: string };
-  freeze: FreezeSuiteReport | { skipped: true; reason: string };
 }
 
-/**
- * Unified one-command suite maker (`eval make`):
- * import(test split) -> build(unbuilt sources) -> calibrate(uncalibrated accepted probes) -> freeze(suite).
- * Fully resumable and idempotent across partial runs.
- */
-export async function makeEvalSuiteWorkflow(options: MakeEvalSuiteOptions): Promise<MakeEvalSuiteResult> {
+export async function buildEvalProbesWorkflow(options: BuildEvalProbesOptions = {}): Promise<BuildEvalProbesResult> {
   const evalDbPath = resolve(options.evalDbPath ?? DEFAULT_EVAL_DB);
-  const mainDbPath = resolve(options.mainDbPath ?? DEFAULT_MAIN_DB);
-  assertDistinctDatabaseFiles(mainDbPath, evalDbPath);
-  if (!options.noFreeze && !options.suiteName?.trim()) {
-    throw new Error("请指定 --suite <套卷名>（或传入 --no-freeze 只造题标定不冻结）");
-  }
-  if (!existsSync(mainDbPath)) {
-    throw new Error(`主库不存在：${mainDbPath}`);
-  }
-
+  requireEvalDbExists(evalDbPath);
   const concurrency = validateConcurrency(options.concurrency ?? 4);
   const callMaxAttempts = validateCallMaxAttempts(options.callMaxAttempts ?? DEFAULT_CALL_MAX_ATTEMPTS);
   const callRetryDelayMs = validateCallRetryDelayMs(options.callRetryDelayMs ?? DEFAULT_CALL_RETRY_DELAY_MS);
-
-  const effectiveInputDir =
-    options.inputDir !== undefined
-      ? resolve(options.inputDir)
-      : mainDbPath === resolve(DEFAULT_MAIN_DB) && existsSync(DEFAULT_CORPUS_DIR)
-        ? DEFAULT_CORPUS_DIR
-        : undefined;
+  if (options.rebuild && options.resumeBuildRunId !== undefined) {
+    throw new Error("build_config_conflict: --rebuild 与 --resume-build 互斥");
+  }
 
   const evalStore = new EvalStore(evalDbPath);
   try {
     const signal = combineSignals(evalStore.signal, options.signal);
     throwIfAborted(signal);
-    if (options.rebuild && options.resumeBuildRunId !== undefined) throw new Error("build_config_conflict: --rebuild 与 --resume-build 互斥");
-    const calibrationBatchId = options.resumeCalibrationBatchId ?? options.abandonCalibrationBatchId;
-    if (calibrationBatchId !== undefined) {
-      if (options.resumeCalibrationBatchId !== undefined && options.abandonCalibrationBatchId !== undefined) {
-        throw new Error("calibration_spec_conflict: 续跑与放弃互斥");
-      }
-      if (options.rebuild || options.resumeBuildRunId !== undefined) throw new Error("calibration_spec_conflict: 标定续跑与造题选项互斥");
-      const batch = evalStore.getBatch(calibrationBatchId);
-      const probe = batch?.kind === "calibration" ? evalStore.getProbe(batch.objectId) : undefined;
-      if (!batch || !probe || probe.status !== "accepted") throw new Error("calibration_spec_conflict: 标定批次缺失或考题尚未通过");
-      const calibration = await calibrateWorkflowProbes(evalStore, [probe], options, signal);
-      const partial = calibration.errors > 0 || calibration.remaining > 0;
-      const reason = "显式标定操作复用既有考题，不重新导入或造题";
-      const freeze = partial || options.noFreeze
-        ? { skipped: true as const, reason: partial ? "calibration_incomplete: 标定未完成" : "指定了 --no-freeze" }
-        : await freezeEvalSuite({
-          evalStore, name: options.suiteName!, mainDbPath, runId: probe.runId,
-          maxEasyRatio: options.maxEasyRatio, allowUncalibrated: options.allowUncalibrated, allowActiveRuns: options.allowActiveRuns,
-          allowPartialBuild: options.allowPartialBuild, failOnTrainSim: options.failOnTrainSim, exportPath: options.exportPath,
-          manifestOutPath: options.manifestOutPath, signal
+
+    let sources = evalStore.listSourceMaterials({ videoKeys: options.videoKeys });
+    if (options.shuffle) {
+      const rng = options.seed !== undefined ? createSeededRng(options.seed) : Math.random;
+      shuffleInPlace(sources, rng);
+    }
+    if (options.limit !== undefined) {
+      sources = sources.slice(0, options.limit);
+    }
+
+    if (options.resumeBuildRunId !== undefined) {
+      const plannedSourceIds = new Set(
+        evalStore.listBuildPlans({ originRunId: options.resumeBuildRunId }).map((p) => p.sourceMaterialId),
+      );
+      sources = sources.filter((s) => plannedSourceIds.has(s.id));
+    }
+
+    const targets = options.rebuild || options.resumeBuildRunId !== undefined
+      ? sources
+      : sources.filter((source) => {
+          const latest = evalStore.listBuildPlans({ sourceMaterialId: source.id, latestOnly: true }).at(-1);
+          return !latest || !["done", "skipped"].includes(latest.status);
         });
+
+    if (targets.length === 0) {
       return {
-        action: "make", evalDb: evalDbPath, mainDb: mainDbPath, import: { skipped: true, reason },
-        build: { skipped: true, reason }, calibrate: calibration, freeze, partial, exitCode: partial ? 1 : 0
+        action: "build",
+        evalDb: evalDbPath,
+        partial: false,
+        exitCode: 0,
+        build: {
+          skipped: true,
+          reason: sources.length === 0 ? "评测库尚无已入库材料（source_materials 为空）" : "所选评测材料均已完成造题",
+        },
       };
     }
-    evalStore.setMeta("main_db_path", mainDbPath);
 
-    // 1. Import test split (read-only from main DB, idempotent)
-    options.onProgress?.("[eval make 1/4] 导入主库 test 分区材料快照...");
-    const importReport = await importTestSources({
+    const assets = await loadEvalBuildAssets({
+      promptsDir: options.promptsDir,
+      skillsDir: options.skillsDir,
+      answerStylePath: options.answerStylePath,
+    });
+    const env = options.environment ?? process.env;
+    const engineCfg = options.client ? undefined : readEvalEngineConfig(env);
+    const client = options.client ?? createPiClient(engineCfg!);
+    const modelId = options.modelId ?? engineCfg?.endpoint.modelId ?? "injected-build-model";
+
+    options.onProgress?.(`[eval build] 造题 ${targets.length} 份材料（模型=${modelId}）...`);
+    const summary = await runProbeBuildLoop({
       evalStore,
-      mainDbPath,
-      inputDir: effectiveInputDir,
-      videoKeys: options.videoKeys,
-      limit: options.limit,
-      shuffle: options.shuffle,
-      seed: options.seed,
-      maxChunkChars: options.maxChunkChars,
-    });
-    options.onProgress?.(
-      `[eval make 1/4] 导入完成：新增视频 ${importReport.importedVideos}，新增分块 ${importReport.importedChunks}，跳过已有 ${importReport.skippedExistingChunks}`,
-    );
-
-    // Link every plan in the requested source scope, including zero-HTTP terminal reuse.
-    const selectedSourceIds = new Set(importReport.selectedSourceMaterialIds);
-    let targetSources = evalStore.listSourceMaterials().filter((source) => selectedSourceIds.has(source.id));
-    const resumePlans = options.resumeBuildRunId === undefined ? [] : evalStore.listBuildPlans({ originRunId: options.resumeBuildRunId });
-    if (options.resumeBuildRunId !== undefined) {
-      if (!resumePlans.length) throw new Error(`build_snapshot_missing: origin run #${options.resumeBuildRunId}`);
-      const sourceIds = new Set(resumePlans.map((plan) => plan.sourceMaterialId));
-      targetSources = targetSources.filter((source) => sourceIds.has(source.id));
-    }
-    verifySourceSplits(mainDbPath, targetSources);
-    const storedSpecs = resumePlans.filter((plan) => targetSources.some((source) => source.id === plan.sourceMaterialId)).map((plan) => {
-      if (!plan.spec) throw new Error("build_snapshot_missing: 旧计划缺少生成规格，请使用 --rebuild 创建新 generation");
-      return plan.spec;
-    });
-    const storedModels = new Set(storedSpecs.map((spec) => spec.modelId));
-    if (storedModels.size > 1) throw new Error("build_config_conflict: 旧计划包含多个模型，请分别续跑");
-    const storedSpec = storedSpecs[0];
-    const bundle = storedSpec ? { prompts: storedSpec.prompts, skills: (evalStore.getRun(options.resumeBuildRunId!)?.skills ?? []) as EvalSkillSnapshot[] } : await loadEvalBuildPromptBundle({
-      promptsDir: options.promptsDir, skillsDir: options.skillsDir, answerStylePath: options.answerStylePath,
-    });
-    const needsBuildCalls = options.rebuild || targetSources.some((source) => {
-      const plan = options.resumeBuildRunId === undefined
-        ? evalStore.listBuildPlans({ sourceMaterialId: source.id, latestOnly: true }).at(-1)
-        : resumePlans.filter((candidate) => candidate.sourceMaterialId === source.id).at(-1);
-      return !plan || (!["done", "skipped"].includes(plan.status) && !(plan.spec === null && plan.errorCode === "legacy_plan_incomplete"));
-    });
-    const requestedBuildModel = storedSpec?.modelId ?? options.modelId;
-    const evalPi = options.runRole || !needsBuildCalls ? undefined : readEvalPiConfig({ ...process.env, ...(requestedBuildModel ? { EVAL_LLM_MODEL: requestedBuildModel } : {}) });
-    const modelId = storedSpec?.modelId ?? options.modelId ?? evalPi?.modelId ?? (needsBuildCalls ? "injected-build-model" : "no-model-calls");
-    const runRole = options.runRole ?? (evalPi ? createPiRunner(evalPi) : async () => { throw new Error("build_snapshot_missing: 没有可执行的生成规格"); });
-    options.onProgress?.(`[eval make 2/4] 处理造题计划（${targetSources.length} 份材料，模型=${modelId}）...`);
-    const buildResult = await runProbeBuildLoop({
-      evalStore, sources: targetSources, prompts: bundle.prompts, skills: bundle.skills,
-      modelId, runRole, allowedTypes: options.probeTypes,
+      sources: targets,
+      prompts: assets.prompts,
+      skills: assets.skills,
+      modelId,
+      client,
+      allowedTypes: options.probeTypes,
       maxProbesPerVideo: options.maxProbesPerVideo ?? DEFAULT_MAX_PROBES_PER_VIDEO,
       maxRevisions: options.maxRevisions ?? DEFAULT_MAX_CRITIC_REVISIONS,
       maxAnswerAttempts: options.maxAnswerAttempts ?? DEFAULT_MAX_ANSWER_ATTEMPTS,
-      rebuild: options.rebuild, resumeBuildRunId: options.resumeBuildRunId,
-      concurrency, callMaxAttempts, callRetryDelayMs, signal, onProgress: options.onProgress,
+      concurrency,
+      callMaxAttempts,
+      callRetryDelayMs,
+      rebuild: options.rebuild,
+      resumeBuildRunId: options.resumeBuildRunId,
+      signal,
+      onProgress: options.onProgress,
     });
-    const partial = buildResult.partial || !buildResult.plansComplete;
-    if (partial && !options.allowPartialBuild) {
-      const reason = `build_partial: 出题计划未完成（pending=${buildResult.pendingSlots}, errors=${buildResult.errorSlots}, legacy=${buildResult.incompleteLegacyPlans.join(",")}）；请续跑或显式使用 --allow-partial-build`;
-      options.onProgress?.(reason);
-      return {
-        action: "make", evalDb: evalDbPath, mainDb: mainDbPath, import: importReport, build: buildResult, partial: true, exitCode: 1,
-        calibrate: { skipped: true, reason }, freeze: { skipped: true, reason }
-      };
-    }
-    throwIfAborted(signal);
-
-    // 3. Calibrate uncalibrated accepted probes (or all accepted if --recalibrate)
-    const probesToCalibrate = evalStore.listProbes({
-      status: "accepted", executionRunId: buildResult.runId, probeTypes: options.probeTypes,
-    }).filter((probe) => options.recalibrate || probe.difficulty === null ||
-      evalStore.getBatchState("calibration", probe.id).pending !== null ||
-      evalStore.getBatchState("calibration", probe.id).provenance !== "verified");
-
-    let calibrateResult: RunProbeCalibrationSummary | { skipped: true; reason: string };
-    if (probesToCalibrate.length === 0) {
-      calibrateResult = { skipped: true, reason: "全部已通过考题均已标定难度" };
-      options.onProgress?.("[eval make 3/4] 跳过标定：无待标定考题");
-    } else {
-      options.onProgress?.(`[eval make 3/4] 开始或恢复难度标定（${probesToCalibrate.length} 题）...`);
-      calibrateResult = await calibrateWorkflowProbes(evalStore, probesToCalibrate, options, signal);
-    }
-
-    throwIfAborted(signal);
-    // 4. Freeze suite (unless --no-freeze)
-    if (!("skipped" in calibrateResult) && (calibrateResult.errors > 0 || calibrateResult.remaining > 0)) {
-      return {
-        action: "make", evalDb: evalDbPath, mainDb: mainDbPath, import: importReport, build: buildResult,
-        calibrate: calibrateResult, freeze: { skipped: true, reason: "calibration_incomplete: 标定批次尚未完成" }, partial: true, exitCode: 1
-      };
-    }
-    let freezeResult: FreezeSuiteReport | { skipped: true; reason: string };
-    if (options.noFreeze) {
-      freezeResult = { skipped: true, reason: "指定了 --no-freeze" };
-      options.onProgress?.("[eval make 4/4] 跳过冻结（--no-freeze）");
-    } else {
-      options.onProgress?.(`[eval make 4/4] 冻结套卷 "${options.suiteName}"...`);
-      freezeResult = await freezeEvalSuite({
-        evalStore,
-        name: options.suiteName!,
-        executionRunId: buildResult.runId,
-        allowPartialBuild: options.allowPartialBuild,
-        signal,
-        probeTypes: options.probeTypes,
-        maxEasyRatio: options.maxEasyRatio ?? DEFAULT_MAX_EASY_RATIO,
-        allowUncalibrated: options.allowUncalibrated,
-        allowActiveRuns: options.allowActiveRuns,
-        mainDbPath,
-        failOnTrainSim: options.failOnTrainSim,
-        exportPath: options.exportPath ? resolve(options.exportPath) : undefined,
-        manifestOutPath: options.manifestOutPath ? resolve(options.manifestOutPath) : undefined,
-      });
-    }
 
     return {
-      action: "make",
+      action: "build",
       evalDb: evalDbPath,
-      mainDb: mainDbPath,
-      import: importReport,
-      partial,
-      exitCode: 0,
-      build: buildResult,
-      calibrate: calibrateResult,
-      freeze: freezeResult,
+      partial: summary.partial,
+      exitCode: summary.partial ? 1 : 0,
+      build: summary,
     };
   } finally {
     evalStore.close();
   }
 }
 
-function storedEvaluationSummary(store: EvalStore, runId: number, suiteName: string, candidate: string): RunSuiteEvaluationSummary {
-  const run = store.getEvalRun(runId);
-  const spec = run && readEvaluationSpec(run);
-  if (!run || !spec || run.suiteName !== suiteName || run.candidate !== candidate) {
-    throw new Error("batch_config_conflict: 批卷批次与请求的套卷、候选或评测规格不一致");
-  }
-  const selected = new Set(spec.itemIds);
-  const totalTurns = store.listSuiteItems(run.suiteId).filter((item) => selected.has(item.id))
-    .reduce((n, item) => n + extractSuiteDialogueTurns(item).length, 0);
-  const predictions = store.listEvalPredictions(runId);
-  return {
-    evalRunId: runId, resumed: true, suiteName, candidate, modelId: spec.modelId,
-    historyMode: spec.historyMode, specHash: spec.hash, endpoint: spec.endpoint,
-    totalItems: spec.itemIds.length, totalTurns, completedTurns: 0,
-    skippedExistingTurns: predictions.filter((p) => p.error === null && Boolean(p.outputText?.trim())).length,
-    errorTurns: predictions.filter((p) => p.error !== null).length,
-    totalAgentCalls: store.countAgentCalls(`eval_run:${runId}`, "candidate")
-  };
+// ---------------------------------------------------------------------------
+// 2. Atomic Stage: `calibrate` (accepted probes -> calibrated difficulties)
+// ---------------------------------------------------------------------------
+
+export interface CalibrateEvalProbesOptions {
+  evalDbPath?: string;
+  runSpec?: string;
+  executionRunSpec?: string;
+  probeTypes?: readonly ProbeType[];
+  recalibrate?: boolean;
+  resumeCalibrationBatchId?: number;
+  abandonCalibrationBatchId?: number;
+  bareModel?: string;
+  graderModel?: string;
+  promptsDir?: string;
+  skillsDir?: string;
+  environment?: NodeJS.ProcessEnv;
+  concurrency?: number;
+  callMaxAttempts?: number;
+  callRetryDelayMs?: number;
+  bareClient?: PiClient;
+  graderClient?: PiClient;
+  modelId?: string;
+  signal?: AbortSignal;
+  onProgress?: (message: string) => void;
 }
+
+export interface CalibrateEvalProbesResult {
+  action: "calibrate";
+  evalDb: string;
+  partial: boolean;
+  exitCode: 0 | 1;
+  calibrate: RunProbeCalibrationSummary | { skipped: true; reason: string };
+}
+
+async function calibrateWorkflowProbes(
+  store: EvalStore,
+  probes: ProbeRecord[],
+  options: CalibrateEvalProbesOptions,
+  signal?: AbortSignal,
+): Promise<RunProbeCalibrationSummary> {
+  if (options.resumeCalibrationBatchId !== undefined && options.abandonCalibrationBatchId !== undefined) {
+    throw new Error("calibration_spec_conflict: 续跑与放弃互斥");
+  }
+  const operationId = options.resumeCalibrationBatchId ?? options.abandonCalibrationBatchId;
+  const operation = operationId === undefined ? undefined : store.getBatch(operationId);
+  if (operationId !== undefined && (!operation || operation.kind !== "calibration" || probes.length !== 1 || probes[0].id !== operation.objectId)) {
+    throw new Error("calibration_spec_conflict: 标定批次不属于所选考题");
+  }
+  const stored = options.resumeCalibrationBatchId !== undefined
+    ? operation
+    : operation && !options.recalibrate
+      ? store.getBatchState("calibration", operation.objectId).published ?? undefined
+      : undefined;
+  const spec = stored?.spec;
+  const behaviors = (spec?.runnerBehaviors ?? {}) as { bare?: BatchRunnerBehavior; grader?: BatchRunnerBehavior };
+  const assets = spec
+    ? { prompts: spec.prompts as unknown as CalibrationPrompts, skills: spec.skills as EvalSkillSnapshot[] }
+    : await loadCalibrationAssets({ promptsDir: options.promptsDir, skillsDir: options.skillsDir });
+  const bareModelId = spec ? String(spec.bareModelId) : options.bareModel;
+  const graderModelId = spec ? String(spec.graderModelId) : options.graderModel;
+  if (spec && (
+    (options.bareModel !== undefined && options.bareModel !== bareModelId) ||
+    (options.graderModel !== undefined && options.graderModel !== graderModelId)
+  )) {
+    throw new Error("calibration_spec_conflict: 显式模型与保存的标定规格不同");
+  }
+  if (stored && (options.promptsDir !== undefined || options.skillsDir !== undefined)) {
+    throw new Error("calibration_spec_conflict: 显式续跑使用保存的提示词和 Skill，请省略目录覆盖");
+  }
+  const environment = options.environment ?? process.env;
+  const complete = stored?.status === "completed";
+  const bareCfg = options.bareClient || complete
+    ? undefined
+    : behaviors.bare
+      ? restoreBatchEngineConfig(behaviors.bare, "bare", environment)
+      : spec
+        ? undefined
+        : readEngineConfig({ ...environment, ...(bareModelId ? { LLM_MODEL: bareModelId } : {}) });
+  const graderCfg = options.graderClient || complete
+    ? undefined
+    : behaviors.grader
+      ? restoreBatchEngineConfig(behaviors.grader, "grader", environment)
+      : spec
+        ? undefined
+        : readEvalEngineConfig({ ...environment, ...(graderModelId ? { EVAL_LLM_MODEL: graderModelId } : {}) });
+  const missingClient: PiClient = {
+    execute: async () => { throw new Error("batch_spec_incomplete: 注入的历史 adapter 须由调用者提供"); },
+  };
+  return runProbeCalibration({
+    evalStore: store,
+    probes,
+    prompts: assets.prompts,
+    skills: assets.skills,
+    bareModelId: bareModelId ?? bareCfg?.endpoint.modelId ?? options.modelId ?? "bare-model",
+    graderModelId: graderModelId ?? graderCfg?.endpoint.modelId ?? options.modelId ?? "grader-model",
+    bareClient: options.bareClient ?? (bareCfg ? createPiClient(bareCfg) : missingClient),
+    graderClient: options.graderClient ?? (graderCfg ? createPiClient(graderCfg) : missingClient),
+    runnerBehaviors: {
+      bare: behaviors.bare ?? (bareCfg ? snapshotBatchRunnerBehavior(bareCfg) : undefined),
+      grader: behaviors.grader ?? (graderCfg ? snapshotBatchRunnerBehavior(graderCfg) : undefined),
+    },
+    resumeCalibrationBatchId: options.resumeCalibrationBatchId,
+    abandonCalibrationBatchId: options.abandonCalibrationBatchId,
+    recalibrate: options.recalibrate,
+    concurrency: options.concurrency,
+    callMaxAttempts: options.callMaxAttempts,
+    callRetryDelayMs: options.callRetryDelayMs,
+    signal,
+    onProgress: options.onProgress,
+  });
+}
+
+export async function calibrateEvalProbesWorkflow(options: CalibrateEvalProbesOptions = {}): Promise<CalibrateEvalProbesResult> {
+  const evalDbPath = resolve(options.evalDbPath ?? DEFAULT_EVAL_DB);
+  requireEvalDbExists(evalDbPath);
+  if (options.runSpec !== undefined && options.executionRunSpec !== undefined) {
+    throw new Error("--run 与 --execution-run 只能指定一个");
+  }
+
+  const evalStore = new EvalStore(evalDbPath);
+  try {
+    const signal = combineSignals(evalStore.signal, options.signal);
+    throwIfAborted(signal);
+
+    const calibrationBatchId = options.resumeCalibrationBatchId ?? options.abandonCalibrationBatchId;
+    if (calibrationBatchId !== undefined) {
+      const batch = evalStore.getBatch(calibrationBatchId);
+      const probe = batch?.kind === "calibration" ? evalStore.getProbe(batch.objectId) : undefined;
+      if (!batch || !probe || probe.status !== "accepted") {
+        throw new Error("calibration_spec_conflict: 标定批次缺失或考题尚未通过");
+      }
+      const summary = await calibrateWorkflowProbes(evalStore, [probe], options, signal);
+      const partial = summary.errors > 0 || summary.remaining > 0;
+      return { action: "calibrate", evalDb: evalDbPath, partial, exitCode: partial ? 1 : 0, calibrate: summary };
+    }
+
+    const runId = resolveProbeRunFilter(evalStore, options.runSpec);
+    const executionRunId = resolveProbeRunFilter(evalStore, options.executionRunSpec);
+    const accepted = evalStore.listProbes({
+      runId,
+      executionRunId,
+      status: "accepted",
+      probeTypes: options.probeTypes,
+    });
+    const toCalibrate = options.recalibrate
+      ? accepted
+      : accepted.filter((p) => {
+          const state = evalStore.getBatchState("calibration", p.id);
+          return p.difficulty === null || state.pending !== null || !state.published || state.provenance !== "verified";
+        });
+
+    if (toCalibrate.length === 0) {
+      return {
+        action: "calibrate",
+        evalDb: evalDbPath,
+        partial: false,
+        exitCode: 0,
+        calibrate: {
+          skipped: true,
+          reason: accepted.length === 0 ? "尚无已通过（accepted）的考题" : "所有通过考题均已完成标定",
+        },
+      };
+    }
+
+    options.onProgress?.(`[eval calibrate] 标定 ${toCalibrate.length} 道考题...`);
+    const summary = await calibrateWorkflowProbes(evalStore, toCalibrate, options, signal);
+    const partial = summary.errors > 0 || summary.remaining > 0;
+    return { action: "calibrate", evalDb: evalDbPath, partial, exitCode: partial ? 1 : 0, calibrate: summary };
+  } finally {
+    evalStore.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Atomic Stage: `freeze` (calibrated accepted probes -> immutable suite)
+// ---------------------------------------------------------------------------
+
+export interface FreezeEvalSuiteWorkflowOptions {
+  evalDbPath?: string;
+  suiteName: string;
+  runSpec?: string;
+  executionRunSpec?: string;
+  probeTypes?: readonly ProbeType[];
+  maxEasyRatio?: number;
+  allowUncalibrated?: boolean;
+  allowActiveRuns?: boolean;
+  allowPartialBuild?: boolean;
+  exportPath?: string;
+  manifestOutPath?: string;
+  signal?: AbortSignal;
+}
+
+export async function freezeEvalSuiteWorkflow(options: FreezeEvalSuiteWorkflowOptions): Promise<{
+  action: "freeze";
+  evalDb: string;
+  freeze: FreezeSuiteReport;
+}> {
+  const evalDbPath = resolve(options.evalDbPath ?? DEFAULT_EVAL_DB);
+  requireEvalDbExists(evalDbPath);
+  if (options.runSpec !== undefined && options.executionRunSpec !== undefined) {
+    throw new Error("--run 与 --execution-run 只能指定一个");
+  }
+
+  const evalStore = new EvalStore(evalDbPath);
+  try {
+    const signal = combineSignals(evalStore.signal, options.signal);
+    throwIfAborted(signal);
+    const runId = resolveProbeRunFilter(evalStore, options.runSpec);
+    const executionRunId = resolveProbeRunFilter(evalStore, options.executionRunSpec);
+    const freeze = await freezeEvalSuite({
+      evalStore,
+      name: options.suiteName,
+      runId,
+      executionRunId,
+      probeTypes: options.probeTypes,
+      maxEasyRatio: options.maxEasyRatio ?? DEFAULT_MAX_EASY_RATIO,
+      allowUncalibrated: options.allowUncalibrated,
+      allowActiveRuns: options.allowActiveRuns,
+      allowPartialBuild: options.allowPartialBuild,
+      exportPath: options.exportPath,
+      manifestOutPath: options.manifestOutPath,
+      signal,
+    });
+    return { action: "freeze", evalDb: evalDbPath, freeze };
+  } finally {
+    evalStore.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Atomic Stage: `evaluate` (candidate blind inference + grading + optional report)
+// ---------------------------------------------------------------------------
 
 export interface EvaluateCandidateWorkflowOptions {
   evalDbPath?: string;
@@ -365,14 +468,15 @@ export interface EvaluateCandidateWorkflowOptions {
   modelId?: string;
   baseUrl?: string;
   apiKey?: string;
+  timeoutMs?: number;
   historyMode?: EvalHistoryMode;
   systemPrompt?: string;
   systemPromptFile?: string;
   noSystemPrompt?: boolean;
   temperature?: number;
   maxTokens?: number;
-  timeoutMs?: number;
   resumeRunId?: number;
+  parentRunId?: number;
   limit?: number;
   graderModel?: string;
   allowSameModel?: boolean;
@@ -382,18 +486,18 @@ export interface EvaluateCandidateWorkflowOptions {
   concurrency?: number;
   callMaxAttempts?: number;
   callRetryDelayMs?: number;
-  outPath?: string;
-  jsonOutPath?: string;
   promptsDir?: string;
   skillsDir?: string;
+  outPath?: string;
+  jsonOutPath?: string;
+  /** Optional injectable clients for tests. */
   candidateFactory?: CandidateFactory;
   runCandidate?: CandidateRunner;
   candidateSpecHash?: string;
   stripThinkTags?: boolean;
-  parentRunId?: number;
   environment?: NodeJS.ProcessEnv;
+  graderClient?: PiClient;
   signal?: AbortSignal;
-  runGrader?: RoleRunner;
   onProgress?: (message: string) => void;
 }
 
@@ -414,31 +518,50 @@ export async function evaluateEvalCandidateWorkflow(
   const suiteName = nonEmpty(options.suiteName, "--suite");
   const candidate = nonEmpty(options.candidate, "--candidate");
 
-  const resolvedSys = await resolveCandidateSystemPrompt({
-    systemPrompt: options.systemPrompt,
-    systemPromptFile: options.systemPromptFile,
-    noSystemPrompt: options.noSystemPrompt,
-    isResuming: options.resumeRunId !== undefined || options.resumeGradeBatchId !== undefined || options.abandonGradeBatchId !== undefined,
-  });
-
   const evalStore = new EvalStore(evalDbPath);
   try {
     const signal = combineSignals(evalStore.signal, options.signal);
     throwIfAborted(signal);
-    if (options.resumeGradeBatchId !== undefined && options.abandonGradeBatchId !== undefined) throw new Error("batch_config_conflict: 续跑与放弃互斥");
-    const gradeOperationId = options.resumeGradeBatchId ?? options.abandonGradeBatchId;
-    const gradeOperation = gradeOperationId === undefined ? undefined : evalStore.getBatch(gradeOperationId);
-    const explicitGrade = options.resumeGradeBatchId === undefined ? undefined : gradeOperation;
-    if (gradeOperationId !== undefined && (!gradeOperation || gradeOperation.kind !== "grading" ||
-      (options.resumeRunId !== undefined && gradeOperation.objectId !== options.resumeRunId))) {
-      throw new Error("batch_config_conflict: 指定的批卷批次不存在或不属于本次运行");
+    evalStore.ensureRecovered();
+
+    const explicitGrade = options.resumeGradeBatchId === undefined ? undefined : evalStore.getBatch(options.resumeGradeBatchId);
+    if (options.resumeGradeBatchId !== undefined && (!explicitGrade || explicitGrade.kind !== "grading")) {
+      throw new Error("batch_config_conflict: 指定的批卷批次不存在");
     }
-    if (gradeOperation && [options.modelId, options.baseUrl, options.historyMode, options.temperature, options.maxTokens, options.limit, options.parentRunId,
-    options.systemPrompt, options.systemPromptFile].some((v) => v !== undefined)) {
-      throw new Error("batch_config_conflict: --resume-grade 仅恢复批卷，请省略候选作答行为选项");
+    if (options.resumeGradeBatchId !== undefined && options.abandonGradeBatchId !== undefined) {
+      throw new Error("batch_config_conflict: 续跑与放弃批卷批次互斥");
     }
-    options.onProgress?.(`[eval evaluate 1/2] 候选模型 "${candidate}" 盲测套卷 "${suiteName}"...`);
-    const runSummary = gradeOperation ? storedEvaluationSummary(evalStore, gradeOperation.objectId, suiteName, candidate) : await runSuiteEvaluation({
+
+    const resolvedSys = await resolveCandidateSystemPrompt({
+      systemPrompt: options.systemPrompt,
+      systemPromptFile: options.systemPromptFile,
+      noSystemPrompt: options.noSystemPrompt,
+      isResuming: options.resumeRunId !== undefined,
+      env: options.environment,
+    });
+
+    if (options.resumeRunId !== undefined) {
+      const existingRun = evalStore.getEvalRun(options.resumeRunId);
+      if (existingRun) {
+        if (explicitGrade && explicitGrade.objectId !== existingRun.id) {
+          throw new Error("batch_config_conflict: 批卷批次不属于该评测运行");
+        }
+        const existingSpec = readEvaluationSpec(existingRun);
+        if (existingSpec) {
+          const expectedTurns = evalStore
+            .listSuiteItems(existingSpec.suiteId)
+            .filter((item) => existingSpec.itemIds.includes(item.id))
+            .reduce((sum, item) => sum + extractSuiteDialogueTurns(item).length, 0);
+          const doneTurns = evalStore.listEvalPredictions(existingRun.id).filter((p) => p.error === null).length;
+          if (doneTurns > expectedTurns) {
+            throw new Error("eval_run_corrupt: 预测数超出套卷总轮数");
+          }
+        }
+      }
+    }
+
+    options.onProgress?.(`[eval evaluate 1/2] 候选模型 ${candidate} 脱稿作答套卷 ${suiteName}...`);
+    const runSummary = await runSuiteEvaluation({
       evalStore,
       suiteName,
       candidate,
@@ -472,8 +595,9 @@ export async function evaluateEvalCandidateWorkflow(
       throw new Error("batch_config_conflict: 显式续跑使用保存的提示词和 Skill，请省略目录覆盖");
     }
     const storedBehavior = storedGrade?.spec.graderBehavior as BatchRunnerBehavior | undefined;
-    const calBundle = storedGrade ? { prompts: { evalGrader: String(storedGrade.spec.graderPrompt) }, skills: (storedGrade.spec.skills ?? []) as EvalSkillSnapshot[] }
-      : await loadCalibrationPromptBundle({ promptsDir: options.promptsDir, skillsDir: options.skillsDir });
+    const calAssets = storedGrade
+      ? { prompts: { evalGrader: String(storedGrade.spec.graderPrompt) }, skills: (storedGrade.spec.skills ?? []) as EvalSkillSnapshot[] }
+      : await loadCalibrationAssets({ promptsDir: options.promptsDir, skillsDir: options.skillsDir });
     const storedModel = storedGrade ? String(storedGrade.spec.graderModelId) : undefined;
     if (explicitGrade && options.graderModel !== undefined && options.graderModel !== storedModel) {
       throw new Error("batch_config_conflict: 显式批卷模型与保存规格不同");
@@ -481,28 +605,35 @@ export async function evaluateEvalCandidateWorkflow(
     const env = options.environment ?? process.env;
     const hasGradeTargets = evalStore.listEvalPredictions(runSummary.evalRunId).some((prediction) =>
       prediction.error === null && prediction.outputText !== null && prediction.outputText.trim().length > 0);
-    const graderPi = !hasGradeTargets || options.runGrader || cachedGrade || (explicitGrade?.status === "completed") ? undefined
-      : storedBehavior ? restoreBatchPiConfig(storedBehavior, "grader", env)
-        : explicitGrade ? undefined
-          : readEvalPiConfig({ ...env, ...(options.graderModel ? { EVAL_LLM_MODEL: options.graderModel } : {}) });
-    const graderModelId = storedModel ?? options.graderModel ?? graderPi?.modelId ?? "injected-grader-model";
-    const runGrader = options.runGrader ?? (graderPi ? createPiRunner(graderPi) : async () => {
-      throw new Error("batch_spec_incomplete: 批次缺少可恢复的模型行为配置，请注入同一 adapter 或放弃后重新批卷");
-    });
+    const graderCfg = !hasGradeTargets || options.graderClient || cachedGrade || (explicitGrade?.status === "completed")
+      ? undefined
+      : storedBehavior
+        ? restoreBatchEngineConfig(storedBehavior, "grader", env)
+        : explicitGrade
+          ? undefined
+          : readEvalEngineConfig({ ...env, ...(options.graderModel ? { EVAL_LLM_MODEL: options.graderModel } : {}) });
+    const graderModelId = storedModel ?? options.graderModel ?? graderCfg?.endpoint.modelId ?? "injected-grader-model";
+    const graderClient: PiClient = options.graderClient ?? (graderCfg
+      ? createPiClient(graderCfg)
+      : {
+          execute: async () => {
+            throw new Error("batch_spec_incomplete: 批次缺少可恢复的模型行为配置，请注入同一 adapter 或放弃后重新批卷");
+          },
+        });
     options.onProgress?.(`[eval evaluate 2/2] 批卷 eval_run #${runSummary.evalRunId}（裁判=${graderModelId}）...`);
     const gradeSummary = await gradeEvalRun({
       evalStore,
       evalRunId: runSummary.evalRunId,
       signal,
-      graderPrompt: calBundle.prompts.evalGrader,
-      runGrader,
+      graderPrompt: calAssets.prompts.evalGrader,
+      graderClient,
       graderModelId,
       allowSameModel: options.allowSameModel,
       regrade: options.regrade,
       resumeGradeBatchId: options.resumeGradeBatchId,
       abandonGradeBatchId: options.abandonGradeBatchId,
-      graderBehavior: storedBehavior ?? (graderPi ? snapshotBatchRunnerBehavior(graderPi) : undefined),
-      skills: calBundle.skills,
+      graderBehavior: storedBehavior ?? (graderCfg ? snapshotBatchRunnerBehavior(graderCfg) : undefined),
+      skills: calAssets.skills,
       concurrency: options.concurrency,
       callMaxAttempts: options.callMaxAttempts,
       callRetryDelayMs: options.callRetryDelayMs,
@@ -512,7 +643,12 @@ export async function evaluateEvalCandidateWorkflow(
     let reportOutPath: string | undefined;
     let jsonOutPath: string | undefined;
     if (options.outPath || options.jsonOutPath) {
-      const report = buildEvalReport({ evalStore, runIds: [runSummary.evalRunId] });
+      const report = buildEvalReport({
+        evalStore,
+        suites: [suiteName],
+        candidates: [candidate],
+        historyMode: runSummary.historyMode,
+      });
       if (options.outPath) {
         reportOutPath = await writeOutputFile(options.outPath, renderEvalReportMarkdown(report) + "\n");
       }
@@ -534,15 +670,17 @@ export async function evaluateEvalCandidateWorkflow(
   }
 }
 
+// ---------------------------------------------------------------------------
+// 5. Read-only Workflows: `report` / `compare` / `inspect` / `suites`
+// ---------------------------------------------------------------------------
+
 export async function buildEvalReportWorkflow(options: {
   evalDbPath?: string;
   suites?: string[];
   candidates?: string[];
-  runIds?: number[];
   baselineCandidate?: string;
+  targetCandidate?: string;
   historyMode?: EvalHistoryMode;
-  topFailures?: number;
-  allowGraderMismatch?: boolean;
   outPath?: string;
   jsonOutPath?: string;
 }): Promise<{ report: EvalComparisonReport; markdown: string; summary: Record<string, unknown> }> {
@@ -550,16 +688,19 @@ export async function buildEvalReportWorkflow(options: {
   requireEvalDbExists(evalDbPath);
   const evalStore = new EvalStore(evalDbPath, { readOnly: true });
   try {
+    const candidates = options.candidates ?? (
+      options.baselineCandidate && options.targetCandidate
+        ? [options.baselineCandidate, options.targetCandidate]
+        : undefined
+    );
     const report = buildEvalReport({
       evalStore,
       suites: options.suites,
-      candidates: options.candidates,
-      runIds: options.runIds,
+      candidates,
       baselineCandidate: options.baselineCandidate,
       historyMode: options.historyMode,
-      allowGraderMismatch: options.allowGraderMismatch,
     });
-    const markdown = renderEvalReportMarkdown(report, options.topFailures ?? 6);
+    const markdown = renderEvalReportMarkdown(report);
     const outPath = options.outPath ? await writeOutputFile(options.outPath, markdown + "\n") : undefined;
     const jsonOutPath = options.jsonOutPath
       ? await writeOutputFile(options.jsonOutPath, JSON.stringify(report, null, 2) + "\n")
@@ -597,7 +738,9 @@ export async function inspectEvalProbesWorkflow(options: {
   requireEvalDbExists(evalDbPath);
   const evalStore = new EvalStore(evalDbPath, { readOnly: true });
   try {
-    if (options.runSpec !== undefined && options.executionRunSpec !== undefined) throw new Error("--run 与 --execution-run 只能指定一个");
+    if (options.runSpec !== undefined && options.executionRunSpec !== undefined) {
+      throw new Error("--run 与 --execution-run 只能指定一个");
+    }
     const runId = resolveProbeRunFilter(evalStore, options.runSpec);
     if (options.executionRunSpec === "all") throw new Error("--execution-run 必须是正整数或 latest");
     const executionRunId = resolveProbeRunFilter(evalStore, options.executionRunSpec);
@@ -608,8 +751,8 @@ export async function inspectEvalProbesWorkflow(options: {
         ? (validStatuses.includes(options.status as ProbeStatus)
           ? (options.status as ProbeStatus)
           : (() => {
-            throw new Error(`未知 --status "${options.status}"（可选：draft/accepted/rejected/dropped/all）`);
-          })())
+              throw new Error(`未知 --status "${options.status}"（可选：draft/accepted/rejected/dropped/all）`);
+            })())
         : undefined;
 
     const matched = evalStore.listProbes({

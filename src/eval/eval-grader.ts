@@ -1,3 +1,4 @@
+import type { PiClient } from "../engine/index.js";
 import { combineSignals, rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
 import { runConcurrentPool } from "../shared/concurrency.js";
 import { publicErrorMessage, toPublicError } from "../shared/public-error.js";
@@ -9,14 +10,13 @@ import {
   validateCallRetryDelayMs,
 } from "../shared/retry.js";
 import { nonEmpty, validateConcurrency } from "../shared/schema.js";
-import type { RoleRunner } from "../shared/types.js";
 import { extractSuiteDialogueTurns } from "./eval-runner.js";
 import { EvaluationSpecError, readEvaluationSpec } from "./evaluation-spec.js";
 import { scoreGradedTurn } from "./grader-core.js";
 import { parseGradeResult } from "./probe-schema.js";
 import { EvalStore, type SuiteItemRecord, type SuiteRubricEntry } from "./store/index.js";
 import { batchSpecHash, type BatchRunnerBehavior } from "./batch-spec.js";
-import type { EvalSkillSnapshot } from "./eval-prompts.js";
+import { findSkillBody, type EvalSkillSnapshot } from "./assets.js";
 
 function getTurnRubric(item: SuiteItemRecord, turnNo: number): SuiteRubricEntry {
   const entry = item.rubrics.find((r) => r.turnNo === turnNo) ?? item.rubrics[turnNo - 1];
@@ -45,7 +45,7 @@ export interface GradeEvalRunOptions {
   evalStore: EvalStore;
   evalRunId: number;
   graderPrompt: string;
-  runGrader: RoleRunner;
+  graderClient: PiClient;
   graderModelId: string;
   allowSameModel?: boolean;
   regrade?: boolean;
@@ -86,7 +86,7 @@ export interface GradeEvalRunSummary {
  * using holistic scoring with the behavior/hallucination safety cap (40).
  */
 export async function gradeEvalRun(options: GradeEvalRunOptions): Promise<GradeEvalRunSummary> {
-  const { evalStore, evalRunId, runGrader } = options;
+  const { evalStore, evalRunId, graderClient } = options;
   const graderPrompt = nonEmpty(options.graderPrompt, "eval-grader 系统提示词");
   const graderModelId = nonEmpty(options.graderModelId, "批卷模型名称");
   const concurrency = validateConcurrency(options.concurrency ?? 4);
@@ -210,6 +210,7 @@ export async function gradeEvalRun(options: GradeEvalRunOptions): Promise<GradeE
       const history = extractPriorHistory(pred.input);
       const tag = `[${idx + 1}/${toGrade.length} ${item.itemKey}:t${pred.turnNo}]`;
 
+      const graderSkill = findSkillBody(options.skills, "eval-grader");
       const gradeInput: Record<string, unknown> = {
         question: turn.user,
         ...(history.length > 0 ? { history } : {}),
@@ -219,6 +220,7 @@ export async function gradeEvalRun(options: GradeEvalRunOptions): Promise<GradeE
         rubric: rubricEntry.rubric,
         referenceAnswer: turn.referenceAnswer,
         candidateAnswer: pred.outputText!,
+        ...(graderSkill ? { skill: graderSkill } : {}),
       };
 
       let recovered = checkpoints.find((row) => row.targetId === pred.id && row.stage === "score" && row.raw !== null && !row.data.invalid);
@@ -257,13 +259,12 @@ export async function gradeEvalRun(options: GradeEvalRunOptions): Promise<GradeE
             });
             let rawOutput: string | undefined;
             try {
-              rawOutput = prior?.raw ?? await runGrader({
+              rawOutput = prior?.raw ?? (await graderClient.execute({
                 signal: workerSignal,
-                role: "eval_grader",
                 roleId: "eval.eval_grader",
                 systemPrompt: graderPrompt,
                 input: gradeInput,
-              });
+              })).text;
               throwIfAborted(workerSignal);
               if (!prior) evalStore.saveBatchResult({ batchId: batch!.id, targetId: pred.id, stage: "score", data: {}, callId, raw: rawOutput });
               let judgement: ReturnType<typeof parseGradeResult>;

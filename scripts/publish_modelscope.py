@@ -720,6 +720,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     replacements = {
         str(sources["cot_train"]).replace("\\", "/"): "data/cot_sft/train.jsonl",
         str(sources["cot_val"]).replace("\\", "/"): "data/cot_sft/val.jsonl",
+        str(REPO_ROOT / "data" / "weimingzi-sft-cot.sqlite").replace("\\", "/"): "data/weimingzi-sft-cot.sqlite",
         str(REPO_ROOT / "data" / "data-maker.sqlite").replace("\\", "/"): "data/data-maker.sqlite",
     }
 

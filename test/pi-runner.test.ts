@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { test, type TestContext } from "node:test";
+import { createPiClient, type EngineConfig } from "../src/engine/index.js";
 import { createOpenAiCandidateRunner } from "../src/eval/candidate-client.js";
-import { createPiRunner, createPiSearchRunner, type PiConfig } from "../src/shared/pi-runner.js";
+import { createWebSearchAgentTool } from "../src/shared/web-search.js";
 
 async function localApi(t: TestContext, handler: (request: IncomingMessage, response: ServerResponse) => void): Promise<string> {
   const server = createServer(handler);
@@ -16,8 +17,19 @@ async function localApi(t: TestContext, handler: (request: IncomingMessage, resp
   return `http://127.0.0.1:${address.port}/v1`;
 }
 
-function config(baseUrl: string): PiConfig {
-  return { baseUrl, modelId: "local-fixture", apiKey: "fixture-test-key", maxTokens: 128, contextWindow: 32768, timeoutMs: 5000 };
+function config(baseUrl: string, minIntervalMs?: number): EngineConfig {
+  return {
+    endpoint: {
+      baseUrl,
+      modelId: "local-fixture",
+      apiKey: "fixture-test-key",
+      contextWindow: 32768,
+      ...(minIntervalMs !== undefined ? { minIntervalMs } : {}),
+    },
+    maxTokens: 128,
+    timeoutMs: 5000,
+    thinkingLevel: "high",
+  };
 }
 
 function sendText(response: ServerResponse, text: string): void {
@@ -38,9 +50,9 @@ test("real Pi Agent calls a local Chat Completions stream and isolates every inv
       sendText(response, requests.length === 1 ? '{"questions":[]}' : "第二次独立调用");
     });
   });
-  const run = createPiRunner(config(baseUrl));
-  assert.equal(await run({ role: "question", systemPrompt: "出题指令", input: { material: "资料A" } }), '{"questions":[]}');
-  assert.equal(await run({ role: "answer", systemPrompt: "回答指令", input: { question: "问题B" } }), "第二次独立调用");
+  const client = createPiClient(config(baseUrl));
+  assert.equal((await client.execute({ roleId: "sft.question", systemPrompt: "出题指令", input: { material: "资料A" } })).text, '{"questions":[]}');
+  assert.equal((await client.execute({ roleId: "sft.answer", systemPrompt: "回答指令", input: { question: "问题B" } })).text, "第二次独立调用");
   assert.equal(requests.length, 2);
   for (const request of requests) {
     assert.equal(request.path, "/v1/chat/completions");
@@ -69,11 +81,14 @@ test("Pi adapter never forwards inputs or credentials through API redirects", as
     response.writeHead(307, { Location: "/other/chat/completions", "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: { message: "private-redirect-fixture" } }));
   });
-  await assert.rejects(createPiRunner(config(baseUrl))({ role: "answer", systemPrompt: "fixture", input: { text: "private-input-fixture" } }), (error: unknown) => {
-    assert.ok(error instanceof Error);
-    assert.ok(!error.message.includes("private-redirect-fixture"));
-    return true;
-  });
+  await assert.rejects(
+    createPiClient(config(baseUrl)).execute({ roleId: "sft.answer", systemPrompt: "fixture", input: { text: "private-input-fixture" } }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.ok(!error.message.includes("private-redirect-fixture"));
+      return true;
+    },
+  );
   assert.equal(calls, 1);
   assert.equal(redirectedCalls, 0);
 });
@@ -85,18 +100,20 @@ test("Pi adapter keeps HTTP status but omits provider bodies and credentials wit
     response.writeHead(503, { "Content-Type": "application/json", "Retry-After": "0" });
     response.end(JSON.stringify({ error: { message: "bad fixture-test-key privacy-user@example.invalid", type: "invalid_request_error", metadata: { raw: "private-provider-detail" } } }));
   });
-  await assert.rejects(createPiRunner(config(baseUrl))({ role: "answer", systemPrompt: "x", input: {} }), (error: unknown) => {
-    assert.ok(error instanceof Error);
-    assert.ok(!error.message.includes("fixture-test-key"));
-    assert.match(error.message, /HTTP 503/);
-    assert.equal(error.message.includes("privacy-user@example.invalid"), false);
-    assert.equal(error.message.includes("private-provider-detail"), false);
-    assert.match(error.message, /model_incomplete|model_request_failed/);
-    return true;
-  });
+  await assert.rejects(
+    createPiClient(config(baseUrl)).execute({ roleId: "sft.answer", systemPrompt: "x", input: {} }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.ok(!error.message.includes("fixture-test-key"));
+      assert.match(error.message, /HTTP 503/);
+      assert.equal(error.message.includes("privacy-user@example.invalid"), false);
+      assert.equal(error.message.includes("private-provider-detail"), false);
+      assert.match(error.message, /model_incomplete|model_request_failed/);
+      return true;
+    },
+  );
   assert.equal(calls, 1);
 });
-
 
 function sendTools(response: ServerResponse, calls: Array<{ id: string; name: string; arguments: unknown }>, thought = "batch thought"): void {
   response.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -118,18 +135,29 @@ test("real parallel Pi batch executes only one search at cap=1 and audits every 
     if (++httpCalls === 1) sendTools(response, ["a", "b", "c"].map((id) => ({ id, name: "web_search", arguments: { query: id } })));
     else sendText(response, "final answer");
   });
-  const run = createPiSearchRunner(config(baseUrl), async ({ query }) => {
-    searchCalls++;
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    return { query, text: `result ${query}`, isError: false };
-  }, { maxSearchCalls: 1 });
-  const result = await run({ role: "answer", systemPrompt: "search", input: {} });
+  const client = createPiClient(config(baseUrl));
+  const result = await client.execute({
+    roleId: "sft.answer",
+    systemPrompt: "search",
+    input: {},
+    maxToolRounds: 3,
+    tools: ({ signal, recordCallStep }) => [
+      createWebSearchAgentTool(
+        async ({ query }) => {
+          searchCalls++;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          return { query, text: `result ${query}`, isError: false };
+        },
+        { maxCalls: 1, onCallStep: recordCallStep, signal },
+      ),
+    ],
+  });
   assert.equal(searchCalls, 1);
   assert.equal(httpCalls, 2);
   assert.equal(result.toolSteps.length, 1);
   assert.equal(result.toolSteps[0]?.arguments.query, "a");
   assert.equal(result.toolSteps[0]?.preCallThought, "batch thought");
-  assert.deepEqual(result.toolAttempts?.map((call) => [call.toolCallId, call.status]), [
+  assert.deepEqual(result.toolAttempts.map((call) => [call.toolCallId, call.status]), [
     ["a", "succeeded"], ["b", "limit_reached"], ["c", "limit_reached"],
   ]);
 });
@@ -143,28 +171,28 @@ test("Pi parent cancellation is distinct from deadline and an already cancelled 
     response.flushHeaders();
     controller.abort();
   });
-  const run = createPiRunner(config(baseUrl));
-  const request = { role: "answer" as const, systemPrompt: "x", input: {}, signal: controller.signal };
-  await assert.rejects(run(request), /operation_aborted/);
-  await assert.rejects(run(request), /operation_aborted/);
+  const client = createPiClient(config(baseUrl));
+  const request = { roleId: "sft.answer", systemPrompt: "x", input: {}, signal: controller.signal };
+  await assert.rejects(client.execute(request), /operation_aborted/);
+  await assert.rejects(client.execute(request), /operation_aborted/);
   assert.equal(calls, 1);
 });
 
-test("Pi runners targeting the same baseUrl share dispatch pacing and prevent simultaneous bursts", async (t) => {
+test("Pi clients targeting the same baseUrl share dispatch pacing and prevent simultaneous bursts", async (t) => {
   const arrivals: number[] = [];
   const baseUrl = await localApi(t, (_request, response) => {
     arrivals.push(performance.now());
     sendText(response, "ok");
   });
-  const cfg = { ...config(baseUrl), minIntervalMs: 50 };
-  const runnerA = createPiRunner(cfg);
-  const runnerB = createPiRunner(cfg);
+  const cfg = config(baseUrl, 50);
+  const clientA = createPiClient(cfg);
+  const clientB = createPiClient(cfg);
 
   await Promise.all([
-    runnerA({ role: "answer", systemPrompt: "a", input: { n: 1 } }),
-    runnerB({ role: "judge", systemPrompt: "b", input: { n: 2 } }),
-    runnerA({ role: "answer", systemPrompt: "a", input: { n: 3 } }),
-    runnerB({ role: "judge", systemPrompt: "b", input: { n: 4 } }),
+    clientA.execute({ roleId: "sft.answer", systemPrompt: "a", input: { n: 1 } }),
+    clientB.execute({ roleId: "sft.judge", systemPrompt: "b", input: { n: 2 } }),
+    clientA.execute({ roleId: "sft.answer", systemPrompt: "a", input: { n: 3 } }),
+    clientB.execute({ roleId: "sft.judge", systemPrompt: "b", input: { n: 4 } }),
   ]);
 
   assert.equal(arrivals.length, 4);

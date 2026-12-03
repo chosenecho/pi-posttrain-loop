@@ -1,7 +1,7 @@
 import { storeConnection } from "./fixtures/store-connection.js";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DataMakerStore } from "../src/synth/store/index.js";
+import { DataMakerStore } from "../src/sft/store/index.js";
 
 function setupStore(): DataMakerStore {
   return new DataMakerStore(":memory:");

@@ -54,12 +54,12 @@ export interface CandidateSuiteMetrics {
   candidate: string;
   model: string;
   graderModels: string[];
-  gradingStatus: "verified" | "legacy_unverified" | "unavailable";
+  gradingStatus: "verified" | "unavailable";
   gradingBatch: ReturnType<EvalStore["getBatchState"]>["published"];
   pendingGradingBatch: ReturnType<EvalStore["getBatchState"]>["pending"];
   historyMode: EvalHistoryMode;
   status: string;
-  selectionStatus: "verified" | "legacy_unknown";
+  selectionStatus: "verified" | "unknown";
   evaluationSpec: ResolvedEvaluationSpec | null;
   suiteTotalItems: number;
   suiteTotalTurns: number;
@@ -100,7 +100,7 @@ export interface PairwiseSuiteComparison {
   baselineRunId: number;
   targetCandidate: string;
   targetRunId: number;
-  comparisonStatus: "comparable" | "no_common_complete_items" | "legacy_spec_incomplete" | "grading_unavailable" | "grading_spec_conflict";
+  comparisonStatus: "comparable" | "no_common_complete_items" | "spec_incomplete" | "grading_unavailable" | "grading_spec_conflict";
   graderSpecMismatch: boolean;
   baselineCompleteItems: number;
   targetCompleteItems: number;
@@ -345,7 +345,7 @@ function computeCandidateMetrics(evalStore: EvalStore, run: EvalRunRecord): Cand
     pendingGradingBatch: grading.pending,
     historyMode: run.historyMode,
     status: run.status,
-    selectionStatus: spec ? "verified" : "legacy_unknown",
+    selectionStatus: spec ? "verified" : "unknown",
     evaluationSpec: spec ?? null,
     suiteTotalItems: suiteItems.length,
     suiteTotalTurns: suiteItems.reduce((sum, item) => sum + extractSuiteDialogueTurns(item).length, 0),
@@ -418,7 +418,7 @@ function comparePair(base: CandidateSuiteMetrics, target: CandidateSuiteMetrics,
     baselineRunId: base.evalRunId,
     targetCandidate: target.candidate,
     targetRunId: target.evalRunId,
-    comparisonStatus: !scopeKnown ? "legacy_spec_incomplete" : !gradingVerified ? "grading_unavailable"
+    comparisonStatus: !scopeKnown ? "spec_incomplete" : !gradingVerified ? "grading_unavailable"
       : graderSpecMismatch && !allowGraderMismatch ? "grading_spec_conflict"
       : deltas.length ? "comparable" : "no_common_complete_items",
     graderSpecMismatch,
@@ -597,8 +597,8 @@ export function renderEvalReportMarkdown(report: EvalComparisonReport, topFailur
       lines.push(`- 完整评分题：基线 ${c.baselineCompleteItems}，目标 ${c.targetCompleteItems}；排除部分评分题：基线 ${c.baselinePartialItems}，目标 ${c.targetPartialItems}。`);
       if (c.deltaMeanItemScore === null || c.deltaBehaviorPassRate === null || c.deltaHallucinationRate === null) {
         const statusMessages = {
-          legacy_spec_incomplete: "历史选题范围未知，仅展示历史成绩，不作正式对比。",
-          grading_unavailable: "缺少已验证的完整批卷批次，仅展示历史或待完成状态。",
+          spec_incomplete: "评测选题规格不完整，不作正式对比。",
+          grading_unavailable: "缺少已验证的完整批卷批次，暂无法正式对比。",
           grading_spec_conflict: "裁判规格不同，不作正式对比。",
           no_common_complete_items: "暂无共同完整评分题",
           comparable: "",

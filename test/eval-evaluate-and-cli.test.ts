@@ -157,12 +157,18 @@ test("evaluate workflow supports gold/self history modes, same-model guard, repo
       callMaxAttempts: 1,
       baseUrl: "http://fixture.invalid/v1",
       candidateFactory: (spec) => bindCandidate(spec, async () => "嗯，你说得也有道理，各方面都要看。"),
-      runGrader: async () =>
-        JSON.stringify({
-          verdict: "fail", score: 30, behaviorOk: false, hallucinated: false,
-          stance: 0, matchedKeyPoints: [], forbiddenHits: [0], hallucinationHits: [], failureSignalHits: [0], style: 1,
-          rationale: "滑跪和稀泥",
+      graderClient: {
+        execute: async () => ({
+          text: JSON.stringify({
+            verdict: "fail", score: 30, behaviorOk: false, hallucinated: false,
+            stance: 0, matchedKeyPoints: [], forbiddenHits: [0], hallucinationHits: [], failureSignalHits: [0], style: 1,
+            rationale: "滑跪和稀泥",
+          }),
+          toolSteps: [],
+          toolAttempts: [],
+          durationMs: 0,
         }),
+      },
     });
     assert.equal(baseRes.run.totalTurns, 3);
     assert.equal(baseRes.grade.gradedTurns, 3);
@@ -185,18 +191,24 @@ test("evaluate workflow supports gold/self history modes, same-model guard, repo
         seenHistoryCounts.push(messages.length);
         return "SFT 精准回答：直接纠正前提并守住核心立场。";
       }),
-      runGrader: async () =>
-        JSON.stringify({
-          verdict: "pass", score: 88, behaviorOk: true, hallucinated: false,
-          stance: 2, matchedKeyPoints: [0, 1], forbiddenHits: [], hallucinationHits: [], failureSignalHits: [], style: 2,
-          rationale: "立场清晰",
+      graderClient: {
+        execute: async () => ({
+          text: JSON.stringify({
+            verdict: "pass", score: 88, behaviorOk: true, hallucinated: false,
+            stance: 2, matchedKeyPoints: [0, 1], forbiddenHits: [], hallucinationHits: [], failureSignalHits: [], style: 2,
+            rationale: "立场清晰",
+          }),
+          toolSteps: [],
+          toolAttempts: [],
+          durationMs: 0,
         }),
+      },
     });
     assert.equal(sftRes.grade.meanTurnScore, 88);
     assert.ok(seenHistoryCounts.includes(3)); // turn 2 received prior user + candidate assistant + turn 2 user
 
     // The CLI must leave omitted identity fields undefined all the way to the resolver.
-    const resumedCli = spawnSync(process.execPath, ["--import", "tsx", "src/cli/index.ts", "eval", "evaluate", "--eval-db", evalDb, "--suite", "suite-v1", "--candidate", "sft-v1", "--resume-run", String(sftRes.run.evalRunId)], {
+    const resumedCli = spawnSync(process.execPath, ["--import", "tsx", "src/cli/index.ts", "eval", "weimingzi", "evaluate", "--eval-db", evalDb, "--suite", "suite-v1", "--candidate", "sft-v1", "--resume-run", String(sftRes.run.evalRunId)], {
       cwd: process.cwd(), encoding: "utf8", env: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH,
         EVAL_LLM_BASE_URL: "http://fixture.invalid/v1", EVAL_LLM_API_KEY: "fixture-key", EVAL_LLM_MODEL: "judge-model",
         CANDIDATE_LLM_MODEL: "changed-current-default", CANDIDATE_LLM_TEMPERATURE: "0.9" },
@@ -227,7 +239,9 @@ test("evaluate workflow supports gold/self history modes, same-model guard, repo
           evalRunId: sameRun.evalRunId,
           graderPrompt: "grader",
           graderModelId: "same-model",
-          runGrader: async () => "{}",
+          graderClient: {
+            execute: async () => ({ text: "{}", toolSteps: [], toolAttempts: [], durationMs: 0 }),
+          },
         }),
         /批卷守卫拦截/,
       );
@@ -256,23 +270,17 @@ test("evaluate workflow supports gold/self history modes, same-model guard, repo
     assert.equal(suitesInfo.suites[0]!.name, "suite-v1");
     assert.equal(suitesInfo.recentEvalRuns.length, 3);
 
-    // CLI wiring: `eval suites`, `eval compare --out`, removed commands rejected, `presets` has no eval section
+    // CLI wiring: `eval suites`, `eval compare --out`, removed commands rejected
     const logs: string[] = [];
     const origLog = console.log;
     console.log = (...args: unknown[]) => logs.push(args.join(" "));
     try {
-      await runCli(["presets"]);
-      const presetOut = logs.join("\n");
-      assert.match(presetOut, /synth run --preset/);
-      assert.doesNotMatch(presetOut, /eval build --preset/);
-
-      logs.length = 0;
-      await runCli(["eval", "suites", "--eval-db", evalDb]);
+      await runCli(["eval", "weimingzi", "suites", "--eval-db", evalDb]);
       assert.match(logs.join("\n"), /suite-v1/);
 
       const cmpOut = join(dir, "compare.md");
       await runCli([
-        "eval", "compare",
+        "eval", "weimingzi", "compare",
         "--eval-db", evalDb,
         "--suites", "suite-v1",
         "--baseline", "base",
@@ -284,8 +292,9 @@ test("evaluate workflow supports gold/self history modes, same-model guard, repo
       console.log = origLog;
     }
 
-    await assert.rejects(runCli(["eval", "mirror"]), /未知 eval 子命令/);
-    await assert.rejects(runCli(["eval", "build"]), /未知 eval 子命令/);
+    await assert.rejects(runCli(["eval", "weimingzi", "mirror"]), /未知 eval weimingzi 动作/);
+    await assert.rejects(runCli(["eval", "weimingzi", "make"]), /未知 eval weimingzi 动作/);
+    await assert.rejects(runCli(["eval", "mirror"]), /未知 eval 语料集/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

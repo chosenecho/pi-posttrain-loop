@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, parse, resolve } from "node:path";
 import { nonEmpty } from "./schema.js";
+import type { DedupPolicy } from "./types.js";
 
 export function parsePositiveInt(raw: string | undefined, label: string): number | undefined {
   if (raw === undefined) return undefined;
@@ -10,10 +11,6 @@ export function parsePositiveInt(raw: string | undefined, label: string): number
     throw new Error(`${label} 必须是正整数`);
   }
   return value;
-}
-
-export function requirePositiveInt(raw: string, label: string): number {
-  return parsePositiveInt(raw, label)!;
 }
 
 export function parseNonNegativeInt(raw: string | undefined, label: string): number | undefined {
@@ -44,12 +41,13 @@ export function parseFloatOpt(raw: string | undefined, label: string): number | 
   return value;
 }
 
-export function parseUnitFloat(raw: string, label: string): number {
-  const value = Number(raw.trim());
-  if (!Number.isFinite(value) || value <= 0 || value > 1) {
-    throw new Error(`${label} 必须是 (0, 1] 之间的小数`);
+export function parseDedupPolicy(raw: string | undefined): DedupPolicy | undefined {
+  if (raw === undefined) return undefined;
+  const policy = raw.trim() as DedupPolicy;
+  if (policy !== "latest" && policy !== "earliest" && policy !== "error") {
+    throw new Error("--dedup 必须为 latest、earliest 或 error");
   }
-  return value;
+  return policy;
 }
 
 export function parseIdList(raw: string | undefined, label: string): number[] | undefined {

@@ -2,10 +2,12 @@ import { createHash } from "node:crypto";
 
 /**
  * Normalizes a video_id into its canonical videoKey so all multi-P chunks
- * (`BVxxxx/P001-P004`, `BVxxxx/P005`) resolve to the exact same key (`BVxxxx`).
+ * (`BVxxxx/P001-P004`, `BVxxxx/P005`, `BVxxxx_p1`) resolve to the same key (`BVxxxx`).
  */
 export function extractVideoKey(videoId: string): string {
-  return videoId.replace(/\/P\d+(?:-P\d+)?$/i, "");
+  const withoutChunk = videoId.replace(/\/P\d+(?:-P\d+)?$/i, "");
+  const bvPart = /^(BV[0-9A-Za-z]{10})_[pP]\d+$/.exec(withoutChunk);
+  return bvPart ? bvPart[1]! : withoutChunk;
 }
 
 export function normalizeText(text: string): string {

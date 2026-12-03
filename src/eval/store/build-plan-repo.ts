@@ -103,7 +103,7 @@ export class EvalBuildPlanRepo {
     const slots = this.listBuildSlots(planId);
     const remaining = slots.some(s => !["accepted", "rejected", "dropped"].includes(s.status));
     if (plan.planComplete && !remaining && plan.status !== "skipped") this.db.prepare("UPDATE probe_build_plans SET status = 'done', error_code = NULL, updated_at = ? WHERE id = ?").run(nowIso(), planId);
-    else if (remaining) this.failBuildPlan(planId, plan.errorCode === "legacy_plan_incomplete" || plan.errorCode === "checkpoint_invalid" ? plan.errorCode : slots.find(s => s.errorCode)?.errorCode ?? plan.errorCode ?? "build_incomplete");
+    else if (remaining) this.failBuildPlan(planId, plan.errorCode === "checkpoint_invalid" ? plan.errorCode : slots.find(s => s.errorCode)?.errorCode ?? plan.errorCode ?? "build_incomplete");
     const executionStats = {
       newProbes: slots.filter(s => s.probeId && (this.db.prepare("SELECT run_id FROM probes WHERE id = ?").get(s.probeId) as { run_id: number }).run_id === executionRunId).length,
       resumedSlots: slots.filter(s => s.lastExecutionRunId === executionRunId && plan.originRunId !== executionRunId).length,
@@ -114,10 +114,6 @@ export class EvalBuildPlanRepo {
       ...stats,
     };
     this.db.prepare("UPDATE probe_build_executions SET stats_json = ?, ended_at = ? WHERE execution_run_id = ? AND plan_id = ?").run(JSON.stringify(executionStats), nowIso(), executionRunId, planId);
-  }
-
-  listBuildExecutions(executionRunId: number): ProbeBuildExecutionRecord[] {
-    return this.db.prepare("SELECT * FROM probe_build_executions WHERE execution_run_id = ? ORDER BY plan_id").all(executionRunId).map(row => ({ executionRunId: Number(row.execution_run_id), planId: Number(row.plan_id), stats: JSON.parse(String(row.stats_json)), startedAt: String(row.started_at), endedAt: row.ended_at === null ? null : String(row.ended_at) }));
   }
 
   recoverBuildWork(executionRunIds: readonly number[]): number {

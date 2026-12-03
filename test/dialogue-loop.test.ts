@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DataMakerStore } from "../src/synth/store/index.js";
-import { runDialogueBatch } from "../src/synth/dialogue-loop.js";
-import type { RoleRequest } from "../src/shared/types.js";
+import type { PiClient, PiRequest } from "../src/engine/index.js";
+import { runDialogueBatch } from "../src/sft/dialogue-loop.js";
+import { DataMakerStore } from "../src/sft/store/index.js";
+
+function makeClient(fn: (req: PiRequest) => Promise<string>): PiClient {
+  return {
+    async execute(req) {
+      return { text: await fn(req), toolSteps: [], toolAttempts: [], durationMs: 0 };
+    },
+  };
+}
 
 test("runDialogueBatch supports multi-turn pass, early followup stop, Turn 2 exhaustion (0 results), and malformed error isolation", async (t) => {
   const store = new DataMakerStore(":memory:");
@@ -16,9 +24,9 @@ test("runDialogueBatch supports multi-turn pass, early followup stop, Turn 2 exh
 
   let q1t2Attempt = 0;
 
-  const runRole = async (req: RoleRequest): Promise<string> => {
+  const client = makeClient(async (req) => {
     const question = String(req.input.question ?? "");
-    if (req.role === "answer") {
+    if (req.roleId === "sft.answer") {
       if (question === q1.question) return "问题一首轮回答";
       if (question === "补充反例条件") {
         q1t2Attempt++;
@@ -30,7 +38,7 @@ test("runDialogueBatch supports multi-turn pass, early followup stop, Turn 2 exh
       if (question === q4.question) return "问题四首轮回答";
       throw new Error(`unexpected answer question: ${question}`);
     }
-    if (req.role === "judge") {
+    if (req.roleId === "sft.judge") {
       if (question === "补充反例条件" && req.input.answer === "问题一第二轮初版") {
         return JSON.stringify({ decision: "revise", issues: ["不够充分"], feedback: "请正面回应反例" });
       }
@@ -39,7 +47,7 @@ test("runDialogueBatch supports multi-turn pass, early followup stop, Turn 2 exh
       }
       return JSON.stringify({ decision: "pass", issues: [], feedback: "" });
     }
-    if (req.role === "followup") {
+    if (req.roleId === "sft.followup") {
       const history = req.input.history as Array<{ role: string; content: string }>;
       const firstQ = history[0]?.content;
       if (firstQ === q1.question) return JSON.stringify({ action: "followup", user: "补充反例条件" });
@@ -48,12 +56,12 @@ test("runDialogueBatch supports multi-turn pass, early followup stop, Turn 2 exh
       if (firstQ === q4.question) return "not valid json";
       throw new Error(`unexpected followup history: ${firstQ}`);
     }
-    throw new Error(`unexpected role: ${req.role}`);
-  };
+    throw new Error(`unexpected roleId: ${req.roleId}`);
+  });
 
   const summary = await runDialogueBatch({
     store,
-    runRole,
+    client,
     prompts: { answer: "回答提示词", judge: "质检提示词", followup: "追问提示词" },
     maxAttempts: 2,
     maxTurns: 2,
@@ -66,7 +74,6 @@ test("runDialogueBatch supports multi-turn pass, early followup stop, Turn 2 exh
   assert.equal(summary.errors, 1);
   assert.deepEqual(summary.outcomes, { pass: 2, exhausted: 1, error: 1 });
 
-  // Exported samples: q1 has 2 turns (4 messages), q2 has 1 turn (2 messages), q3 & q4 excluded
   const samples = store.exportRunSamples(summary.runId);
   assert.deepEqual(samples, [
     {
@@ -99,28 +106,27 @@ test("runDialogueBatch executes questions concurrently up to limit, isolates err
   let inFlight = 0;
   let peakInFlight = 0;
 
-  const runRole = async (req: RoleRequest): Promise<string> => {
+  const client = makeClient(async (req) => {
     inFlight++;
     peakInFlight = Math.max(peakInFlight, inFlight);
     try {
       const q = String(req.input.question ?? "");
-      // Make earlier questions slower so later questions finish first (out-of-order completion).
       const num = Number(q.replace(/\D+/g, "")) || 1;
-      const delayMs = req.role === "answer" ? (6 - num) * 15 : 5;
+      const delayMs = req.roleId === "sft.answer" ? (6 - num) * 15 : 5;
       await new Promise((resolve) => setTimeout(resolve, delayMs));
-      if (num === 3 && req.role === "answer") {
+      if (num === 3 && req.roleId === "sft.answer") {
         throw new Error("simulated q3 network failure");
       }
-      if (req.role === "answer") return `回答 ${num}`;
+      if (req.roleId === "sft.answer") return `回答 ${num}`;
       return JSON.stringify({ decision: "pass", issues: [], feedback: "" });
     } finally {
       inFlight--;
     }
-  };
+  });
 
   const summary = await runDialogueBatch({
     store,
-    runRole,
+    client,
     prompts: { answer: "回答", judge: "质检" },
     maxAttempts: 2,
     maxTurns: 1,
@@ -135,7 +141,6 @@ test("runDialogueBatch executes questions concurrently up to limit, isolates err
   assert.equal(summary.results, 4);
   assert.deepEqual(summary.outcomes, { pass: 4, error: 1 });
 
-  // Exported samples must remain deterministically ordered by question_id despite out-of-order completion
   const exported = store.exportRunSamples(summary.runId);
   assert.deepEqual(exported.map((s) => s.messages[0].content), [
     "并发问题 1",
@@ -144,18 +149,17 @@ test("runDialogueBatch executes questions concurrently up to limit, isolates err
     "并发问题 5",
   ]);
 
-  // Follow-up run with onlyUnjudged=true at maxTurns=1 should pick ONLY failed q3 (plus any new q6), skipping passed q1,q2,q4,q5!
   store.insertQuestion({ id: 6, materialId: mat.id, question: "新增问题 6" });
   const seenUnjudged: string[] = [];
   const retrySummary = await runDialogueBatch({
     store,
-    runRole: async (req) => {
-      if (req.role === "answer") {
+    client: makeClient(async (req) => {
+      if (req.roleId === "sft.answer") {
         seenUnjudged.push(String(req.input.question));
         return "补跑回答";
       }
       return JSON.stringify({ decision: "pass", issues: [], feedback: "" });
-    },
+    }),
     prompts: { answer: "回答", judge: "质检" },
     maxAttempts: 2,
     maxTurns: 1,
@@ -166,18 +170,17 @@ test("runDialogueBatch executes questions concurrently up to limit, isolates err
   assert.equal(retrySummary.questions, 2);
   assert.equal(retrySummary.results, 2);
 
-  // At maxTurns=2, questions only judged at maxTurns=1 are still unjudged for 2-turn runs!
   const seenTwoTurn: string[] = [];
   const twoTurnSummary = await runDialogueBatch({
     store,
-    runRole: async (req) => {
-      if (req.role === "answer" && req.input.history === undefined) {
+    client: makeClient(async (req) => {
+      if (req.roleId === "sft.answer" && req.input.history === undefined) {
         seenTwoTurn.push(String(req.input.question));
         return "首轮回答";
       }
-      if (req.role === "followup") return JSON.stringify({ action: "stop" });
+      if (req.roleId === "sft.followup") return JSON.stringify({ action: "stop" });
       return JSON.stringify({ decision: "pass", issues: [], feedback: "" });
-    },
+    }),
     prompts: { answer: "回答", judge: "质检", followup: "追问" },
     maxAttempts: 2,
     maxTurns: 2,
@@ -202,31 +205,32 @@ test("runDialogueBatch retries transient empty/malformed model errors up to call
 
   const summary = await runDialogueBatch({
     store,
-    runRole: async (req) => {
+    client: makeClient(async (req) => {
       const q = String(req.input.question ?? "");
-      const key = `${q}:${req.role}`;
+      const shortRole = req.roleId.replace(/^sft\./, "");
+      const key = `${q}:${shortRole}`;
       calls[key] = (calls[key] ?? 0) + 1;
       const n = calls[key];
 
       if (q.startsWith("问题1")) {
-        if (req.role === "answer") {
+        if (shortRole === "answer") {
           if (n === 1) throw new Error("模型返回空正文");
           return "问题1重试后恢复的回答";
         }
         return JSON.stringify({ decision: "pass", issues: [], feedback: "" });
       }
       if (q.startsWith("问题2")) {
-        if (req.role === "answer") return "问题2正常回答";
-        if (req.role === "judge") {
+        if (shortRole === "answer") return "问题2正常回答";
+        if (shortRole === "judge") {
           if (n <= 2) return '{"decision":"revise","issues":["x"]</｜DSML｜ parameter>';
           return JSON.stringify({ decision: "pass", issues: [], feedback: "" });
         }
       }
       if (q.startsWith("问题3")) {
-        if (req.role === "answer") throw new Error("模型返回空正文");
+        if (shortRole === "answer") throw new Error("模型返回空正文");
       }
       throw new Error(`unexpected call ${key}`);
-    },
+    }),
     prompts: { answer: "回答", judge: "质检" },
     maxAttempts: 2,
     maxTurns: 1,
@@ -244,7 +248,6 @@ test("runDialogueBatch retries transient empty/malformed model errors up to call
   assert.equal(calls["问题2：质检DSML串台重试后恢复:judge"], 3);
   assert.equal(calls["问题3：连续3次仍失败则丢弃:answer"], 3);
 
-  // Q1 and Q2 exported cleanly; Q3 dropped
   const samples = store.exportRunSamples(summary.runId);
   assert.deepEqual(samples.map((s) => s.messages[0].content), [
     "问题1：空正文重试后恢复",

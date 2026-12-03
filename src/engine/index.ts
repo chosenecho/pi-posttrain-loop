@@ -1,68 +1,53 @@
-export type {
-  EndpointConfig,
-  ExecutionProfile,
-  ExecutionRequest,
-  ExecutionResult,
-  PiRuntime,
-  ThinkingLevel,
-  ToolRuntimeHooks,
-  ToolsFactory,
-} from "./runtime/types.js";
-export { THINKING_LEVELS } from "./runtime/types.js";
-export { createPiRuntime } from "./runtime/pi-runtime.js";
 export {
-  createExecutionResolver,
+  THINKING_LEVELS,
   envInteger,
-  formatRoleThinkingLevels,
   parseOptionalInt,
   parseOptionalThinkingLevel,
-  parseRoleThinkingLevels,
   parseThinkingLevel,
-  readDefaultExecutionConfig,
-  type DefaultExecutionConfig,
-} from "./runtime/config.js";
+  readEngineConfig,
+  sanitizeEngineConfig,
+  type EndpointConfig,
+  type EngineConfig,
+  type SanitizedEndpointConfig,
+  type SanitizedEngineConfig,
+  type ThinkingLevel,
+} from "./config.js";
 
-export type {
-  AssembleRoleOptions,
-  CompiledRole,
-  PromptSource,
-  RoleSkillBinding,
-  RoleSpec,
-  SkillIsolationPolicy,
-  SkillSlot,
-} from "./role/types.js";
 export {
-  assembleRole,
-  assertSkillIsolationPolicy,
-  composeSystemPromptWithSkills,
-} from "./role/assembler.js";
+  createEnvLogger,
+  createLogger,
+  formatLogLine,
+  noopLogger,
+  parseLogFormat,
+  parseLogLevel,
+  readLogConfig,
+  redactLogValue,
+  type ActiveLogLevel,
+  type CreateLoggerOptions,
+  type LogEntry,
+  type LogEnvConfig,
+  type LogFormat,
+  type LogLevel,
+  type LogSink,
+  type Logger,
+} from "./logger.js";
 
-export type {
-  CheckpointAdapter,
-  CheckpointRecord,
-  CreateLoopSessionOptions,
-  ExecutionResolveContext,
-  InvokeMeta,
-  InvokedStep,
-  LoopObserver,
-  LoopPolicy,
-  LoopSession,
-  StepErrorEvent,
-  StepFinishEvent,
-  StepRetryEvent,
-  StepStartEvent,
-} from "./loop/types.js";
-export { buildStepKey, createLoopSession } from "./loop/session.js";
 export {
-  runBatchPool,
-  runMultiTurnLoop,
-  runReviseLoop,
-  type MultiTurnLoopResult,
-  type NextTurnDecision,
-  type ReviseAttemptRecord,
-  type ReviseEvaluation,
-  type ReviseLoopResult,
-  type RunBatchPoolOptions,
-  type RunMultiTurnLoopOptions,
-  type RunReviseLoopOptions,
-} from "./loop/patterns.js";
+  createToolAuditTracker,
+  type CreateToolAuditOptions,
+  type ToolAuditTracker,
+  type ToolRuntimeHooks,
+} from "./tool-audit.js";
+
+export {
+  callRole,
+  createPiClient,
+  type CreatePiClientOptions,
+  type PiCallOptions,
+  type PiCallResult,
+  type PiClient,
+  type PiModelOptions,
+  type PiRequest,
+  type RoleCallable,
+  type ToolsFactory,
+} from "./pi-runner.js";

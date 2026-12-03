@@ -1,13 +1,8 @@
 import { readFile } from "node:fs/promises";
-import { normalizeText, sha256Hex } from "./utils.js";
 import type { Skill } from "./types.js";
+import { normalizeText, sha256Hex } from "./utils.js";
 
-/** True when a skill path lives under the isolated test-set skill tree `skills/eval/`. */
-export function isEvalSkillPath(path: string): boolean {
-  return /(^|[\\/])skills[\\/]eval[\\/]/.test(path);
-}
-
-/** Raw skill reader shared by the training loop and the isolated eval loop (callers enforce their own whitelist). */
+/** Raw skill reader shared across domain asset loaders (skills are injected via user input, never systemPrompt). */
 export async function readSkillFile(path: string, label: string): Promise<Skill> {
   const text = normalizeText(await readFile(path, "utf8"));
   const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text);

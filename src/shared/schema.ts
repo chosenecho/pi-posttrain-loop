@@ -1,10 +1,8 @@
 import {
-  ALL_SYNTH_PROFILES,
-  type DatasetSplit,
+  ALL_SFT_PROFILES,
   type FollowupDecision,
-  type Material,
   type Review,
-  type SynthProfile,
+  type SftProfile,
 } from "./types.js";
 
 export function asObject(value: unknown, label: string): Record<string, unknown> {
@@ -32,20 +30,6 @@ export function parseJson(text: string): unknown {
   }
 }
 
-export function parseQuestions(text: string): string[] {
-  const value = asObject(parseJson(text), "出题结果");
-  if (!Array.isArray(value.questions) || value.questions.length > 3) {
-    throw new Error("出题结果必须包含 questions 数组，长度为 0–3");
-  }
-  const questions = value.questions.map((item, index) =>
-    nonEmpty(item, `questions[${index}]`),
-  );
-  if (new Set(questions).size !== questions.length) {
-    throw new Error("出题结果包含重复问题");
-  }
-  return questions;
-}
-
 export function parseReview(text: string): Review {
   const value = asObject(parseJson(text), "质检结果");
   const { decision, issues, feedback } = value;
@@ -68,11 +52,6 @@ export function parseReview(text: string): Review {
     throw new Error("drop 必须说明跳过原因");
   }
   return { decision, issues, feedback: feedback.trim() };
-}
-
-export function parseMaterial(value: unknown): Material {
-  const object = asObject(value, "材料");
-  return { id: nonEmpty(object.id, "材料 id"), text: nonEmpty(object.text, "材料 text") };
 }
 
 export function validateMaxAttempts(value: number): number {
@@ -107,24 +86,13 @@ export function parseFollowup(text: string): FollowupDecision {
   throw new Error("追问 action 必须为 followup 或 stop");
 }
 
-export function validateSplit(value: unknown, label = "split"): DatasetSplit {
-  if (value !== "train" && value !== "test" && value !== "dpo") {
-    throw new Error(`${label} 必须为 train、test 或 dpo`);
-  }
-  return value;
-}
-
-export function parseOptionalSynthProfile(raw: string | undefined): SynthProfile | undefined {
+export function parseOptionalSftProfile(raw: string | undefined): SftProfile | undefined {
   if (raw === undefined) return undefined;
   const value = raw.trim().toLowerCase();
-  if ((ALL_SYNTH_PROFILES as readonly string[]).includes(value)) {
-    return value as SynthProfile;
+  if ((ALL_SFT_PROFILES as readonly string[]).includes(value)) {
+    return value as SftProfile;
   }
-  throw new Error(`--profile 仅支持 ${ALL_SYNTH_PROFILES.join("、")}，当前值：${raw}`);
-}
-
-export function parseSynthProfile(raw: string | undefined): SynthProfile {
-  return parseOptionalSynthProfile(raw) ?? "standard";
+  throw new Error(`--profile 仅支持 ${ALL_SFT_PROFILES.join("、")}，当前值：${raw}`);
 }
 
 export function errorMessage(error: unknown): string {

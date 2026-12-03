@@ -1,29 +1,52 @@
 # Workflows
 
-All workflows run through `npm run dm -- <domain> <subcommand>`.
+All workflows follow the orthogonal pattern: `npm run <sft|cot|eval> -- <weimingzi|textbook> <action>` (plus `npm run status`).
 
-## 1. Dialogue Synthesis (`synth`)
+All TypeScript pipelines operate over pure SQLite boundaries (pre-ingested materials/books/sources in their respective DBs).
+
+## 0. Global Read-Only Status
 ```bash
-npm run dm -- synth split-init --input-dir <corpus_dir>
-npm run dm -- synth run --input-dir <corpus_dir> --limit 20
-npm run dm -- synth export --split train --out output/train.jsonl
+npm run status
+npm run status -- --json
+```
+
+## 1. SFT Synthesis (`sft`)
+
+### `weimingzi` (`data/weimingzi-sft-cot.sqlite`)
+```bash
+npm run sft -- weimingzi status
+npm run sft -- weimingzi questions --profile medium --limit 10
+npm run sft -- weimingzi dialogue --profile medium --only-unjudged --concurrency 10
+npm run sft -- weimingzi export --out output/train.jsonl
+```
+
+### `textbook` (`data/textbook.sqlite`)
+```bash
+npm run sft -- textbook status
+npm run sft -- textbook run --limit 10 --concurrency 6
+npm run sft -- textbook export --out output/textbook-train.jsonl
 ```
 
 ## 2. Blind CoT Backfill (`cot`)
+
+### `weimingzi` (`data/weimingzi-sft-cot.sqlite`)
 ```bash
-npm run dm -- cot backfill --db data/datamaker.sqlite --limit 20
-npm run dm -- cot export --db data/datamaker.sqlite --out output/train-cot.jsonl
+npm run cot -- weimingzi status
+npm run cot -- weimingzi pilot --review-md output/cot-pilot-review.md
+npm run cot -- weimingzi full --concurrency 10
+npm run cot -- weimingzi review
+npm run cot -- weimingzi export --out output/cot-train.jsonl
 ```
 
 ## 3. Isolated Evaluation (`eval`)
-```bash
-npm run dm -- eval make --suite eval-v1 --limit 10
-npm run dm -- eval evaluate --suite eval-v1 --candidate model-v1 --out output/eval/model-v1.md
-npm run dm -- eval compare --suites eval-v1 --baseline base --target model-v1 --out output/eval/compare.md
-```
 
-## 4. STEM Quantitative Synthesis (`stem`)
+### `weimingzi` (`data/weimingzi-eval.sqlite`)
 ```bash
-npm run dm -- stem run --input-dir <books_dir> --state-db <state.sqlite> --split train --limit 10
-npm run dm -- stem export --db data/stem.sqlite --split train --out output/stem-train.jsonl
+npm run eval -- weimingzi build --limit 10 --max-probes 4 --concurrency 6
+npm run eval -- weimingzi calibrate --bare-model <bare> --grader-model <grader> --concurrency 6
+npm run eval -- weimingzi freeze --suite eval-v1
+npm run eval -- weimingzi evaluate --suite eval-v1 --candidate model-v1 --out output/eval/model-v1.md
+npm run eval -- weimingzi compare --suites eval-v1 --baseline base --target model-v1 --out output/eval/compare.md
+npm run eval -- weimingzi inspect --sample 10 --out output/eval/inspect.md
+npm run eval -- weimingzi suites
 ```

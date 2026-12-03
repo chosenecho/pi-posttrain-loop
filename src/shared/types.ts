@@ -1,14 +1,6 @@
-export interface Material {
-  id: string;
-  text: string;
-}
-
-export type DatasetSplit = "train" | "test" | "dpo";
-export type SplitAssignMethod = "backfill" | "hash" | "manual";
 export type DedupPolicy = "latest" | "earliest" | "error";
 
-export type SynthProfile =
-  | "standard"
+export type SftProfile =
   | "short"
   | "medium"
   | "long"
@@ -18,19 +10,7 @@ export type SynthProfile =
   | "todo"
   | "clarify";
 
-export const ALL_SYNTH_PROFILES = [
-  "standard",
-  "short",
-  "medium",
-  "long",
-  "xlong",
-  "trap",
-  "search",
-  "todo",
-  "clarify",
-] as const;
-
-/** The Skill-driven length/type profiles run per video so train distribution emerges naturally. */
+/** The 8 Skill-driven length/type/tool profiles run per video so train distribution emerges naturally. */
 export const TRAIN_SUITE_PROFILES = [
   "short",
   "medium",
@@ -42,11 +22,15 @@ export const TRAIN_SUITE_PROFILES = [
   "clarify",
 ] as const;
 
+export const ALL_SFT_PROFILES = TRAIN_SUITE_PROFILES;
+
+export const DEFAULT_SFT_PROFILE: SftProfile = "medium";
+
 export type QuestionMode = "direct" | "todo_plan" | "clarify_question";
 
 export interface QuestionTaskSpec {
   difficulty?: "easy" | "medium" | "hard";
-  profile?: SynthProfile;
+  profile?: SftProfile;
   /** Expected logical sub-phases for `todo_plan` questions (visible only to Judge). */
   expected_phases?: string[];
   /** Missing slots intentionally stripped from `clarify_question` questions (visible to Judge & User Simulator). */
@@ -69,22 +53,6 @@ export type EvalRole =
   | "eval_grader"
   | "candidate";
 
-export type SystemPrompts = Record<Role, string>;
-
-export interface RoleRequest {
-  role: DialogueRole | EvalRole | (string & {});
-  /** Optional canonical namespaced engine role ID (e.g. "synth.judge", "eval.probe_writer") for per-role execution config. */
-  roleId?: string;
-  systemPrompt: string;
-  input: Record<string, unknown>;
-  /** Runtime cancellation metadata; never part of model input or persisted configuration. */
-  signal?: AbortSignal;
-  /** Synchronous runtime audit sink; never serialized into the model input. */
-  onToolAttempt?: (attempt: Readonly<ToolAttempt>) => void;
-}
-
-export type RoleRunner = (request: RoleRequest) => Promise<string>;
-
 export type FollowupDecision =
   | { action: "followup"; user: string }
   | { action: "stop" };
@@ -94,8 +62,6 @@ export interface Skill {
   body: string;
   sha256: string;
 }
-
-export type Rubric = Skill;
 
 export interface SkillSnapshot {
   name: string;
@@ -131,17 +97,6 @@ export interface ToolAttempt {
   errorCode?: string;
   preCallThought?: string;
 }
-
-export interface SearchAnswerResult {
-  answer: string;
-  /** Native upstream reasoning text when returned by the provider. */
-  reasoningText?: string;
-  /** Successful training projection only; audit failures never become training tool steps. */
-  toolSteps: ToolStep[];
-  toolAttempts?: ToolAttempt[];
-}
-
-export type SearchAnswerRunner = (request: RoleRequest) => Promise<SearchAnswerResult>;
 
 export interface ToolFunctionDefinition {
   name: string;
@@ -191,11 +146,4 @@ export interface OutcomeSummary {
   attempts: number;
   review?: Review;
   error?: string;
-}
-
-export interface VideoUnit {
-  videoId: string;
-  sourceGroup: string;
-  partPaths: string[];
-  sourcePath: string;
 }

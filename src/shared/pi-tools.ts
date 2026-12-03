@@ -5,7 +5,8 @@ import {
   PI_QUESTIONNAIRE_TOOL_DEFINITION,
   PI_TODO_TOOL_DEFINITION,
 } from "./tool-schema.js";
-import type { RoleRunner, ToolStep } from "./types.js";
+import type { PiClient } from "../engine/index.js";
+import type { ToolStep } from "./types.js";
 import { combineSignals, rethrowIfAborted, throwIfAborted } from "./cancellation.js";
 import { createCallBudget, type CallBudget } from "./call-budget.js";
 
@@ -162,8 +163,8 @@ export interface UserSimulatorContext {
   material?: string;
   hiddenUserPersona?: string;
   missingSlots?: string[];
-  /** Optional LLM runner (`followup` role) for semantic option matching when persona is nuanced. */
-  runRole?: RoleRunner;
+  /** Optional PiClient (`sft.followup` role) for semantic option matching when persona is nuanced. */
+  client?: PiClient;
   signal?: AbortSignal;
 }
 
@@ -252,10 +253,10 @@ async function simulateSingleQuestionSelection(
 ): Promise<{ selectedLabel: string }> {
   throwIfAborted(ctx?.signal);
   const persona = ctx?.hiddenUserPersona?.trim() ?? "";
-  if (ctx?.runRole && persona) {
+  if (ctx?.client && persona) {
     try {
-      const raw = await ctx.runRole({
-        role: "followup",
+      const { text: raw } = await ctx.client.execute({
+        roleId: "sft.followup",
         signal: ctx.signal,
         systemPrompt: USER_SIMULATOR_SYSTEM_PROMPT,
         input: {
@@ -291,10 +292,10 @@ async function simulateQuestionnaireSelection(
 ): Promise<QuestionnaireAnswerItem[]> {
   throwIfAborted(ctx?.signal);
   const persona = ctx?.hiddenUserPersona?.trim() ?? "";
-  if (ctx?.runRole && persona) {
+  if (ctx?.client && persona) {
     try {
-      const raw = await ctx.runRole({
-        role: "followup",
+      const { text: raw } = await ctx.client.execute({
+        roleId: "sft.followup",
         signal: ctx.signal,
         systemPrompt: USER_SIMULATOR_SYSTEM_PROMPT,
         input: {

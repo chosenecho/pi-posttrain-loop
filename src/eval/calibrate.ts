@@ -1,3 +1,4 @@
+import type { PiClient } from "../engine/index.js";
 import { combineSignals, rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
 import { createWarmupGate, runConcurrentPool } from "../shared/concurrency.js";
 import { publicErrorMessage, toPublicError } from "../shared/public-error.js";
@@ -9,9 +10,8 @@ import {
   validateCallRetryDelayMs,
 } from "../shared/retry.js";
 import { nonEmpty, validateConcurrency } from "../shared/schema.js";
-import type { RoleRunner } from "../shared/types.js";
 import { batchSpecHash, type BatchRunnerBehavior } from "./batch-spec.js";
-import type { CalibrationPrompts, EvalSkillSnapshot } from "./eval-prompts.js";
+import { findSkillBody, type CalibrationPrompts, type EvalSkillSnapshot } from "./assets.js";
 import { classifyProbeDifficulty, scoreGradedTurn, type ScoredTurn } from "./grader-core.js";
 import { parseGradeResult } from "./probe-schema.js";
 import { EvalStore, type DifficultyLevel, type ProbeRecord } from "./store/index.js";
@@ -22,8 +22,8 @@ export interface RunProbeCalibrationOptions {
   skills: EvalSkillSnapshot[];
   bareModelId: string;
   graderModelId: string;
-  runBareModel: RoleRunner;
-  runGrader: RoleRunner;
+  bareClient: PiClient;
+  graderClient: PiClient;
   runnerBehaviors?: {
     bare?: BatchRunnerBehavior;
     grader?: BatchRunnerBehavior;
@@ -193,7 +193,7 @@ export async function runProbeCalibration(options: RunProbeCalibrationOptions): 
             summary.reused++;
           }
           else {
-            const call = async (stage: "bare" | "score", runner: RoleRunner, input: Record<string, unknown>) => {
+            const call = async (stage: "bare" | "score", client: PiClient, input: Record<string, unknown>) => {
               const validate = (raw: string): void => {
                 try {
                   if (stage === "bare")
@@ -242,13 +242,13 @@ export async function runProbeCalibration(options: RunProbeCalibrationOptions): 
                   });
                   let raw: string | undefined;
                   try {
-                    raw = await runner({
-                      role,
+                    const res = await client.execute({
                       roleId: `eval.${role}`,
                       signal: workerSignal,
                       systemPrompt: stage === "bare" ? prompts.bareAnswer : prompts.evalGrader,
                       input
                     });
+                    raw = res.text;
                     throwIfAborted(workerSignal);
                     // Commit the receipt before parsing, so a process restart can reuse valid output.
                     evalStore.saveBatchResult({
@@ -286,7 +286,7 @@ export async function runProbeCalibration(options: RunProbeCalibrationOptions): 
             const bareCheckpoint = checkpoints.find((entry) => entry.targetId === turn.turnNo && entry.stage === "bare");
             const bare = bareCheckpoint && typeof bareCheckpoint.data.bareAnswer === "string"
               ? { raw: bareCheckpoint.data.bareAnswer, callId: bareCheckpoint.callId }
-              : await call("bare", options.runBareModel, {
+              : await call("bare", options.bareClient, {
                 question: turn.userContent,
                 ...(history.length ? { history } : {}),
               });
@@ -299,7 +299,8 @@ export async function runProbeCalibration(options: RunProbeCalibrationOptions): 
               callId: bare.callId,
               raw: bare.raw
             });
-            const grade = await call("score", options.runGrader, {
+            const graderSkill = findSkillBody(stored.skills as EvalSkillSnapshot[] | undefined, "eval-grader");
+            const grade = await call("score", options.graderClient, {
               question: turn.userContent,
               ...(history.length ? { history } : {}),
               probeType: probe.probeType,
@@ -307,7 +308,8 @@ export async function runProbeCalibration(options: RunProbeCalibrationOptions): 
               ...(turn.tactic ? { tactic: turn.tactic } : {}),
               rubric: turn.rubric,
               referenceAnswer: turn.referenceAnswer,
-              candidateAnswer: bareAnswer
+              candidateAnswer: bareAnswer,
+              ...(graderSkill ? { skill: graderSkill } : {}),
             });
             let judgement: ReturnType<typeof parseGradeResult>;
             try {

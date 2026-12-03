@@ -11,10 +11,9 @@ import {
 import { PublicError, toPublicError } from "../shared/public-error.js";
 import { DEFAULT_CALL_MAX_ATTEMPTS, DEFAULT_CALL_RETRY_DELAY_MS, validateCallMaxAttempts, validateCallRetryDelayMs } from "../shared/retry.js";
 import { validateConcurrency } from "../shared/schema.js";
-import { readCandidateIdentityConfig } from "./candidate-config.js";
 import { CANDIDATE_ADAPTER_CONTRACT_VERSION, EvaluationSpecError, type ResolvedEvaluationSpec } from "./evaluation-spec.js";
 
-export { readCandidateIdentityConfig, type CandidateIdentityConfig } from "./candidate-config.js";
+export { readCandidateIdentityConfig, type CandidateIdentityConfig } from "./evaluation-spec.js";
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
@@ -124,42 +123,6 @@ export interface OpenAiCandidateConfig {
   stripThinkTags?: boolean;
   /** Injectable fetch implementation for unit tests. */
   fetchFn?: typeof fetch;
-}
-
-export function readCandidateConfig(
-  overrides: {
-    baseUrl?: string;
-    modelId?: string;
-    apiKey?: string;
-    temperature?: number;
-    maxTokens?: number;
-    timeoutMs?: number;
-    minIntervalMs?: number;
-    stripThinkTags?: boolean;
-  } = {},
-  env: NodeJS.ProcessEnv = process.env,
-): OpenAiCandidateConfig {
-  const { baseUrl, apiKey } = resolveApiEndpoint({
-    baseUrl: overrides.baseUrl ?? env.CANDIDATE_LLM_BASE_URL ?? env.LLM_BASE_URL,
-    apiKey: overrides.apiKey ?? env.CANDIDATE_LLM_API_KEY,
-    fallbacks: [{ baseUrl: env.LLM_BASE_URL, apiKey: env.LLM_API_KEY }],
-    baseUrlLabel: "候选模型 API 地址（--base-url / CANDIDATE_LLM_BASE_URL / LLM_BASE_URL）",
-    apiKeyLabel: "候选模型密钥（--api-key / CANDIDATE_LLM_API_KEY）",
-    allowEmptyKey: true,
-  });
-  const identity = readCandidateIdentityConfig(overrides, env);
-  const timeoutMs = overrides.timeoutMs ?? Number(env.CANDIDATE_LLM_TIMEOUT_MS ?? env.LLM_TIMEOUT_MS ?? 90_000);
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000) {
-    throw new Error("--timeout-ms 必须是 1–3600000 的整数");
-  }
-  const minIntervalMs = overrides.minIntervalMs !== undefined
-    ? validateRequestMinIntervalMs(overrides.minIntervalMs)
-    : parseEnvMinIntervalMs(
-      env.CANDIDATE_LLM_MIN_INTERVAL_MS ?? env.LLM_MIN_INTERVAL_MS,
-      "CANDIDATE_LLM_MIN_INTERVAL_MS / LLM_MIN_INTERVAL_MS",
-    );
-
-  return { ...identity, baseUrl, apiKey, timeoutMs, minIntervalMs };
 }
 
 /**

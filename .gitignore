@@ -14,7 +14,7 @@ __pycache__/
 output/
 .archify/
 
-# Local SQLite databases & corpus checkouts (keep data/materials.example.jsonl tracked)
+# Local SQLite databases & corpus checkouts
 data/*.sqlite
 data/*.sqlite-shm
 data/*.sqlite-wal
@@ -22,6 +22,7 @@ data/*.sqlite-journal
 data/weimingzi-source/
 data/weimingzi-semantic/
 data/archive/
+data/releases/
 
 # OS metadata
 .DS_Store

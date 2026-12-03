@@ -1,6 +1,6 @@
 import type {
   QuestionMode,
-  SynthProfile,
+  SftProfile,
   ToolDefinition,
   ToolStep,
   TrainingMessage,
@@ -236,7 +236,7 @@ export function resolveExportToolName(
 export function buildSampleToolDefinitions(options: {
   steps: readonly ToolStep[];
   searchVariant?: WebSearchToolVariant;
-  profile?: SynthProfile | string | null;
+  profile?: SftProfile | string | null;
   questionMode?: QuestionMode | string | null;
   alwaysIncludeSearch?: boolean;
 }): ToolDefinition[] {

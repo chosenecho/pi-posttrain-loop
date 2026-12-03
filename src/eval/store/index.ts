@@ -3,13 +3,12 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { nowIso } from "../../shared/utils.js";
 import { EvaluationSpecError, readEvaluationSpec, type ResolvedEvaluationSpec } from "../evaluation-spec.js";
-import { TaskSession, ensureRunOwnerColumn } from "../../shared/task-store.js";
+import { TaskSession } from "../../shared/task-store.js";
 import { EvalProbeRepo } from "./probe-repo.js";
 import { EvalBatchRepo, type BatchKind, type BatchRecord, type BeginBatchInput, type SaveBatchResultInput } from "./batch-repo.js";
 import { EvalBuildPlanRepo } from "./build-plan-repo.js";
-import { ensureProbeBuildSchema } from "./build-plan-schema.js";
 import type { BuildPlanFilter, ProbeBuildCheckpoint, ProbeBuildDraft, ProbeBuildSlotStatus, ProbeBuildSpec } from "./types.js";
-import { ensureEvalSchemaV3 } from "./schema-sql.js";
+import { ensureEvalSchema } from "./schema-sql.js";
 import { EvalSourceRepo } from "./source-repo.js";
 import { EvalSuiteAndRunRepo } from "./suite-eval-repo.js";
 import {
@@ -64,13 +63,10 @@ export class EvalStore {
         this.task = new TaskSession(this.db, "eval");
         this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         this.task.mutate(() => {
-          ensureEvalSchemaV3(this.db, false);
-          ensureProbeBuildSchema(this.db);
-          ensureRunOwnerColumn(this.db, "probe_runs");
-          ensureRunOwnerColumn(this.db, "eval_runs");
+          ensureEvalSchema(this.db, false);
         });
       } else {
-        ensureEvalSchemaV3(this.db, true);
+        ensureEvalSchema(this.db, true);
       }
     } catch (error) {
       try { this.task?.release(); } finally { this.db.close(); }
@@ -206,14 +202,6 @@ export class EvalStore {
     return this.sources.listSourceMaterials(filter);
   }
 
-  listUnbuiltSourceMaterials(filter: { videoKeys?: string[]; limit?: number } = {}): SourceMaterialRecord[] {
-    return this.sources.listUnbuiltSourceMaterials(filter);
-  }
-
-  listEvalVideoKeys(): Set<string> {
-    return this.sources.listEvalVideoKeys();
-  }
-
   createRun(input: {
     kind: ProbeRunKind;
     config: Record<string, unknown>;
@@ -260,7 +248,6 @@ export class EvalStore {
   listBuildPlans(filter: BuildPlanFilter = {}) { return this.buildPlans.listBuildPlans(filter); }
   getBuildPlan(id: number) { return this.buildPlans.getBuildPlan(id); }
   listBuildSlots(planId: number) { return this.buildPlans.listBuildSlots(planId); }
-  listBuildExecutions(executionRunId: number) { return this.buildPlans.listBuildExecutions(executionRunId); }
   getAgentCall(callId: number) { return this.sources.getAgentCall(callId); }
 
   materializeBuildSlots(planId: number, executionRunId: number): number {
@@ -365,10 +352,6 @@ export class EvalStore {
     return this.transaction(() => this.probesRepo.setProbeStatus(probeId, status, rejectReason));
   }
 
-  setProbeDifficulty(probeId: number, difficulty: DifficultyLevel): void {
-    return this.transaction(() => this.probesRepo.setProbeDifficulty(probeId, difficulty));
-  }
-
   getProbe(probeId: number): ProbeRecord | undefined {
     return this.probesRepo.getProbe(probeId);
   }
@@ -403,45 +386,21 @@ export class EvalStore {
     return this.probesRepo.listProbeTurns(probeId);
   }
 
-  saveCalibration(input: {
-    probeId: number;
-    turnNo: number;
-    bareModel: string;
-    graderModel: string;
-    bareAnswer: string;
-    behaviorOk: boolean;
-    score: number;
-    detail: Record<string, unknown>;
-    bareCallId?: number | null;
-    graderCallId?: number | null;
-  }): number {
-    return this.transaction(() => this.probesRepo.saveCalibration(input));
-  }
-
   listCalibrationsForProbe(
     probeId: number,
     filter?: { bareModel?: string; graderModel?: string },
   ): ProbeCalibrationRecord[] {
     const state = this.getBatchState("calibration", probeId);
-    if (state.published) {
-      return this.projectPublishedCalibrations(state.published).filter(row =>
-        (filter?.bareModel === undefined || row.bareModel === filter.bareModel)
-        && (filter?.graderModel === undefined || row.graderModel === filter.graderModel));
-    }
-    return state.provenance === "legacy_unverified"
-      ? this.probesRepo.listCalibrationsForProbe(probeId, filter) : [];
+    if (!state.published) return [];
+    return this.projectPublishedCalibrations(state.published).filter(row =>
+      (filter?.bareModel === undefined || row.bareModel === filter.bareModel)
+      && (filter?.graderModel === undefined || row.graderModel === filter.graderModel));
   }
 
   listCompleteCalibrationsForProbe(probeId: number, expectedTurns: number): ProbeCalibrationRecord[] {
     const state = this.getBatchState("calibration", probeId);
-    if (state.pending) return [];
-    const published = state.published;
-    if (published) {
-      if (published.targetIds.length !== expectedTurns) return [];
-      return this.projectPublishedCalibrations(published);
-    }
-    return state.provenance === "legacy_unverified"
-      ? this.probesRepo.listCompleteCalibrationsForProbe(probeId, expectedTurns) : [];
+    if (state.pending || !state.published || state.published.targetIds.length !== expectedTurns) return [];
+    return this.projectPublishedCalibrations(state.published);
   }
 
   private projectPublishedCalibrations(published: BatchRecord): ProbeCalibrationRecord[] {
@@ -530,10 +489,6 @@ export class EvalStore {
     return this.suitesRepo.getEvalRun(evalRunId);
   }
 
-  getLatestEvalRun(filter?: { suiteName?: string; candidate?: string }): EvalRunRecord | undefined {
-    return this.suitesRepo.getLatestEvalRun(filter);
-  }
-
   listEvalRuns(filter?: {
     suiteNames?: string[];
     candidates?: string[];
@@ -563,50 +518,26 @@ export class EvalStore {
     return this.suitesRepo.listEvalPredictions(evalRunId);
   }
 
-  saveEvalScore(input: {
-    predictionId: number;
-    graderModel: string;
-    behaviorOk: boolean;
-    stance: 0 | 1 | 2;
-    keyPointCoverage: number;
-    forbiddenHits: number;
-    hallucinationHits: number;
-    failureSignalHits: number;
-    style: 0 | 1 | 2;
-    score: number;
-    detail: Record<string, unknown>;
-    callId?: number | null;
-  }): number {
-    return this.transaction(() => {
-      const prediction = this.db.prepare("SELECT eval_run_id, suite_item_id FROM eval_predictions WHERE id = ?").get(input.predictionId) as { eval_run_id: number; suite_item_id: number } | undefined;
-      const spec = this.assertWritableEvaluation(prediction?.eval_run_id ?? -1);
-      if (!prediction || !spec.itemIds.includes(prediction.suite_item_id)) throw new EvaluationSpecError("evaluation_spec_invalid", "评分条目未包含在固定评测规格中");
-      return this.suitesRepo.saveEvalScore(input);
-    });
-  }
-
   listEvalScores(evalRunId: number): EvalScoreRecord[] {
     const state = this.getBatchState("grading", evalRunId);
     const published = state.published;
-    if (published) {
-      return this.listBatchResults(published.id).filter(row => row.stage === "score").map(row => ({
-        id: published.id * 1000000 + row.targetId,
-        predictionId: row.targetId,
-        graderModel: String(row.data.graderModel ?? published.spec.graderModelId ?? ""),
-        behaviorOk: row.data.behaviorOk === true,
-        stance: Number(row.data.stance) as 0 | 1 | 2,
-        keyPointCoverage: Number(row.data.keyPointCoverage),
-        forbiddenHits: Number(row.data.forbiddenHits),
-        hallucinationHits: Number(row.data.hallucinationHits),
-        failureSignalHits: Number(row.data.failureSignalHits),
-        style: Number(row.data.style) as 0 | 1 | 2,
-        score: Number(row.data.score),
-        detail: (row.data.detail ?? {}) as Record<string, unknown>,
-        callId: row.callId,
-        createdAt: published.completedAt!,
-      }));
-    }
-    return state.provenance === "legacy_unverified" ? this.suitesRepo.listEvalScores(evalRunId) : [];
+    if (!published) return [];
+    return this.listBatchResults(published.id).filter(row => row.stage === "score").map(row => ({
+      id: published.id * 1000000 + row.targetId,
+      predictionId: row.targetId,
+      graderModel: String(row.data.graderModel ?? published.spec.graderModelId ?? ""),
+      behaviorOk: row.data.behaviorOk === true,
+      stance: Number(row.data.stance) as 0 | 1 | 2,
+      keyPointCoverage: Number(row.data.keyPointCoverage),
+      forbiddenHits: Number(row.data.forbiddenHits),
+      hallucinationHits: Number(row.data.hallucinationHits),
+      failureSignalHits: Number(row.data.failureSignalHits),
+      style: Number(row.data.style) as 0 | 1 | 2,
+      score: Number(row.data.score),
+      detail: (row.data.detail ?? {}) as Record<string, unknown>,
+      callId: row.callId,
+      createdAt: published.completedAt!,
+    }));
   }
 
   getSummary(): EvalStoreSummary {

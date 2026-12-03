@@ -71,25 +71,6 @@ function mapPredictionRow(row: Record<string, unknown>): EvalPredictionRecord {
   };
 }
 
-function mapScoreRow(row: Record<string, unknown>): EvalScoreRecord {
-  return {
-    id: Number(row.id),
-    predictionId: Number(row.prediction_id),
-    graderModel: String(row.grader_model),
-    behaviorOk: Number(row.behavior_ok) === 1,
-    stance: Number(row.stance) as 0 | 1 | 2,
-    keyPointCoverage: Number(row.key_point_coverage),
-    forbiddenHits: Number(row.forbidden_hits),
-    hallucinationHits: Number(row.hallucination_hits),
-    failureSignalHits: Number(row.failure_signal_hits),
-    style: Number(row.style) as 0 | 1 | 2,
-    score: Number(row.score),
-    detail: parseJsonObject(String(row.detail_json)),
-    callId: row.call_id === null ? null : Number(row.call_id),
-    createdAt: String(row.created_at),
-  };
-}
-
 export class EvalSuiteAndRunRepo {
   constructor(private readonly db: DatabaseSync) {}
 
@@ -200,24 +181,6 @@ export class EvalSuiteAndRunRepo {
     return row ? mapEvalRunRow(row) : undefined;
   }
 
-  getLatestEvalRun(filter: { suiteName?: string; candidate?: string } = {}): EvalRunRecord | undefined {
-    const clauses: string[] = [];
-    const params: string[] = [];
-    if (filter.suiteName) {
-      clauses.push("s.name = ?");
-      params.push(filter.suiteName);
-    }
-    if (filter.candidate) {
-      clauses.push("r.candidate = ?");
-      params.push(filter.candidate);
-    }
-    let sql = `SELECT r.*, s.name AS suite_name FROM eval_runs r JOIN suite_versions s ON s.id = r.suite_id`;
-    if (clauses.length > 0) sql += ` WHERE ${clauses.join(" AND ")}`;
-    sql += " ORDER BY r.id DESC LIMIT 1";
-    const row = this.db.prepare(sql).get(...params) as Record<string, unknown> | undefined;
-    return row ? mapEvalRunRow(row) : undefined;
-  }
-
   listEvalRuns(filter: {
     suiteNames?: string[];
     candidates?: string[];
@@ -288,70 +251,5 @@ export class EvalSuiteAndRunRepo {
       .prepare("SELECT * FROM eval_predictions WHERE eval_run_id = ? ORDER BY suite_item_id ASC, turn_no ASC")
       .all(evalRunId) as Array<Record<string, unknown>>;
     return rows.map(mapPredictionRow);
-  }
-
-  saveEvalScore(input: {
-    predictionId: number;
-    graderModel: string;
-    behaviorOk: boolean;
-    stance: 0 | 1 | 2;
-    keyPointCoverage: number;
-    forbiddenHits: number;
-    hallucinationHits: number;
-    failureSignalHits: number;
-    style: 0 | 1 | 2;
-    score: number;
-    detail: Record<string, unknown>;
-    callId?: number | null;
-  }): number {
-    const res = this.db
-      .prepare(
-        `INSERT INTO eval_scores
-         (prediction_id, grader_model, behavior_ok, stance, key_point_coverage,
-          forbidden_hits, hallucination_hits, failure_signal_hits, style, score, detail_json, call_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(prediction_id) DO UPDATE SET
-           grader_model = excluded.grader_model,
-           behavior_ok = excluded.behavior_ok,
-           stance = excluded.stance,
-           key_point_coverage = excluded.key_point_coverage,
-           forbidden_hits = excluded.forbidden_hits,
-           hallucination_hits = excluded.hallucination_hits,
-           failure_signal_hits = excluded.failure_signal_hits,
-           style = excluded.style,
-           score = excluded.score,
-           detail_json = excluded.detail_json,
-           call_id = excluded.call_id,
-           created_at = excluded.created_at`,
-      )
-      .run(
-        input.predictionId,
-        input.graderModel,
-        input.behaviorOk ? 1 : 0,
-        input.stance,
-        input.keyPointCoverage,
-        input.forbiddenHits,
-        input.hallucinationHits,
-        input.failureSignalHits,
-        input.style,
-        input.score,
-        JSON.stringify(input.detail),
-        input.callId ?? null,
-        nowIso(),
-      );
-    return Number(res.lastInsertRowid);
-  }
-
-  listEvalScores(evalRunId: number): EvalScoreRecord[] {
-    const rows = this.db
-      .prepare(
-        `SELECT sc.*
-         FROM eval_scores sc
-         JOIN eval_predictions p ON p.id = sc.prediction_id
-         WHERE p.eval_run_id = ?
-         ORDER BY p.suite_item_id ASC, p.turn_no ASC`,
-      )
-      .all(evalRunId) as Array<Record<string, unknown>>;
-    return rows.map(mapScoreRow);
   }
 }

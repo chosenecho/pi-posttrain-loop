@@ -17,12 +17,10 @@ function mapSourceRow(row: Record<string, unknown>): SourceMaterialRecord {
     id: Number(row.id),
     videoId: String(row.video_id),
     videoKey: String(row.video_key),
-    mainMaterialId: row.main_material_id === null ? null : Number(row.main_material_id),
     partCount: Number(row.part_count),
     content: String(row.content),
     contentSha256: String(row.content_sha256),
     sourcePath: row.source_path === null ? null : String(row.source_path),
-    splitSnapshot: String(row.split_snapshot),
     importedAt: String(row.imported_at),
   };
 }
@@ -48,10 +46,6 @@ export class EvalSourceRepo {
     const videoId = nonEmpty(input.videoId, "videoId");
     const videoKey = input.videoKey ? nonEmpty(input.videoKey, "videoKey") : extractVideoKey(videoId);
     const content = nonEmpty(input.content, "content");
-    const splitSnapshot = input.splitSnapshot ?? "test";
-    if (splitSnapshot !== "test") {
-      throw new Error(`评测库 source_materials 仅允许导入 split='test'，收到：${splitSnapshot}`);
-    }
     const contentSha256 = sha256Hex(content);
     const existing = this.db
       .prepare("SELECT * FROM source_materials WHERE video_id = ? AND content_sha256 = ?")
@@ -62,13 +56,12 @@ export class EvalSourceRepo {
     const result = this.db
       .prepare(
         `INSERT INTO source_materials
-         (video_id, video_key, main_material_id, part_count, content, content_sha256, source_path, split_snapshot, imported_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'test', ?)`,
+         (video_id, video_key, part_count, content, content_sha256, source_path, imported_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         videoId,
         videoKey,
-        input.mainMaterialId ?? null,
         input.partCount ?? 1,
         content,
         contentSha256,
@@ -105,39 +98,6 @@ export class EvalSourceRepo {
     }
     const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
     return rows.map(mapSourceRow);
-  }
-
-  /** Latest generation decides pending work; legacy probes alone never prove batch completeness. */
-  listUnbuiltSourceMaterials(filter: { videoKeys?: string[]; limit?: number } = {}): SourceMaterialRecord[] {
-    const clauses: string[] = [
-      `NOT EXISTS (SELECT 1 FROM probe_build_plans p WHERE p.source_material_id = s.id
-       AND p.generation = (SELECT max(n.generation) FROM probe_build_plans n WHERE n.source_material_id = s.id)
-       AND p.plan_complete = 1 AND p.status IN ('done', 'skipped'))`,
-    ];
-    const params: Array<string | number> = [];
-    if (filter.videoKeys && filter.videoKeys.length > 0) {
-      const normalized = [...new Set(filter.videoKeys.map((k) => extractVideoKey(k)))];
-      clauses.push(`s.video_key IN (${normalized.map(() => "?").join(", ")})`);
-      params.push(...normalized);
-    }
-    let sql = `SELECT s.* FROM source_materials s WHERE ${clauses.join(" AND ")} ORDER BY s.id ASC`;
-    if (filter.limit !== undefined) {
-      sql += " LIMIT ?";
-      params.push(filter.limit);
-    }
-    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
-    return rows.map(mapSourceRow);
-  }
-
-  listEvalVideoKeys(): Set<string> {
-    const keys = new Set<string>();
-    for (const row of this.db.prepare("SELECT DISTINCT video_key FROM source_materials").all() as Array<{ video_key: string }>) {
-      keys.add(row.video_key);
-    }
-    for (const row of this.db.prepare("SELECT DISTINCT video_key FROM suite_items").all() as Array<{ video_key: string }>) {
-      keys.add(row.video_key);
-    }
-    return keys;
   }
 
   createRun(input: {

@@ -81,18 +81,3 @@ export async function publishOutputFiles(options: {
     }));
   }
 }
-
-/** Verify all publication members before treating a manifest as a committed set. */
-export async function verifyOutputPublication(publication: OutputPublication): Promise<boolean> {
-  if (publication.version !== 1 || publication.files.length === 0) return false;
-  for (const file of publication.files) {
-    try {
-      const content = await readFile(file.path);
-      if (content.byteLength !== file.bytes || digest(content) !== file.sha256) return false;
-    } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
-      throw error;
-    }
-  }
-  return true;
-}

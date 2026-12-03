@@ -1,53 +1,33 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { errorMessage } from "../shared/schema.js";
-import { COT_BACKFILL_PRESETS, COT_EXPORT_PRESETS } from "../reasoning/presets.js";
-import { SYNTH_EXPORT_PRESETS, SYNTH_RUN_PRESETS } from "../synth/presets.js";
 import { runCotCli } from "./cot.js";
 import { runEvalCli } from "./eval.js";
-import { runSynthCli } from "./synth.js";
-import { runStemCli } from "./stem.js";
+import { runSftCli } from "./sft.js";
+import { runStatusCli } from "./status.js";
 
-const ROOT_HELP = `pi-posttrain-loop 统一命令行入口（npm run dm -- <命令组> <子命令> [选项]）
+const ROOT_HELP = `pi-posttrain-loop 命令行入口（<流程> <语料集> <动作>）
 
-命令组：
-  synth      问答与多轮对话合成（status | run | suite | questions | judge | export | demo）
-  stem       理工科教材现实答疑合成（status | run | export）
-  cot        脱稿思考链（CoT）逆向补写与导出（status | backfill | review | export）
-  eval       独立评测库与盲测流水线（make | evaluate | report | compare | inspect | suites）
-  demo       快捷入口：等价于 synth demo（30 秒离线演示，零 API Key）
-  presets    列出全部内置预设名及参数说明
+3 条独立流程（语料集：weimingzi | textbook）：
+  npm run sft -- <weimingzi|textbook> <动作>     SFT 数据制作
+  npm run cot -- <weimingzi|textbook> <动作>     CoT 脱稿思考链制作
+  npm run eval -- <weimingzi|textbook> <动作>    Eval 造卷、盲测与对比
 
-快速上手：
-  npm run dm -- demo
-  npm run dm -- presets
-  npm run dm -- synth status
-  npm run dm -- synth run --preset train-standard --limit 20
-  npm run dm -- synth export --preset train-val --out output/train.jsonl --val-out output/val.jsonl
-  npm run dm -- cot backfill --preset pilot --review-md output/cot-pilot.md
-  npm run dm -- eval make --suite eval-v1
-  npm run dm -- eval evaluate --suite eval-v1 --candidate sft-v2 --out output/eval/sft-v2.md
+全局只读总览：
+  npm run status                                 一键查看全部语料与 SQLite 进度
 
-使用 npm run dm -- <命令组> --help 查看各域详细用法。
+常用示例：
+  npm run sft -- weimingzi questions --profile medium --limit 10
+  npm run sft -- weimingzi dialogue --profile medium --only-unjudged
+  npm run sft -- weimingzi export --out output/train.jsonl
+  npm run sft -- textbook run --limit 10
+  npm run cot -- weimingzi pilot
+  npm run cot -- weimingzi export
+  npm run eval -- weimingzi build --limit 10
+  npm run eval -- weimingzi evaluate --suite eval-v1 --candidate sft-v1 --out output/eval/sft-v1.md
+
+使用 npm run <sft|cot|eval> -- --help 查看各流程详细动作。
 `;
-
-function formatPresetsSummary(): string {
-  const sections: Array<[string, Record<string, { name: string; description: string }>]> = [
-    ["synth run --preset", SYNTH_RUN_PRESETS],
-    ["synth export --preset", SYNTH_EXPORT_PRESETS],
-    ["cot backfill --preset", COT_BACKFILL_PRESETS],
-    ["cot export --preset", COT_EXPORT_PRESETS],
-  ];
-  const lines = ["内置预设清单（任何显式 CLI 参数均可覆盖预设字段）：", ""];
-  for (const [header, presets] of sections) {
-    lines.push(`[${header}]`);
-    for (const p of Object.values(presets)) {
-      lines.push(`  ${p.name.padEnd(18)} ${p.description}`);
-    }
-    lines.push("");
-  }
-  return lines.join("\n").trimEnd();
-}
 
 export async function runCli(args: string[]): Promise<void> {
   if (args.length === 0 || args[0] === "-h" || args[0] === "--help") {
@@ -55,15 +35,15 @@ export async function runCli(args: string[]): Promise<void> {
     return;
   }
 
-  const group = args[0]!;
+  const group = args[0]!.toLowerCase();
   const rest = args.slice(1);
 
-  if (group === "synth") {
-    await runSynthCli(rest);
+  if (group === "status") {
+    await runStatusCli(rest);
     return;
   }
-  if (group === "stem") {
-    await runStemCli(rest);
+  if (group === "sft") {
+    await runSftCli(rest);
     return;
   }
   if (group === "cot") {
@@ -74,16 +54,8 @@ export async function runCli(args: string[]): Promise<void> {
     await runEvalCli(rest);
     return;
   }
-  if (group === "demo") {
-    await runSynthCli(["demo", ...rest]);
-    return;
-  }
-  if (group === "presets") {
-    console.log(formatPresetsSummary());
-    return;
-  }
 
-  throw new Error(`未知命令组：${group}（可选：synth、stem、cot、eval、demo、presets；使用 --help 查看说明）`);
+  throw new Error(`未知流程：${args[0]}（可选：sft、cot、eval、status；使用 --help 查看说明）`);
 }
 
 const isEntrypoint = process.argv[1] !== undefined

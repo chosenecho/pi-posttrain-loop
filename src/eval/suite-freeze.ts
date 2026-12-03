@@ -1,12 +1,8 @@
-import { assertDistinctDatabaseFiles } from "../shared/database-path.js";
-import { combineSignals, throwIfAborted } from "../shared/cancellation.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { combineSignals, throwIfAborted } from "../shared/cancellation.js";
 import { nonEmpty } from "../shared/schema.js";
-import { extractVideoKey, nowIso, sha256Hex } from "../shared/utils.js";
-import { DataMakerStore } from "../synth/store/index.js";
-import { charNgramJaccard, DUPLICATE_NGRAM_THRESHOLD } from "./probe-schema.js";
-import { verifySourceSplits } from "./source-import.js";
+import { nowIso, sha256Hex } from "../shared/utils.js";
 import {
   EvalStore,
   type DifficultyLevel,
@@ -17,24 +13,6 @@ import {
 } from "./store/index.js";
 
 export const DEFAULT_MAX_EASY_RATIO = 0.2;
-
-export interface TrainOverlapNeighbor {
-  probeId: number;
-  itemKey: string;
-  probeQuestion: string;
-  trainQuestion: string;
-  similarity: number;
-}
-
-export interface TrainOverlapScanReport {
-  mainDbPath: string;
-  trainQuestionCount: number;
-  scannedProbes: number;
-  threshold: number;
-  maxSimilarity: number;
-  aboveThresholdCount: number;
-  topNeighbors: TrainOverlapNeighbor[];
-}
 
 export interface FreezeSuiteOptions {
   evalStore: EvalStore;
@@ -47,9 +25,6 @@ export interface FreezeSuiteOptions {
   maxEasyRatio?: number;
   allowUncalibrated?: boolean;
   allowActiveRuns?: boolean;
-  mainDbPath?: string;
-  trainSimThreshold?: number;
-  failOnTrainSim?: number;
   exportPath?: string;
   manifestOutPath?: string;
 }
@@ -71,76 +46,9 @@ export interface FreezeSuiteReport {
   easyRatio: number;
   maxEasyRatio: number;
   excludedEasyProbeIds: number[];
-  trainOverlapScan: TrainOverlapScanReport | null;
   exportPath?: string;
   manifestOutPath?: string;
 }
-
-type MainQuestionSnapshot = ReturnType<DataMakerStore["readCorpusQuestionSnapshot"]>;
-function readMainQuestionSnapshot(path: string): MainQuestionSnapshot {
-  const mainStore = new DataMakerStore(path, { readOnly: true });
-  try { return mainStore.readCorpusQuestionSnapshot(); } finally { mainStore.close(); }
-}
-
-function scanTrainQuestionSimilarity(
-  mainDbPath: string,
-  probes: readonly ProbeRecord[],
-  threshold: number,
-  snapshot: MainQuestionSnapshot,
-): TrainOverlapScanReport {
-  const splitByKey = new Map<string, string>();
-  for (const row of snapshot.splits) {
-    splitByKey.set(row.video_key, row.split);
-  }
-
-  const trainQuestions: string[] = [];
-  for (const row of snapshot.questions) {
-    if (splitByKey.get(extractVideoKey(row.video_id)) === "train") {
-      trainQuestions.push(row.question);
-    }
-  }
-
-  const neighbors: TrainOverlapNeighbor[] = [];
-  let maxSimilarity = 0;
-  let aboveThresholdCount = 0;
-
-  for (const probe of probes) {
-    let bestSim = 0;
-    let bestTrainQ = "";
-    for (const tq of trainQuestions) {
-      const sim = charNgramJaccard(probe.question, tq, 2);
-      if (sim > bestSim) {
-        bestSim = sim;
-        bestTrainQ = tq;
-      }
-    }
-    const rounded = Number(bestSim.toFixed(4));
-    if (rounded > maxSimilarity) maxSimilarity = rounded;
-    if (rounded >= threshold) aboveThresholdCount++;
-    if (bestTrainQ) {
-      neighbors.push({
-        probeId: probe.id,
-        itemKey: `probe:${probe.id}`,
-        probeQuestion: probe.question,
-        trainQuestion: bestTrainQ,
-        similarity: rounded,
-      });
-    }
-  }
-
-  neighbors.sort((a, b) => b.similarity - a.similarity || a.probeId - b.probeId);
-
-  return {
-    mainDbPath,
-    trainQuestionCount: trainQuestions.length,
-    scannedProbes: probes.length,
-    threshold,
-    maxSimilarity,
-    aboveThresholdCount,
-    topNeighbors: neighbors.slice(0, 10),
-  };
-}
-
 
 function selectWithEasyCap(
   evalStore: EvalStore,
@@ -189,25 +97,23 @@ function selectWithEasyCap(
 }
 
 /**
- * Freezes accepted calibrated probes into an immutable suite in `eval.sqlite`,
- * enforcing active-run guards, easy-ratio caps, main-DB split verification,
- * train-set 2-gram similarity auditing, and deterministic JSONL hashing.
+ * Freezes accepted calibrated probes into an immutable suite in `weimingzi-eval.sqlite`,
+ * enforcing active-run guards, easy-ratio caps, source sha256 integrity, and deterministic JSONL hashing.
  */
 export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<FreezeSuiteReport> {
   const { evalStore } = options;
-  if (options.mainDbPath !== undefined) assertDistinctDatabaseFiles(options.mainDbPath, evalStore.path);
   const suiteName = nonEmpty(options.name, "--suite");
   const maxEasyRatio = options.maxEasyRatio ?? DEFAULT_MAX_EASY_RATIO;
   if (!Number.isFinite(maxEasyRatio) || maxEasyRatio < 0 || maxEasyRatio > 1) {
     throw new Error("--max-easy-ratio 必须在 [0, 1] 范围内");
   }
-  const trainSimThreshold = options.trainSimThreshold ?? DUPLICATE_NGRAM_THRESHOLD;
   const signal = combineSignals(evalStore.signal, options.signal);
   throwIfAborted(signal);
-  if (options.runId !== undefined && options.executionRunId !== undefined) throw new Error("runId 与 executionRunId 只能指定一个");
+  if (options.runId !== undefined && options.executionRunId !== undefined) {
+    throw new Error("runId 与 executionRunId 只能指定一个");
+  }
 
   const frozen = evalStore.transaction(() => {
-
     if (!options.allowActiveRuns) {
       const activeRuns = evalStore.listActiveRuns(["probe_build", "calibrate"]);
       if (activeRuns.length > 0) {
@@ -218,12 +124,24 @@ export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<Free
       }
     }
 
-    const plans = evalStore.listBuildPlans(options.executionRunId !== undefined ? { executionRunId: options.executionRunId } : options.runId !== undefined ? { originRunId: options.runId } : {});
-    const checkedPlans = options.executionRunId !== undefined || options.runId !== undefined ? plans : evalStore.listBuildPlans({ latestOnly: true });
+    const plans = evalStore.listBuildPlans(
+      options.executionRunId !== undefined
+        ? { executionRunId: options.executionRunId }
+        : options.runId !== undefined
+          ? { originRunId: options.runId }
+          : {},
+    );
+    const checkedPlans =
+      options.executionRunId !== undefined || options.runId !== undefined
+        ? plans
+        : evalStore.listBuildPlans({ latestOnly: true });
     const omittedPlans = checkedPlans.filter((plan) => !plan.planComplete || !["done", "skipped"].includes(plan.status));
     if (omittedPlans.length && !options.allowPartialBuild) {
-      throw new Error(`build_partial: 未完成造题计划 ${omittedPlans.map((plan) => `#${plan.id}(${plan.errorCode ?? plan.status})`).join(", ")}`);
+      throw new Error(
+        `build_partial: 未完成造题计划 ${omittedPlans.map((plan) => `#${plan.id}(${plan.errorCode ?? plan.status})`).join(", ")}`,
+      );
     }
+
     const accepted = evalStore.listProbes({
       runId: options.runId,
       executionRunId: options.executionRunId,
@@ -237,11 +155,15 @@ export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<Free
     const calibrationBatches: Array<{ probeId: number; batchId: number; specHash: string }> = [];
     for (const probe of accepted) {
       const state = evalStore.getBatchState("calibration", probe.id);
-      if (state.pending) throw new Error(`calibration_incomplete: probe #${probe.id} 存在待完成批次 #${state.pending.id}`);
+      if (state.pending) {
+        throw new Error(`calibration_incomplete: probe #${probe.id} 存在待完成批次 #${state.pending.id}`);
+      }
       if (probe.difficulty !== null && (!state.published || state.provenance !== "verified")) {
         throw new Error(`calibration_incomplete: probe #${probe.id} 历史标定来源未验证，请完成新标定`);
       }
-      if (state.published) calibrationBatches.push({ probeId: probe.id, batchId: state.published.id, specHash: state.published.specHash });
+      if (state.published) {
+        calibrationBatches.push({ probeId: probe.id, batchId: state.published.id, specHash: state.published.specHash });
+      }
     }
 
     if (!options.allowUncalibrated) {
@@ -297,6 +219,12 @@ export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<Free
         if (!source) {
           throw new Error(`probe #${probe.id} 缺少来源材料 source_material_id=${probe.sourceMaterialId}`);
         }
+        const actualSha = sha256Hex(source.content);
+        if (actualSha !== source.contentSha256) {
+          throw new Error(
+            `材料快照校验失败：${source.videoId} 内容 sha256 不一致（预期 ${source.contentSha256.slice(0, 12)}，实际 ${actualSha.slice(0, 12)}）`,
+          );
+        }
         sourceCache.set(probe.sourceMaterialId, source);
       }
       if (!seenSourceIds.has(source.id)) {
@@ -327,12 +255,20 @@ export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<Free
 
       const itemKey = `probe:${probe.id}`;
       videoKeys.add(source.videoKey);
-      byVideo[source.videoKey] = (byVideo[source.videoKey] ?? 0) + 1;
       runIdSet.add(probe.runId);
       byType[probe.probeType] = (byType[probe.probeType] ?? 0) + 1;
       const diffKey = probe.difficulty ?? "uncalibrated";
       byDifficulty[diffKey] = (byDifficulty[diffKey] ?? 0) + 1;
+      byVideo[source.videoKey] = (byVideo[source.videoKey] ?? 0) + 1;
 
+      suiteItems.push({
+        itemKey,
+        videoKey: source.videoKey,
+        probeType: probe.probeType,
+        difficulty: probe.difficulty,
+        messages,
+        rubrics,
+      });
       exportedLines.push({
         itemKey,
         videoKey: source.videoKey,
@@ -342,28 +278,6 @@ export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<Free
         messages,
         rubrics,
       });
-      suiteItems.push({
-        itemKey,
-        videoKey: source.videoKey,
-        probeType: probe.probeType,
-        difficulty: probe.difficulty,
-        messages,
-        rubrics,
-      });
-    }
-
-    let trainOverlapScan: TrainOverlapScanReport | null = null;
-    if (options.mainDbPath) {
-      const mainSnapshot = readMainQuestionSnapshot(options.mainDbPath);
-      verifySourceSplits(options.mainDbPath, usedSources, mainSnapshot.splits);
-      trainOverlapScan = scanTrainQuestionSimilarity(options.mainDbPath, selected, trainSimThreshold, mainSnapshot);
-      if (options.failOnTrainSim !== undefined && trainOverlapScan.maxSimilarity >= options.failOnTrainSim) {
-        const worst = trainOverlapScan.topNeighbors[0];
-        throw new Error(
-          `冻结拦截：考题与训练集问法最大相似度 ${trainOverlapScan.maxSimilarity} >= 阈值 ${options.failOnTrainSim}` +
-            (worst ? `（${worst.itemKey} vs 训练集「${worst.trainQuestion.slice(0, 40)}」）` : ""),
-        );
-      }
     }
 
     const jsonl = exportedLines.map((line) => JSON.stringify(line)).join("\n") + "\n";
@@ -379,9 +293,18 @@ export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<Free
     }
 
     const selectedIds = new Set(selected.map((probe) => probe.id));
-    const buildPlanIds = plans.filter((plan) => evalStore.listBuildSlots(plan.id).some((slot) => slot.probeId !== null && selectedIds.has(slot.probeId))).map((plan) => plan.id).sort((a, b) => a - b);
+    const buildPlanIds = plans
+      .filter((plan) => evalStore.listBuildSlots(plan.id).some((slot) => slot.probeId !== null && selectedIds.has(slot.probeId)))
+      .map((plan) => plan.id)
+      .sort((a, b) => a - b);
     const executionRunIds = options.executionRunId === undefined ? [] : [options.executionRunId];
-    const buildOmissions = omittedPlans.map((plan) => ({ planId: plan.id, reason: plan.errorCode ?? plan.status, planComplete: plan.planComplete, pendingSlots: evalStore.listBuildSlots(plan.id).filter((slot) => !["accepted", "rejected", "dropped"].includes(slot.status)).length }));
+    const buildOmissions = omittedPlans.map((plan) => ({
+      planId: plan.id,
+      reason: plan.errorCode ?? plan.status,
+      planComplete: plan.planComplete,
+      pendingSlots: evalStore.listBuildSlots(plan.id).filter((slot) => !["accepted", "rejected", "dropped"].includes(slot.status)).length,
+    }));
+
     const manifest: Record<string, unknown> = {
       suiteName,
       runIds: sortedRunIds,
@@ -404,7 +327,6 @@ export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<Free
       maxEasyRatio,
       excludedEasyProbeIds,
       sourceSha256s,
-      trainOverlapScan,
       sha256,
       frozenAt: nowIso(),
     };
@@ -417,28 +339,32 @@ export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<Free
       items: suiteItems,
     });
 
-    return { suite, jsonl, report: {
-      created,
-      suiteName: suite.name,
-      itemCount: suite.itemCount,
-      turnCount,
-      videoCount: sortedVideoKeys.length,
-      sha256: suite.sha256,
-      byType,
-      byDifficulty,
-      byBehavior,
-      byVideo,
-      runIds: sortedRunIds,
-      executionRunIds,
-      buildPlanIds,
-      easyRatio,
-      maxEasyRatio,
-      excludedEasyProbeIds,
-      trainOverlapScan,
-      ...(options.exportPath ? { exportPath: options.exportPath } : {}),
-      ...(options.manifestOutPath ? { manifestOutPath: options.manifestOutPath } : {}),
-    } };
+    return {
+      suite,
+      jsonl,
+      report: {
+        created,
+        suiteName: suite.name,
+        itemCount: suite.itemCount,
+        turnCount,
+        videoCount: sortedVideoKeys.length,
+        sha256: suite.sha256,
+        byType,
+        byDifficulty,
+        byBehavior,
+        byVideo,
+        runIds: sortedRunIds,
+        executionRunIds,
+        buildPlanIds,
+        easyRatio,
+        maxEasyRatio,
+        excludedEasyProbeIds,
+        ...(options.exportPath ? { exportPath: options.exportPath } : {}),
+        ...(options.manifestOutPath ? { manifestOutPath: options.manifestOutPath } : {}),
+      },
+    };
   });
+
   const { suite, jsonl } = frozen;
   if (options.exportPath) {
     await mkdir(dirname(options.exportPath), { recursive: true });
