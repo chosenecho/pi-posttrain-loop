@@ -137,14 +137,14 @@ test("atomic SFT CLI runs questions -> dialogue -> export over pre-ingested DB m
 
   const lines = (await readFile(exportPath, "utf8")).trimEnd().split("\n");
   assert.equal(lines.length, 1);
-  assert.deepEqual(JSON.parse(lines[0]!), {
-    messages: [
-      { role: "user", content: "上下集核心观点是什么？" },
-      { role: "assistant", content: "上集提出核心观点，下集展开补充。" },
-      { role: "user", content: "下集和上集的衔接点在哪里？" },
-      { role: "assistant", content: "下集补充了上集的边界条件。" },
-    ],
-  });
+  const exportedSample = JSON.parse(lines[0]!) as { tools?: unknown[]; messages: unknown[] };
+  assert.ok(Array.isArray(exportedSample.tools) && exportedSample.tools.length >= 1);
+  assert.deepEqual(exportedSample.messages, [
+    { role: "user", content: "上下集核心观点是什么？" },
+    { role: "assistant", content: "上集提出核心观点，下集展开补充。" },
+    { role: "user", content: "下集和上集的衔接点在哪里？" },
+    { role: "assistant", content: "下集补充了上集的边界条件。" },
+  ]);
 
   // Re-running Stage 1 skips already-processed materials -> 0 extra calls
   const q2 = await runSft("questions", ["--db", dbPath, "--profile", "medium", "--limit", "5"]);

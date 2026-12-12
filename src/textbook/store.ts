@@ -6,6 +6,7 @@ import { protectedDatabaseFiles, resolveAndValidateOutputPlan } from "../shared/
 import { nonEmpty, validateMaxTurns } from "../shared/schema.js";
 import { DatabaseTaskError, TaskSession } from "../shared/task-store.js";
 import { sha256Hex } from "../shared/utils.js";
+import type { TextbookDialogueResult } from "./dialogue.js";
 import type { TextbookMessage } from "./roles.js";
 import {
   hasUnsafeTextbookContent,
@@ -22,6 +23,24 @@ export interface TextbookBookRecord {
   revision: string;
   chapterIndexes: number[];
   active: boolean;
+}
+
+export const TEXTBOOK_PROFILES = ["short", "medium", "long"] as const;
+export type TextbookProfile = typeof TEXTBOOK_PROFILES[number];
+
+interface TextbookQuestionInput {
+  profile: TextbookProfile;
+  chapterIndexes: number[];
+  question: string;
+  quantitative: boolean;
+  kind: string;
+  anchors?: Array<{ chapterIndex: number; quote: string }>;
+}
+
+export interface TextbookQuestion extends TextbookQuestionInput {
+  id: string;
+  bookId: string;
+  revision: string;
 }
 
 export interface TextbookTaskClaim {
@@ -50,7 +69,31 @@ export class TextbookDuplicateQuestionError extends Error {
 }
 
 const APPLICATION_ID = 0x5354454d; // "TEXTBOOK" in the SQLite file header
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
+
+const STAGED_SCHEMA = `
+  ALTER TABLE textbook_books ADD COLUMN source_sha256 TEXT;
+  ALTER TABLE textbook_chapters ADD COLUMN full_text TEXT;
+  CREATE TABLE textbook_questions (
+    id TEXT PRIMARY KEY,
+    book_id TEXT NOT NULL REFERENCES textbook_books(book_id),
+    revision TEXT NOT NULL,
+    profile TEXT NOT NULL CHECK(profile IN ('short','medium','long')),
+    chapter_indexes TEXT NOT NULL,
+    question TEXT NOT NULL,
+    question_key TEXT NOT NULL,
+    quantitative INTEGER NOT NULL CHECK(quantitative IN (0,1)),
+    kind TEXT NOT NULL,
+    anchors_json TEXT,
+    review_state TEXT CHECK(review_state IN ('pass','drop')),
+    messages_json TEXT,
+    audit_json TEXT,
+    reason TEXT,
+    UNIQUE(book_id, revision, profile, chapter_indexes),
+    UNIQUE(revision, profile, question_key)
+  );
+  CREATE INDEX textbook_questions_profile_review ON textbook_questions(profile, review_state);
+`;
 
 const SCHEMA = `
   CREATE TABLE textbook_books (
@@ -97,7 +140,9 @@ function initializeSchema(db: DatabaseSync): void {
     const { application_id: applicationId } = db.prepare("PRAGMA application_id").get()!;
     const { user_version: version } = db.prepare("PRAGMA user_version").get()!;
     if (applicationId === 0 && version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
-      db.exec(`${SCHEMA} PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${SCHEMA_VERSION}`);
+      db.exec(`${SCHEMA} ${STAGED_SCHEMA} PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${SCHEMA_VERSION}`);
+    } else if (applicationId === APPLICATION_ID && version === 3) {
+      db.exec(`${STAGED_SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION}`);
     } else if (applicationId !== APPLICATION_ID || version !== SCHEMA_VERSION) {
       throw new Error(`textbook_database_mismatch: 需要独立的 TEXTBOOK v${SCHEMA_VERSION} 数据库`);
     }
@@ -154,13 +199,17 @@ function describeBook(book: TextbookBook) {
       summary,
       startLine: c.startLine,
       endLine: c.endLine,
+      fullText: c.fullText,
     };
   });
+  const sourceSha256 = book.sourceSha256;
   const revision = sha256Hex(JSON.stringify([
     title,
-    normalizedChapters.map((c) => [c.index, c.title, c.summary, c.startLine, c.endLine]),
+    normalizedChapters.map((c) => [c.index, c.title, c.summary, c.startLine, c.endLine,
+      ...(c.fullText === undefined ? [] : [sha256Hex(c.fullText)])]),
+    ...(sourceSha256 === undefined ? [] : [sourceSha256]),
   ]));
-  return { bookId, title, revision, indexes, chapters: normalizedChapters };
+  return { bookId, title, revision, indexes, chapters: normalizedChapters, sourceSha256 };
 }
 
 export class TextbookStore {
@@ -212,16 +261,17 @@ export class TextbookStore {
   }
 
   /** Replace active book membership as one transaction. */
-  syncBooks(books: readonly TextbookBook[]): TextbookBookRecord[] {
+  syncBooks(books: Iterable<TextbookBook>): TextbookBookRecord[] {
     return this.requireTask().mutate(() => {
       const seen = new Set<string>();
+      const records: TextbookBookRecord[] = [];
       this.db.prepare("UPDATE textbook_books SET active=0 WHERE active=1").run();
-      const records = books.map((book) => {
+      for (const book of books) {
         const descriptor = describeBook(book);
         if (seen.has(descriptor.bookId)) throw new Error("textbook_duplicate_book: 重复的书籍 ID");
         seen.add(descriptor.bookId);
-        return this.writeBook(descriptor);
-      });
+        records.push(this.writeBook(descriptor));
+      }
       this.invalidateStaleClaims();
       return records;
     });
@@ -229,23 +279,27 @@ export class TextbookStore {
 
   private writeBook(descriptor: ReturnType<typeof describeBook>): TextbookBookRecord {
     const active = descriptor.indexes.length > 0;
+    const previous = this.db.prepare("SELECT revision FROM textbook_books WHERE book_id = ?").get(descriptor.bookId);
     this.db.prepare(`
-      INSERT INTO textbook_books (book_id, title, revision, chapter_indexes, active)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO textbook_books (book_id, title, revision, chapter_indexes, active, source_sha256)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(book_id) DO UPDATE SET
         title = excluded.title,
         revision = excluded.revision,
         chapter_indexes = excluded.chapter_indexes,
-        active = excluded.active
-    `).run(descriptor.bookId, descriptor.title, descriptor.revision, JSON.stringify(descriptor.indexes), Number(active));
+        active = excluded.active,
+        source_sha256 = excluded.source_sha256
+    `).run(descriptor.bookId, descriptor.title, descriptor.revision, JSON.stringify(descriptor.indexes), Number(active), descriptor.sourceSha256 ?? null);
 
-    this.db.prepare("DELETE FROM textbook_chapters WHERE book_id = ?").run(descriptor.bookId);
-    const insertChapter = this.db.prepare(`
-      INSERT INTO textbook_chapters (book_id, chapter_index, title, summary, start_line, end_line)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    for (const c of descriptor.chapters) {
-      insertChapter.run(descriptor.bookId, c.index, c.title, c.summary, c.startLine, c.endLine);
+    if (previous?.revision !== descriptor.revision) {
+      this.db.prepare("DELETE FROM textbook_chapters WHERE book_id = ?").run(descriptor.bookId);
+      const insertChapter = this.db.prepare(`
+        INSERT INTO textbook_chapters (book_id, chapter_index, title, summary, start_line, end_line, full_text)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const c of descriptor.chapters) {
+        insertChapter.run(descriptor.bookId, c.index, c.title, c.summary, c.startLine, c.endLine, c.fullText ?? null);
+      }
     }
     return {
       bookId: descriptor.bookId,
@@ -268,7 +322,7 @@ export class TextbookStore {
   }
 
   /** Lists all active pre-ingested books along with their chapters and revision. */
-  listActiveBooks(bookId?: string): Array<{ record: TextbookBookRecord; book: TextbookBook }> {
+  listActiveBooks(bookId?: string, onlyWithOcr = false): Array<{ record: TextbookBookRecord; book: TextbookBook }> {
     const bookRows = (bookId !== undefined
       ? this.db.prepare("SELECT book_id, title, revision, chapter_indexes, active FROM textbook_books WHERE active = 1 AND book_id = ? ORDER BY book_id").all(bookId)
       : this.db.prepare("SELECT book_id, title, revision, chapter_indexes, active FROM textbook_books WHERE active = 1 ORDER BY book_id").all()
@@ -277,7 +331,7 @@ export class TextbookStore {
     const chapterStmt = this.db.prepare(`
       SELECT chapter_index, title, summary, start_line, end_line
       FROM textbook_chapters
-      WHERE book_id = ?
+      WHERE book_id = ? ${onlyWithOcr ? "AND full_text IS NOT NULL" : ""}
       ORDER BY chapter_index
     `);
 
@@ -307,6 +361,109 @@ export class TextbookStore {
         record,
         book: { bookId: row.book_id, title: row.title, chapters },
       };
+    }).filter(({ book }) => !onlyWithOcr || book.chapters.length > 0);
+  }
+
+  hasQuestionGroup(record: TextbookBookRecord, profile: TextbookProfile, chapterIndexes: readonly number[]): boolean {
+    const chapterKey = JSON.stringify([...chapterIndexes].sort((a, b) => a - b));
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM textbook_questions WHERE book_id=? AND revision=? AND profile=? AND chapter_indexes=?
+    `).get(record.bookId, record.revision, profile, chapterKey));
+  }
+
+  saveQuestion(record: TextbookBookRecord, input: TextbookQuestionInput): boolean {
+    const question = nonEmpty(input.question, "textbook question");
+    if (!isTextbookPublicText(question) || hasUnsafeTextbookContent(question)) {
+      throw new Error("textbook_invalid_question: 题干需要是可导出的纯文本");
+    }
+    const indexes = [...input.chapterIndexes].sort((a, b) => a - b);
+    const chapterKey = JSON.stringify(indexes);
+    const questionKey = sha256Hex(question.normalize("NFC").replace(/\s+/gu, " "));
+    const id = sha256Hex(JSON.stringify([record.bookId, record.revision, input.profile, indexes]));
+    return this.requireTask().mutate(() => {
+      const book = this.db.prepare("SELECT 1 FROM textbook_books WHERE book_id=? AND revision=? AND active=1")
+        .get(record.bookId, record.revision);
+      const available = this.db.prepare(`
+        SELECT chapter_index FROM textbook_chapters WHERE book_id=? AND full_text IS NOT NULL
+      `).all(record.bookId);
+      const availableIndexes = new Set(available.map((row) => Number(row.chapter_index)));
+      if (!book || !indexes.length || new Set(indexes).size !== indexes.length || indexes.some((index) => !availableIndexes.has(index))) {
+        throw new Error("textbook_invalid_scope: 出题范围必须属于当前教材版本且已入库 OCR 正文");
+      }
+      const result = this.db.prepare(`
+        INSERT INTO textbook_questions (id,book_id,revision,profile,chapter_indexes,question,question_key,quantitative,kind,anchors_json)
+        SELECT ?,?,?,?,?,?,?,?,?,?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM textbook_questions q JOIN textbook_books b ON b.book_id=q.book_id AND b.revision=q.revision
+          WHERE b.active=1 AND q.profile=? AND q.question_key=?
+        )
+        ON CONFLICT(book_id,revision,profile,chapter_indexes) DO NOTHING
+      `).run(id, record.bookId, record.revision, input.profile, chapterKey, question, questionKey,
+        Number(input.quantitative), input.kind, input.anchors ? JSON.stringify(input.anchors) : null, input.profile, questionKey);
+      return Boolean(result.changes);
+    });
+  }
+
+  listQuestions(profile: TextbookProfile, options: { onlyUnjudged?: boolean; limit?: number } = {}): TextbookQuestion[] {
+    const rows = this.db.prepare(`
+      SELECT q.* FROM textbook_questions q JOIN textbook_books b ON b.book_id=q.book_id AND b.revision=q.revision
+      WHERE b.active=1 AND q.profile=? AND (?=0 OR q.review_state IS NULL)
+      ORDER BY q.rowid LIMIT ?
+    `).all(profile, Number(options.onlyUnjudged ?? false), options.limit ?? -1);
+    return rows.map((row) => ({
+      id: String(row.id), bookId: String(row.book_id), revision: String(row.revision),
+      profile, question: String(row.question), chapterIndexes: JSON.parse(String(row.chapter_indexes)) as number[],
+      quantitative: Boolean(row.quantitative), kind: String(row.kind),
+      ...(row.anchors_json ? { anchors: JSON.parse(String(row.anchors_json)) as TextbookQuestion["anchors"] } : {}),
+    }));
+  }
+
+  loadQuestionBook(question: TextbookQuestion): TextbookBook {
+    const book = this.db.prepare(`SELECT title, source_sha256 FROM textbook_books WHERE book_id=? AND revision=? AND active=1`)
+      .get(question.bookId, question.revision);
+    if (!book) throw new Error("textbook_stale_book: 题目的教材版本已失效");
+    const chapter = this.db.prepare(`
+      SELECT title, summary, start_line, end_line, full_text FROM textbook_chapters WHERE book_id=? AND chapter_index=?
+    `);
+    const chapters = question.chapterIndexes.map((index) => {
+      const row = chapter.get(question.bookId, index);
+      if (!row || typeof row.full_text !== "string") throw new Error(`textbook_missing_ocr: ${question.bookId}/${index}`);
+      return { index, title: String(row.title), summary: String(row.summary), startLine: Number(row.start_line),
+        endLine: Number(row.end_line), fullText: row.full_text };
+    });
+    return { bookId: question.bookId, title: String(book.title), chapters,
+      ...(typeof book.source_sha256 === "string" ? { sourceSha256: book.source_sha256 } : {}) };
+  }
+
+  saveQuestionReview(question: TextbookQuestion, result: TextbookDialogueResult): void {
+    const messages = result.status === "pass" ? publicMessages(result.messages) : null;
+    if (messages && (messages.length !== 2 || messages[0].content !== question.question)) {
+      throw new Error("textbook_invalid_dialogue: 样本必须是一组与题库题干一致的问答");
+    }
+    this.requireTask().mutate(() => {
+      const update = this.db.prepare(`
+        UPDATE textbook_questions SET review_state=?, messages_json=?, audit_json=?, reason=?
+        WHERE id=? AND question=? AND EXISTS (
+          SELECT 1 FROM textbook_books b WHERE b.book_id=textbook_questions.book_id AND b.revision=textbook_questions.revision AND b.active=1
+        )
+      `).run(result.status, messages ? JSON.stringify(messages) : null, JSON.stringify(result.audit), result.reason ?? null,
+        question.id, question.question);
+      if (!update.changes) throw new Error("textbook_stale_question: 题目或教材版本已失效");
+    });
+  }
+
+  listProfiles() {
+    const rows = this.db.prepare(`
+      SELECT q.profile, count(*) AS total,
+             sum(q.review_state IS NULL) AS unjudged,
+             sum(q.review_state IS 'pass') AS passed, sum(q.review_state IS 'drop') AS dropped
+      FROM textbook_questions q JOIN textbook_books b ON b.book_id=q.book_id AND b.revision=q.revision
+      WHERE b.active=1 GROUP BY q.profile
+    `).all();
+    return TEXTBOOK_PROFILES.map((profile) => {
+      const row = rows.find((entry) => entry.profile === profile);
+      return { profile, total: Number(row?.total ?? 0), unjudged: Number(row?.unjudged ?? 0),
+        passed: Number(row?.passed ?? 0), dropped: Number(row?.dropped ?? 0) };
     });
   }
 
@@ -443,11 +600,16 @@ export class TextbookStore {
   exportJsonl(path: string): number {
     const { output } = resolveAndValidateOutputPlan({ output: path }, protectedDatabaseFiles(this.databasePath));
     const rows = this.db.prepare(`
-      SELECT t.messages_json
+      SELECT t.messages_json, t.book_id, t.chapter_indexes, t.variant AS profile, t.task_id AS id
       FROM textbook_tasks t
       JOIN textbook_books b ON b.book_id=t.book_id AND b.revision=t.revision
       WHERE b.active=1 AND t.state='completed'
-      ORDER BY b.book_id, t.chapter_indexes, t.variant, t.task_id
+      UNION ALL
+      SELECT q.messages_json, q.book_id, q.chapter_indexes, q.profile, q.id
+      FROM textbook_questions q
+      JOIN textbook_books b ON b.book_id=q.book_id AND b.revision=q.revision
+      WHERE b.active=1 AND q.review_state='pass'
+      ORDER BY 2, 3, 4, 5
     `);
     mkdirSync(dirname(output), { recursive: true });
     const temporary = join(dirname(output), `.${basename(output)}.${randomUUID()}.tmp`);

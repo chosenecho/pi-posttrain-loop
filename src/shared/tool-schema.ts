@@ -239,13 +239,14 @@ export function buildSampleToolDefinitions(options: {
   profile?: SftProfile | string | null;
   questionMode?: QuestionMode | string | null;
   alwaysIncludeSearch?: boolean;
+  includeNegativeTodo?: boolean;
+  includeNegativeClarify?: boolean;
 }): ToolDefinition[] {
   const usedToolNames = new Set(options.steps.map((s) => s.toolName));
   const usedSearch = options.steps.some((s) => isWebSearchToolName(s.toolName));
   const includeSearch = Boolean(
     usedSearch
     || options.alwaysIncludeSearch
-    || options.profile === "search"
     || options.profile === "todo"
     || options.profile === "clarify"
     || options.questionMode === "todo_plan"
@@ -254,17 +255,20 @@ export function buildSampleToolDefinitions(options: {
   const includeTodo = Boolean(
     usedToolNames.has("todo")
     || options.profile === "todo"
-    || options.questionMode === "todo_plan",
+    || options.questionMode === "todo_plan"
+    || options.includeNegativeTodo,
   );
   const includeQuestion = Boolean(
     usedToolNames.has("question")
     || options.profile === "clarify"
-    || options.questionMode === "clarify_question",
+    || options.questionMode === "clarify_question"
+    || options.includeNegativeClarify,
   );
   const includeQuestionnaire = Boolean(
     usedToolNames.has("questionnaire")
     || options.profile === "clarify"
-    || options.questionMode === "clarify_question",
+    || options.questionMode === "clarify_question"
+    || options.includeNegativeClarify,
   );
 
   const defs: ToolDefinition[] = [];

@@ -7,7 +7,7 @@ import { PublicError } from "./public-error.js";
  * Keeps prefix-cache warmup serialized for the first call per key and prevents burst request storms.
  */
 
-export const DEFAULT_REQUEST_MIN_INTERVAL_MS = 250;
+export const DEFAULT_REQUEST_MIN_INTERVAL_MS = 10;
 export const MAX_REQUEST_MIN_INTERVAL_MS = 60_000;
 const MAX_SHARED_PACERS = 256;
 
@@ -250,6 +250,49 @@ async function waitStagger(ms: number, signal?: AbortSignal): Promise<void> {
     throwIfAborted(signal);
     throw error;
   }
+}
+
+/**
+ * Interleaves items across distinct group keys in round-robin order so concurrent workers
+ * spread across different WarmupGate keys at startup instead of piling onto the same key,
+ * while preserving relative order within each group.
+ * When `weightOf` is provided, groups are ordered by descending max item weight (LPT) to
+ * launch long-tail work first.
+ */
+export function interleaveByKey<T>(
+  items: readonly T[],
+  keyOf: (item: T) => string | number,
+  options: { weightOf?: (item: T) => number } = {},
+): T[] {
+  if (items.length <= 1) return [...items];
+  const groups = new Map<string | number, { items: T[]; maxWeight: number; firstIndex: number }>();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    const key = keyOf(item);
+    const weight = options.weightOf ? options.weightOf(item) : 0;
+    const existing = groups.get(key);
+    if (existing) {
+      existing.items.push(item);
+      if (weight > existing.maxWeight) existing.maxWeight = weight;
+    } else {
+      groups.set(key, { items: [item], maxWeight: weight, firstIndex: i });
+    }
+  }
+  const orderedGroups = [...groups.values()];
+  if (options.weightOf) {
+    orderedGroups.sort((a, b) => b.maxWeight - a.maxWeight || a.firstIndex - b.firstIndex);
+  }
+  const out: T[] = [];
+  let round = 0;
+  while (out.length < items.length) {
+    for (const group of orderedGroups) {
+      if (round < group.items.length) {
+        out.push(group.items[round]!);
+      }
+    }
+    round++;
+  }
+  return out;
 }
 
 /**

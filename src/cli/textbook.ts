@@ -1,6 +1,12 @@
 import { parseArgs } from "node:util";
 import { parsePositiveInt } from "../shared/cli-helpers.js";
 import { validateConcurrency, validateMaxTurns } from "../shared/schema.js";
+import { parseTextbookProfile } from "../textbook/question-gen.js";
+import {
+  DEFAULT_TEXTBOOK_QUESTIONS_LIMIT,
+  runTextbookDialogueWorkflow,
+  runTextbookQuestionsWorkflow,
+} from "../textbook/staged-workflows.js";
 import {
   exportTextbookWorkflow,
   getTextbookStatus,
@@ -8,19 +14,35 @@ import {
   type ScopeSelection,
 } from "../textbook/workflows.js";
 
-const HELP = `npm run sft -- textbook <status|run|export>
+const HELP = `npm run sft -- textbook <status|questions|dialogue|export>
 
-  status                         只读查看 textbook.sqlite 中已入库教材、章节索引与任务进度
-  run                            消费库内教材生成现实答疑并逐轮审查，通过的对话写入教材库
-    --scope both|single|cross    默认 both，单章与同书跨章交替出题
+  status                         只读查看教材与各 profile 的出题和审查进度
+  questions                      根据章节摘要出题并写入题库
+    --limit N                    最多尝试 N 组未出题章节，默认 ${DEFAULT_TEXTBOOK_QUESTIONS_LIMIT}
     --book-id ID                 限定一本书
-    --concurrency N              同时处理的章节任务数，默认 1
-    --limit N                    最多尝试 N 个新任务，默认 2
-    --max-turns N                最多对话轮数，默认 3，可显式设为 1–20
-    --prompts DIR                覆盖 prompts/textbook/ 目录
-  export --out <文件.jsonl>      导出当前教材库已通过的纯文本对话 JSONL
+  dialogue                       从题库载入问题，生成并审查教材问答
+    --only-unjudged              仅处理尚未审查的题目
+    --limit N                    限制本次处理的题数，默认处理所有符合条件的题目
+  export --out <文件.jsonl>      导出已通过审查的纯文本对话 JSONL
 
+  questions 与 dialogue 共用选项
+    --profile short|medium|long  默认 medium
+    --concurrency N              默认 1
+    --prompts DIR                覆盖 prompts/textbook/ 目录
   --db PATH                      默认 data/textbook.sqlite`;
+
+const STRING = { type: "string" } as const;
+const STAGE_OPTIONS = { db: STRING, profile: STRING, limit: STRING, concurrency: STRING, prompts: STRING };
+
+function stageOptions(values: Partial<Record<keyof typeof STAGE_OPTIONS, string>>) {
+  return {
+    dbPath: values.db,
+    profile: parseTextbookProfile(values.profile),
+    limit: parsePositiveInt(values.limit, "--limit"),
+    concurrency: parsePositiveInt(values.concurrency, "--concurrency"),
+    promptsDir: values.prompts,
+  };
+}
 
 export async function runTextbookCli(args: string[]): Promise<void> {
   if (!args.length || args.includes("--help") || args.includes("-h")) {
@@ -28,14 +50,29 @@ export async function runTextbookCli(args: string[]): Promise<void> {
     return;
   }
   const [command, ...rest] = args;
-  if (!["status", "run", "export"].includes(command)) throw new Error(`未知教材命令 ${command}`);
-  const string = { type: "string" } as const;
-  const definitions: Record<string, typeof string> = {
-    db: string,
-    ...(command === "run" ? { scope: string, "book-id": string, "max-turns": string, limit: string, concurrency: string, prompts: string } : {}),
-    ...(command === "export" ? { out: string } : {}),
+  if (!["status", "questions", "dialogue", "run", "export"].includes(command)) throw new Error(`未知教材命令 ${command}`);
+  const parser = { args: rest, strict: true, allowPositionals: false } as const;
+  if (command === "questions") {
+    const { values } = parseArgs({ ...parser, options: { ...STAGE_OPTIONS, "book-id": STRING } });
+    const report = await runTextbookQuestionsWorkflow({ ...stageOptions(values), bookId: values["book-id"] });
+    console.log(JSON.stringify(report));
+    if (report.failed > 0) process.exitCode = 1;
+    return;
+  }
+  if (command === "dialogue") {
+    const { values } = parseArgs({ ...parser, options: { ...STAGE_OPTIONS, "only-unjudged": { type: "boolean" } } });
+    const report = await runTextbookDialogueWorkflow({ ...stageOptions(values), onlyUnjudged: values["only-unjudged"] });
+    console.log(JSON.stringify(report));
+    if (report.failed > 0) process.exitCode = 1;
+    return;
+  }
+
+  const definitions: Record<string, typeof STRING> = {
+    db: STRING,
+    ...(command === "run" ? { scope: STRING, "book-id": STRING, "max-turns": STRING, limit: STRING, concurrency: STRING, prompts: STRING } : {}),
+    ...(command === "export" ? { out: STRING } : {}),
   };
-  const { values } = parseArgs({ args: rest, options: definitions, strict: true, allowPositionals: false });
+  const { values } = parseArgs({ ...parser, options: definitions });
 
   if (command === "status") {
     console.log(JSON.stringify(getTextbookStatus({ dbPath: values.db }), null, 2));

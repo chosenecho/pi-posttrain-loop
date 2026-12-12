@@ -203,11 +203,17 @@ export async function runCotBackfill(options: CotBackfillOptions): Promise<CotBa
   const statItems: TraceStatInput[] = new Array(options.candidates.length);
   let completedCount = 0;
 
+  const scheduledCandidates = options.candidates.map((turn, index) => ({ turn, index }));
+  if (concurrency > 1 && scheduledCandidates.length > 1) {
+    // Launch longer turns first (LPT) to avoid long-tail stragglers at the end of a CoT batch.
+    scheduledCandidates.sort((a, b) => b.turn.answer.length - a.turn.answer.length || a.index - b.index);
+  }
+
   try {
     await runConcurrentPool(
-      options.candidates,
+      scheduledCandidates,
       concurrency,
-      async (turn, index, workerSignal) => {
+      async ({ turn, index }, _slot, workerSignal) => {
         throwIfAborted(workerSignal);
         const traceId = options.store.startTrace({
           cotRunId,
@@ -244,6 +250,7 @@ export async function runCotBackfill(options: CotBackfillOptions): Promise<CotBa
             };
 
             const writerResult = await runWithRetry({
+              usageRef: [cotRunId, traceId],
               maxAttempts: callMaxAttempts,
               delayMs: callRetryDelayMs,
               signal: workerSignal,
@@ -302,6 +309,7 @@ export async function runCotBackfill(options: CotBackfillOptions): Promise<CotBa
               ...(options.judgeSkill ? { skill: options.judgeSkill.body } : {}),
             };
             const review = await runWithRetry({
+              usageRef: [cotRunId, traceId],
               maxAttempts: callMaxAttempts,
               delayMs: callRetryDelayMs,
               signal: workerSignal,

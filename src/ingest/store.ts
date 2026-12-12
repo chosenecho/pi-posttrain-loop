@@ -16,7 +16,7 @@ import type {
   ExcludeReason,
 } from "./types.js";
 
-export const CORPUS_SCHEMA_VERSION = "2";
+export const CORPUS_SCHEMA_VERSION = "4";
 
 const CORPUS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS corpus_meta (
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS ingest_runs (
   inserted_docs INTEGER NOT NULL DEFAULT 0,
   updated_docs INTEGER NOT NULL DEFAULT 0,
   unchanged_docs INTEGER NOT NULL DEFAULT 0,
+  deleted_docs INTEGER NOT NULL DEFAULT 0,
   dedup_enabled INTEGER NOT NULL CHECK(dedup_enabled IN (0, 1)),
   started_at TEXT NOT NULL,
   finished_at TEXT,
@@ -51,6 +52,7 @@ CREATE TABLE IF NOT EXISTS documents (
   title TEXT NOT NULL,
   source_url TEXT,
   duration_sec REAL,
+  part_count INTEGER NOT NULL DEFAULT 1,
   source_path TEXT NOT NULL,
   source_status TEXT NOT NULL,
   output_chars INTEGER NOT NULL,
@@ -70,7 +72,7 @@ CREATE TABLE IF NOT EXISTS documents (
   exclude_reason TEXT CHECK(exclude_reason IS NULL OR exclude_reason IN ('duplicate', 'empty', 'music')),
   release_tag TEXT,
   ingested_at TEXT NOT NULL,
-  UNIQUE(source_group, video_id, content_sha256)
+  UNIQUE(source_group, video_id)
 );
 CREATE INDEX IF NOT EXISTS idx_corpus_docs_video_key ON documents(video_key);
 CREATE INDEX IF NOT EXISTS idx_corpus_docs_cluster_id ON documents(cluster_id);
@@ -91,9 +93,13 @@ CREATE TABLE IF NOT EXISTS cluster_edges (
 CREATE INDEX IF NOT EXISTS idx_corpus_edges_run ON cluster_edges(run_id);
 `;
 
-function getDocumentColumns(db: DatabaseSync): Set<string> {
-  const rows = db.prepare("PRAGMA table_info(documents)").all() as Array<{ name: string }>;
+function getTableColumns(db: DatabaseSync, table: string): Set<string> {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   return new Set(rows.map((r) => r.name));
+}
+
+function getDocumentColumns(db: DatabaseSync): Set<string> {
+  return getTableColumns(db, "documents");
 }
 
 function ensureCorpusSchema(db: DatabaseSync, readOnly: boolean): boolean {
@@ -112,15 +118,26 @@ function ensureCorpusSchema(db: DatabaseSync, readOnly: boolean): boolean {
           | undefined)
       : undefined;
 
-    if (row?.value !== "1" && row?.value !== CORPUS_SCHEMA_VERSION) {
+    if (
+      row?.value !== "1" &&
+      row?.value !== "2" &&
+      row?.value !== "3" &&
+      row?.value !== CORPUS_SCHEMA_VERSION
+    ) {
       throw new Error(
         `语料底库 schema 版本不兼容（当前 ${row?.value ?? "未知"}，需要 v${CORPUS_SCHEMA_VERSION}）。`,
       );
     }
 
     const cols = getDocumentColumns(db);
+    const runCols = getTableColumns(db, "ingest_runs");
     const hasLegacyTables = tables.includes("document_cleaning") || tables.includes("clean_runs");
-    const needsCols = !cols.has("doc_kind") || !cols.has("usable") || !cols.has("exclude_reason");
+    const needsCols =
+      !cols.has("doc_kind") ||
+      !cols.has("usable") ||
+      !cols.has("exclude_reason") ||
+      !cols.has("part_count") ||
+      !runCols.has("deleted_docs");
 
     if (row.value === CORPUS_SCHEMA_VERSION && !needsCols && !hasLegacyTables) {
       return false;
@@ -145,11 +162,27 @@ function ensureCorpusSchema(db: DatabaseSync, readOnly: boolean): boolean {
         "ALTER TABLE documents ADD COLUMN exclude_reason TEXT CHECK(exclude_reason IS NULL OR exclude_reason IN ('duplicate', 'empty', 'music'))",
       );
     }
+    if (!cols.has("part_count")) {
+      db.exec("ALTER TABLE documents ADD COLUMN part_count INTEGER NOT NULL DEFAULT 1");
+    }
+    if (!runCols.has("deleted_docs")) {
+      db.exec("ALTER TABLE ingest_runs ADD COLUMN deleted_docs INTEGER NOT NULL DEFAULT 0");
+    }
     db.exec("CREATE INDEX IF NOT EXISTS idx_corpus_docs_usable_kind ON documents(usable, doc_kind);");
+    const pruned =
+      Number(
+        db
+          .prepare(
+            `DELETE FROM documents
+             WHERE id NOT IN (SELECT MAX(id) FROM documents GROUP BY source_group, video_id)`,
+          )
+          .run().changes,
+      ) > 0;
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_corpus_docs_group_video ON documents(source_group, video_id);");
     db.prepare("INSERT OR REPLACE INTO corpus_meta (key, value) VALUES ('schema_version', ?)").run(
       CORPUS_SCHEMA_VERSION,
     );
-    return hasLegacyTables;
+    return hasLegacyTables || pruned;
   }
 
   if (readOnly) {
@@ -174,6 +207,7 @@ function mapDocRow(row: Record<string, unknown>, normalize = false): CorpusDocum
     title: String(row.title),
     sourceUrl: row.source_url === null ? null : String(row.source_url),
     durationSec: row.duration_sec === null ? null : Number(row.duration_sec),
+    partCount: Math.max(1, Number(row.part_count ?? 1)),
     sourcePath: String(row.source_path),
     sourceStatus: String(row.source_status),
     outputChars: Number(row.output_chars),
@@ -217,6 +251,7 @@ function mapRunRow(row: Record<string, unknown>): CorpusIngestRunRecord {
     insertedDocs: Number(row.inserted_docs),
     updatedDocs: Number(row.updated_docs),
     unchangedDocs: Number(row.unchanged_docs),
+    deletedDocs: Number(row.deleted_docs ?? 0),
     dedupEnabled: Number(row.dedup_enabled) === 1,
     startedAt: String(row.started_at),
     finishedAt: row.finished_at === null ? null : String(row.finished_at),
@@ -232,6 +267,8 @@ export interface SaveCorpusBatchInput {
   readonly totalClusters: number;
   readonly docs: readonly ClusteredDoc[];
   readonly edges: readonly ClusterEdge[];
+  /** When true (unfiltered full base release sync), deletes rows absent from this batch. */
+  readonly pruneMissing?: boolean;
 }
 
 export interface SaveCorpusBatchResult {
@@ -239,6 +276,7 @@ export interface SaveCorpusBatchResult {
   readonly insertedDocs: number;
   readonly updatedDocs: number;
   readonly unchangedDocs: number;
+  readonly deletedDocs: number;
   readonly savedEdges: number;
 }
 
@@ -317,7 +355,7 @@ export class WeimingziCorpusStore {
   saveIngestBatch(input: SaveCorpusBatchInput): SaveCorpusBatchResult {
     if (!this.task) throw new Error("只读语料底库不允许写入");
 
-    return this.task.mutate(() => {
+    const result = this.task.mutate(() => {
       const startedAt = nowIso();
       const keptCount = input.docs.filter((d) => d.kept).length;
       const dedupedCount = input.docs.length - keptCount;
@@ -344,22 +382,40 @@ export class WeimingziCorpusStore {
       const runId = Number(runInsert.lastInsertRowid);
 
       const selectExisting = this.db.prepare(
-        `SELECT id, cluster_id, cluster_key, kept, dedupe_reason, duplicate_of_video_id, release_tag
+        `SELECT id, video_key, upload_date, title, source_url, duration_sec, part_count,
+                source_path, source_status, output_chars, output_bytes, output_sha256,
+                audit_high, revision_failed, content_sha256,
+                cluster_id, cluster_key, kept, dedupe_reason, duplicate_of_video_id,
+                release_tag, ingested_at
          FROM documents
-         WHERE source_group = ? AND video_id = ? AND content_sha256 = ?`,
+         WHERE source_group = ? AND video_id = ?`,
       );
       const insertDoc = this.db.prepare(
         `INSERT INTO documents (
-           source_group, video_id, video_key, upload_date, title, source_url, duration_sec,
+           source_group, video_id, video_key, upload_date, title, source_url, duration_sec, part_count,
            source_path, source_status, output_chars, output_bytes, output_sha256,
            audit_high, revision_failed, content, content_sha256,
            cluster_id, cluster_key, kept, dedupe_reason, duplicate_of_video_id,
            release_tag, ingested_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
-      const updateDocCluster = this.db.prepare(
+      const updateDocPreserveClean = this.db.prepare(
         `UPDATE documents
-         SET cluster_id = ?, cluster_key = ?, kept = ?, dedupe_reason = ?, duplicate_of_video_id = ?, release_tag = ?
+         SET video_key = ?, upload_date = ?, title = ?, source_url = ?, duration_sec = ?, part_count = ?,
+             source_path = ?, source_status = ?, output_chars = ?, output_bytes = ?, output_sha256 = ?,
+             audit_high = ?, revision_failed = ?, content = ?, content_sha256 = ?,
+             cluster_id = ?, cluster_key = ?, kept = ?, dedupe_reason = ?, duplicate_of_video_id = ?,
+             release_tag = ?, ingested_at = ?
+         WHERE id = ?`,
+      );
+      const updateDocResetClean = this.db.prepare(
+        `UPDATE documents
+         SET video_key = ?, upload_date = ?, title = ?, source_url = ?, duration_sec = ?, part_count = ?,
+             source_path = ?, source_status = ?, output_chars = ?, output_bytes = ?, output_sha256 = ?,
+             audit_high = ?, revision_failed = ?, content = ?, content_sha256 = ?,
+             cluster_id = ?, cluster_key = ?, kept = ?, dedupe_reason = ?, duplicate_of_video_id = ?,
+             doc_kind = NULL, usable = NULL, exclude_reason = NULL,
+             release_tag = ?, ingested_at = ?
          WHERE id = ?`,
       );
 
@@ -371,44 +427,66 @@ export class WeimingziCorpusStore {
       for (let i = 0; i < input.docs.length; i++) {
         const item = input.docs[i]!;
         const d = item.doc;
+        const partCount = Math.max(1, Number(d.partCount ?? 1));
         const keptInt = item.kept ? 1 : 0;
         const releaseTag = input.sourceTag ?? null;
 
-        const existing = selectExisting.get(d.sourceGroup, d.videoId, d.contentSha256) as
+        const existing = selectExisting.get(d.sourceGroup, d.videoId) as
           | {
               id: number;
+              video_key: string;
+              upload_date: string | null;
+              title: string;
+              source_url: string | null;
+              duration_sec: number | null;
+              part_count: number;
+              source_path: string;
+              source_status: string;
+              output_chars: number;
+              output_bytes: number;
+              output_sha256: string;
+              audit_high: number;
+              revision_failed: number;
+              content_sha256: string;
               cluster_id: string;
               cluster_key: string;
               kept: number;
               dedupe_reason: string | null;
               duplicate_of_video_id: string | null;
               release_tag: string | null;
+              ingested_at: string;
             }
           | undefined;
+
+        // INSERT and UPDATE bind the same metadata and cluster annotation columns in order.
+        const docValues = () => [
+          d.videoKey,
+          d.uploadDate,
+          d.title,
+          d.sourceUrl,
+          d.durationSec,
+          partCount,
+          d.polishedMdPath,
+          d.status,
+          d.outputChars,
+          d.outputBytes,
+          d.outputSha256,
+          d.auditHigh,
+          d.revisionFailed,
+          d.content,
+          d.contentSha256,
+          item.clusterId,
+          item.clusterKey,
+          keptInt,
+          item.dedupeReason,
+          item.duplicateOfVideoId,
+        ];
 
         if (!existing) {
           const res = insertDoc.run(
             d.sourceGroup,
             d.videoId,
-            d.videoKey,
-            d.uploadDate,
-            d.title,
-            d.sourceUrl,
-            d.durationSec,
-            d.polishedMdPath,
-            d.status,
-            d.outputChars,
-            d.outputBytes,
-            d.outputSha256,
-            d.auditHigh,
-            d.revisionFailed,
-            d.content,
-            d.contentSha256,
-            item.clusterId,
-            item.clusterKey,
-            keptInt,
-            item.dedupeReason,
-            item.duplicateOfVideoId,
+            ...docValues(),
             releaseTag,
             startedAt,
           );
@@ -416,22 +494,48 @@ export class WeimingziCorpusStore {
           insertedDocs++;
         } else {
           docIdsByIndex[i] = Number(existing.id);
-          const changed =
-            existing.cluster_id !== item.clusterId ||
-            existing.cluster_key !== item.clusterKey ||
-            Number(existing.kept) !== keptInt ||
-            existing.dedupe_reason !== item.dedupeReason ||
-            existing.duplicate_of_video_id !== item.duplicateOfVideoId ||
-            (releaseTag !== null && existing.release_tag !== releaseTag);
+          const existingDuration = existing.duration_sec === null ? null : Number(existing.duration_sec);
+          const existingPartCount = Math.max(1, Number(existing.part_count ?? 1));
+          const existingUploadDate = existing.upload_date === null ? null : String(existing.upload_date);
+          const existingSourceUrl = existing.source_url === null ? null : String(existing.source_url);
+          const existingDedupeReason = existing.dedupe_reason === null ? null : String(existing.dedupe_reason);
+          const existingDupOf =
+            existing.duplicate_of_video_id === null ? null : String(existing.duplicate_of_video_id);
+          const existingReleaseTag = existing.release_tag === null ? null : String(existing.release_tag);
 
-          if (changed) {
-            updateDocCluster.run(
-              item.clusterId,
-              item.clusterKey,
-              keptInt,
-              item.dedupeReason,
-              item.duplicateOfVideoId,
-              releaseTag ?? existing.release_tag,
+          const classificationInputsChanged =
+            String(existing.content_sha256) !== d.contentSha256 ||
+            String(existing.title) !== d.title ||
+            existingDuration !== d.durationSec ||
+            Number(existing.kept) !== keptInt;
+
+          const sourceChanged =
+            classificationInputsChanged ||
+            existingPartCount !== partCount ||
+            String(existing.video_key) !== d.videoKey ||
+            existingUploadDate !== d.uploadDate ||
+            existingSourceUrl !== d.sourceUrl ||
+            String(existing.source_path) !== d.polishedMdPath ||
+            String(existing.source_status) !== d.status ||
+            Number(existing.output_chars) !== d.outputChars ||
+            Number(existing.output_bytes) !== d.outputBytes ||
+            String(existing.output_sha256) !== d.outputSha256 ||
+            Number(existing.audit_high) !== d.auditHigh ||
+            Number(existing.revision_failed) !== d.revisionFailed;
+
+          const annotationChanged =
+            String(existing.cluster_id) !== item.clusterId ||
+            String(existing.cluster_key) !== item.clusterKey ||
+            existingDedupeReason !== item.dedupeReason ||
+            existingDupOf !== item.duplicateOfVideoId ||
+            (releaseTag !== null && existingReleaseTag !== releaseTag);
+
+          if (sourceChanged || annotationChanged) {
+            const stmt = classificationInputsChanged ? updateDocResetClean : updateDocPreserveClean;
+            stmt.run(
+              ...docValues(),
+              releaseTag ?? existingReleaseTag,
+              sourceChanged ? startedAt : String(existing.ingested_at),
               existing.id,
             );
             updatedDocs++;
@@ -442,6 +546,22 @@ export class WeimingziCorpusStore {
       }
 
       this.db.prepare("DELETE FROM cluster_edges").run();
+
+      let deletedDocs = 0;
+      if (input.pruneMissing) {
+        const activeIds = new Set<number>(docIdsByIndex);
+        const existingIds = (
+          this.db.prepare("SELECT id FROM documents").all() as Array<{ id: number }>
+        ).map((r) => Number(r.id));
+        const deleteDoc = this.db.prepare("DELETE FROM documents WHERE id = ?");
+        for (const id of existingIds) {
+          if (!activeIds.has(id)) {
+            deleteDoc.run(id);
+            deletedDocs++;
+          }
+        }
+      }
+
       const insertEdge = this.db.prepare(
         `INSERT INTO cluster_edges (run_id, doc_a_id, doc_b_id, kind, jaccard, containment, shared_kgrams)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -467,10 +587,10 @@ export class WeimingziCorpusStore {
       this.db
         .prepare(
           `UPDATE ingest_runs
-           SET inserted_docs = ?, updated_docs = ?, unchanged_docs = ?, finished_at = ?, status = 'completed'
+           SET inserted_docs = ?, updated_docs = ?, unchanged_docs = ?, deleted_docs = ?, finished_at = ?, status = 'completed'
            WHERE id = ?`,
         )
-        .run(insertedDocs, updatedDocs, unchangedDocs, finishedAt, runId);
+        .run(insertedDocs, updatedDocs, unchangedDocs, deletedDocs, finishedAt, runId);
 
       if (input.sourceTag) {
         this.db
@@ -483,8 +603,14 @@ export class WeimingziCorpusStore {
           .run(input.sourceRepo);
       }
 
-      return { runId, insertedDocs, updatedDocs, unchangedDocs, savedEdges };
+      return { runId, insertedDocs, updatedDocs, unchangedDocs, deletedDocs, savedEdges };
     });
+
+    if (result.deletedDocs > 0) {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+    }
+
+    return result;
   }
 
   saveCleaningResults(results: readonly CleanClassification[]): SaveCleaningResult {

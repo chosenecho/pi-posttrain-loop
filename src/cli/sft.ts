@@ -31,13 +31,16 @@ weimingzi 原子动作：
   export       阶段 3：导出正式 SFT JSONL
 
 textbook 动作：
-  status | run | export（运行 npm run sft -- textbook --help 查看选项）
+  status | questions | dialogue | export（运行 npm run sft -- textbook --help 查看选项）
 
 常用示例：
   npm run sft -- weimingzi status
   npm run sft -- weimingzi questions --profile medium --limit 10
   npm run sft -- weimingzi dialogue --profile medium --only-unjudged --concurrency 10
   npm run sft -- weimingzi export --out output/train.jsonl
+  npm run sft -- textbook questions --profile medium --limit 10
+  npm run sft -- textbook dialogue --profile medium --only-unjudged
+  npm run sft -- textbook export --out output/textbook-train.jsonl
 `;
 
 const QUESTIONS_HELP = `npm run sft -- weimingzi questions [选项]
@@ -92,7 +95,8 @@ const EXPORT_HELP = `npm run sft -- weimingzi export [选项]
   --timestamp               为输出文件名附加时间戳
   --system TEXT / --system-file PATH
   --no-generalize-tools
-  --negative-tools-ratio R
+  --no-always-declare-search 关闭默认全样本 tools 搜索声明（默认全部样本声明 web_search）
+  --negative-tools-ratio R  （仅配合 --no-always-declare-search 使用）
   --db PATH                 SQLite 路径（默认 data/weimingzi-sft-cot.sqlite）
 `;
 
@@ -262,6 +266,7 @@ async function runWeimingziSftCli(args: string[]): Promise<void> {
         system: { type: "string" },
         "system-file": { type: "string" },
         "no-generalize-tools": { type: "boolean", default: false },
+        "no-always-declare-search": { type: "boolean", default: false },
         "negative-tools-ratio": { type: "string" },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -302,6 +307,7 @@ async function runWeimingziSftCli(args: string[]): Promise<void> {
       timestamp: values.timestamp,
       systemPrompt,
       generalizeTools: !values["no-generalize-tools"],
+      alwaysDeclareSearch: !values["no-always-declare-search"],
       negativeToolsRatio: parseFloatOpt(values["negative-tools-ratio"], "--negative-tools-ratio"),
     });
     console.log(JSON.stringify(report, null, 2));

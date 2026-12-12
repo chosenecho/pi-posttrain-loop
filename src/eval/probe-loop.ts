@@ -308,6 +308,7 @@ export async function runProbeBuildLoop(options: RunProbeBuildLoopOptions): Prom
       role,
       true,
       () => runWithRetry({
+        usageRef: [runId, plan.id, slot?.id ?? 0],
         maxAttempts: callMaxAttempts,
         delayMs: callRetryDelayMs,
         signal: operationSignal,
@@ -412,8 +413,12 @@ export async function runProbeBuildLoop(options: RunProbeBuildLoopOptions): Prom
     }
   }
 
+  const scheduledSelections = concurrency > 1 && selections.length > 1
+    ? [...selections].sort((a, b) => b.source.content.length - a.source.content.length)
+    : selections;
+
   try {
-    await runConcurrentPool(selections, concurrency, async ({ source, plan: existing }, index, workerSignal) => {
+    await runConcurrentPool(scheduledSelections, concurrency, async ({ source, plan: existing }, index, workerSignal) => {
       checkAbort(workerSignal);
       const tag = `[build ${index + 1}/${sources.length} ${source.videoId}]`;
       let plan = existing;

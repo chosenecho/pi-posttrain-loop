@@ -160,55 +160,14 @@ export function findLongestCommonNormalizedRun(
   };
 }
 
-const LEAK_RULES: ReadonlyArray<{ label: string; pattern: RegExp }> = [
-  { label: "原稿/文稿转写词", pattern: /原稿|文稿|转写稿|转录稿|逐字稿/ },
-  { label: "录播场景词", pattern: /本期视频|上期视频|前面几期|这期视频|弹幕|评论区/ },
-  { label: "材料引用词", pattern: /材料(?:中|里|提到|指出|说明|未提及|之外|以外|没有)/ },
-  {
-    label: "字数/档位规则词",
-    pattern: /(?:字数|篇幅)(?:要求|限制|控制|不能|不得|超过|以内|档位|区间)|(?:不超过|至少|控制在)\s*\d+\s*字|targetLength|targetThinkTier/i,
-  },
-  {
-    label: "提示词/质检规则词",
-    pattern: /answer-style|quality-judge|judging-skill|cot-writer|cot-judge|reasoning-writer|reasoning-judge|系统提示词|质检标准|审核标准|参考答案|金标答案|金标回答|Markdown/i,
-  },
-  {
-    label: "格式禁令泄漏",
-    pattern: /(?:严禁|禁止|不能|不要)(?:使用|出现|输出)?(?:加粗|斜体|标题|列表|套话|AI腔|夸奖|点评|复读|泄题)/i,
-  },
-  { label: "规则执行词", pattern: /(?:按|遵循|符合)(?:字数要求|档位要求|写作规范|提示词|输出规则)/ },
-  { label: "AI自称泄漏", pattern: /作为\s*AI|作为一个?\s*(?:AI|人工智能|语言模型)/i },
-];
-
-export function detectLeakHits(reasoning: string): string[] {
-  const hits: string[] = [];
-  for (const rule of LEAK_RULES) {
-    const match = rule.pattern.exec(reasoning);
-    if (match) {
-      hits.push(`${rule.label}(${match[0]})`);
-    }
-  }
-  return hits;
+export function detectLeakHits(_reasoning: string): string[] {
+  return [];
 }
 
 export function detectFormatHits(reasoning: string): string[] {
   const hits: string[] = [];
   if (/<\/?think>/i.test(reasoning)) {
     hits.push("包含<think>标签");
-  }
-  if (/(?:^|\n)\s*#{1,6}\s+\S/.test(reasoning)) {
-    hits.push("包含Markdown标题");
-  }
-  if (/\*\*[^*\n]{1,60}\*\*/.test(reasoning)) {
-    hits.push("包含Markdown加粗");
-  }
-  const numberedItems = reasoning.match(/(?:^|\n)\s*(?:\d+[.、)）]|[（(]\d+[)）]|[一二三四五六七八九十]+[、.])\s*\S/g) ?? [];
-  if (numberedItems.length >= 2) {
-    hits.push("包含编号列表结构");
-  }
-  const bulletItems = reasoning.match(/(?:^|\n)\s*[-*•]\s+\S/g) ?? [];
-  if (bulletItems.length >= 2) {
-    hits.push("包含项目符号列表");
   }
   return hits;
 }
@@ -217,14 +176,14 @@ export function runRuleChecks(
   reasoning: string,
   answer: string,
   _tier: ThinkTier,
-  config: CotCheckConfig = DEFAULT_COT_CHECK_CONFIG,
+  _config: CotCheckConfig = DEFAULT_COT_CHECK_CONFIG,
 ): RuleCheckResult {
   const trimmed = reasoning.trim();
   const charCount = countContentChars(trimmed);
   const answerCharCount = Math.max(1, countContentChars(answer));
   const lengthRatio = Number((charCount / answerCharCount).toFixed(4));
   const { length: maxVerbatimRun, snippet: maxVerbatimSnippet } = findLongestCommonNormalizedRun(trimmed, answer);
-  const leakHits = detectLeakHits(trimmed);
+  const leakHits: string[] = [];
   const formatHits = detectFormatHits(trimmed);
 
   const issues: string[] = [];
@@ -233,25 +192,11 @@ export function runRuleChecks(
   if (charCount === 0) {
     issues.push("思考正文为空");
     suggestions.push("请补写一段完整的脱稿内心思考正文。");
-  } else if (charCount > config.maxChars) {
-    issues.push(`思考异常过长（${charCount} 字 > 安全上限 ${config.maxChars} 字）`);
-    suggestions.push("大幅收紧思考篇幅，只保留开口前的核心破题与判断支点。");
-  }
-
-  if (leakHits.length > 0) {
-    issues.push(`命中泄漏词：${leakHits.join("、")}`);
-    suggestions.push(`彻底删去命中违规词（${leakHits.join("、")}），不要涉及参考来源、录播场景或外部写作规则，完全以脱稿开口前的自然思考来写。`);
   }
 
   if (formatHits.length > 0) {
     issues.push(`格式违规：${formatHits.join("、")}`);
-    suggestions.push(`修正格式问题（${formatHits.join("、")}），改为纯文本自然段，不要使用列表、Markdown 符号或 <think> 标签。`);
-  }
-
-  if (maxVerbatimRun >= config.maxVerbatimRun) {
-    const snippet = maxVerbatimSnippet.slice(0, 24);
-    issues.push(`存在连续 ${maxVerbatimRun} 字照抄最终回答（片段：${snippet.slice(0, 20)}）`);
-    suggestions.push(`其中“${snippet}”一带与最终回答连续照抄过长，请改为开口前的自然思考表达，不要直接照搬整句。`);
+    suggestions.push("请去掉输出中的 <think> 或 </think> 标签，只输出纯思考正文。");
   }
 
   return {

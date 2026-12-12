@@ -152,6 +152,7 @@ ${Object.values(COT_EXPORT_PRESETS).map((p) => `  ${p.name.padEnd(16)} ${p.descr
   --no-expand-turns         关闭按轮展开
   --profile FILTER          all | ${ALL_SFT_PROFILES.join(" | ")}
   --tier LIST               short,medium,long
+  --no-always-declare-search 关闭默认全样本 tools 搜索声明（默认全部样本声明 web_search）
 
 ${EXPORT_SELECTION_HELP}
 `;
@@ -353,6 +354,7 @@ async function runWeimingziCotCli(args: string[]): Promise<void> {
         system: { type: "string" },
         "system-file": { type: "string" },
         "no-generalize-tools": { type: "boolean", default: false },
+        "no-always-declare-search": { type: "boolean", default: false },
         "negative-tools-ratio": { type: "string" },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -400,6 +402,7 @@ async function runWeimingziCotCli(args: string[]): Promise<void> {
       seed: parseIntOpt(values.seed, "--seed") ?? preset?.seed,
       systemPrompt,
       generalizeTools: !values["no-generalize-tools"],
+      alwaysDeclareSearch: !values["no-always-declare-search"],
       negativeToolsRatio: parseFloatOpt(values["negative-tools-ratio"], "--negative-tools-ratio"),
     });
     console.log(JSON.stringify({ ...(preset ? { preset: preset.name } : {}), ...report }, null, 2));

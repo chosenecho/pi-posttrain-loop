@@ -75,22 +75,21 @@ test("runDialogueBatch supports multi-turn pass, early followup stop, Turn 2 exh
   assert.deepEqual(summary.outcomes, { pass: 2, exhausted: 1, error: 1 });
 
   const samples = store.exportRunSamples(summary.runId);
-  assert.deepEqual(samples, [
-    {
-      messages: [
-        { role: "user", content: "问题一（两轮通过）" },
-        { role: "assistant", content: "问题一首轮回答" },
-        { role: "user", content: "补充反例条件" },
-        { role: "assistant", content: "问题一第二轮修订最终版" },
-      ],
-    },
-    {
-      messages: [
-        { role: "user", content: "问题二（追问停止保留1轮）" },
-        { role: "assistant", content: "问题二首轮回答" },
-      ],
-    },
+  assert.equal(samples.every((sample) => Array.isArray(sample.tools) && sample.tools.length >= 1), true);
+  assert.deepEqual(samples.map((sample) => sample.messages), [
+    [
+      { role: "user", content: "问题一（两轮通过）" },
+      { role: "assistant", content: "问题一首轮回答" },
+      { role: "user", content: "补充反例条件" },
+      { role: "assistant", content: "问题一第二轮修订最终版" },
+    ],
+    [
+      { role: "user", content: "问题二（追问停止保留1轮）" },
+      { role: "assistant", content: "问题二首轮回答" },
+    ],
   ]);
+  const pureSamples = store.exportRunSamples(summary.runId, { alwaysDeclareSearch: false });
+  assert.equal(pureSamples.every((sample) => sample.tools === undefined), true);
 });
 
 test("runDialogueBatch executes questions concurrently up to limit, isolates errors, and exports deterministically", async (t) => {

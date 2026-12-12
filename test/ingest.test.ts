@@ -8,6 +8,8 @@ import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { runCli } from "../src/cli/index.js";
 import {
+  CORPUS_SCHEMA_VERSION,
+  DEFAULT_WEIMINGZI_RELEASE_TAG,
   WeimingziCorpusStore,
   classifyCorpusDocument,
   cleanWeimingziCorpusWorkflow,
@@ -843,6 +845,426 @@ test("cleanWeimingziCorpusWorkflow annotates documents in-place without deleting
     assert.equal(status.cleaning?.byDocKind.notice, 1);
     assert.equal(status.cleaning?.byDocKind.music, 1);
     assert.equal(status.cleaning?.byDocKind.invalid, 1);
+  } finally {
+    verifyStore.close();
+  }
+});
+
+test("upstream release upgrade updates revised docs in-place without ghost rows and migrates v2 schema to v4", async (t) => {
+  assert.equal(DEFAULT_WEIMINGZI_RELEASE_TAG, "polished-base-2017.12.14-2026.11.26-r4");
+
+  const root = await tempDir(t, "ingest-upgrade-r2-r3-");
+  const corpusDb = join(root, "weimingzi-corpus.sqlite");
+
+  const doc1BodyV2 =
+    "这是第一篇哲学讲稿的旧版润色稿，讨论齐泽克与拉康符号学中的大他者、主人能指以及否定性的辩证法结构，曾在旧版存在部分审校告警。".repeat(
+      3,
+    );
+  const doc1BodyV3 =
+    "这是第一篇哲学讲稿的新版全篇精校成稿，全面修订了齐泽克与拉康符号学中的大他者、原初能指、主人能指与两种真空的辩证论述，已全部通过审校。".repeat(
+      4,
+    );
+  const doc2Body =
+    "这是第二篇保持不变的哲学讲稿，系统梳理康德《纯粹理性批判》中先天综合判断、先验感性论与范畴推演的核心框架与逻辑关系。".repeat(
+      3,
+    );
+
+  // Build a legacy v2 DB (with UNIQUE(source_group, video_id, content_sha256)) to verify seamless migration
+  const legacyDb = new DatabaseSync(corpusDb);
+  try {
+    legacyDb.exec(`
+      CREATE TABLE corpus_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO corpus_meta (key, value) VALUES ('schema_version', '2');
+      CREATE TABLE ingest_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_repo TEXT, source_tag TEXT, source_dir TEXT NOT NULL,
+        total_docs INTEGER NOT NULL DEFAULT 0, total_clusters INTEGER NOT NULL DEFAULT 0,
+        kept_docs INTEGER NOT NULL DEFAULT 0, deduped_docs INTEGER NOT NULL DEFAULT 0,
+        inserted_docs INTEGER NOT NULL DEFAULT 0, updated_docs INTEGER NOT NULL DEFAULT 0,
+        unchanged_docs INTEGER NOT NULL DEFAULT 0,
+        dedup_enabled INTEGER NOT NULL CHECK(dedup_enabled IN (0, 1)),
+        started_at TEXT NOT NULL, finished_at TEXT,
+        status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'failed'))
+      );
+      CREATE TABLE documents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_group TEXT NOT NULL, video_id TEXT NOT NULL, video_key TEXT NOT NULL,
+        upload_date TEXT, title TEXT NOT NULL, source_url TEXT, duration_sec REAL,
+        source_path TEXT NOT NULL, source_status TEXT NOT NULL,
+        output_chars INTEGER NOT NULL, output_bytes INTEGER NOT NULL, output_sha256 TEXT NOT NULL,
+        audit_high INTEGER NOT NULL DEFAULT 0, revision_failed INTEGER NOT NULL DEFAULT 0,
+        content TEXT NOT NULL, content_sha256 TEXT NOT NULL,
+        cluster_id TEXT NOT NULL, cluster_key TEXT NOT NULL,
+        kept INTEGER NOT NULL CHECK(kept IN (0, 1)),
+        dedupe_reason TEXT, duplicate_of_video_id TEXT,
+        doc_kind TEXT, usable INTEGER, exclude_reason TEXT,
+        release_tag TEXT, ingested_at TEXT NOT NULL,
+        UNIQUE(source_group, video_id, content_sha256)
+      );
+      CREATE TABLE cluster_edges (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL REFERENCES ingest_runs(id) ON DELETE CASCADE,
+        doc_a_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        doc_b_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL, jaccard REAL, containment REAL, shared_kgrams INTEGER
+      );
+    `);
+  } finally {
+    legacyDb.close();
+  }
+
+  const r2Docs: PolishedSourceDoc[] = [
+    {
+      id: 1,
+      sourceGroup: "bili_23191782",
+      videoId: "BV1upgr00001",
+      videoKey: "BV1upgr00001",
+      uploadDate: "2024-03-01",
+      title: "【四十分钟哲学】两种真空",
+      sourceUrl: "https://www.bilibili.com/video/BV1upgr00001",
+      durationSec: 300,
+      polishedMdPath: "data/polished/bili_23191782/1.md",
+      status: "completed_with_failures",
+      outputChars: doc1BodyV2.length,
+      outputBytes: Buffer.byteLength(doc1BodyV2, "utf8"),
+      outputSha256: sha256Hex(doc1BodyV2),
+      auditHigh: 2,
+      revisionFailed: 1,
+      content: `# 【四十分钟哲学】两种真空\n\n${doc1BodyV2}\n`,
+      contentSha256: sha256Hex(`# 【四十分钟哲学】两种真空\n\n${doc1BodyV2}\n`),
+    },
+    {
+      id: 2,
+      sourceGroup: "bili_23191782",
+      videoId: "BV1upgr00002",
+      videoKey: "BV1upgr00002",
+      uploadDate: "2024-03-02",
+      title: "【三十分钟哲学】康德导论",
+      sourceUrl: "https://www.bilibili.com/video/BV1upgr00002",
+      durationSec: 300,
+      polishedMdPath: "data/polished/bili_23191782/2.md",
+      status: "completed",
+      outputChars: doc2Body.length,
+      outputBytes: Buffer.byteLength(doc2Body, "utf8"),
+      outputSha256: sha256Hex(doc2Body),
+      auditHigh: 0,
+      revisionFailed: 0,
+      content: `# 【三十分钟哲学】康德导论\n\n${doc2Body}\n`,
+      contentSha256: sha256Hex(`# 【三十分钟哲学】康德导论\n\n${doc2Body}\n`),
+    },
+  ];
+
+  // 1. Seed r2 into migrated DB and run clean
+  const clusteredR2 = clusterAndDedupDocs(r2Docs, { dedup: true });
+  let originalIds: Map<string, number>;
+  const storeR2 = new WeimingziCorpusStore(corpusDb);
+  try {
+    const saved = storeR2.saveIngestBatch({
+      sourceRepo: "chosenecho/weimingzi_archive",
+      sourceTag: "polished-base-test-r2",
+      sourceDir: join(root, "r2"),
+      dedupEnabled: true,
+      totalClusters: clusteredR2.stats.totalClusters,
+      docs: clusteredR2.docs,
+      edges: clusteredR2.edges,
+    });
+    assert.equal(saved.insertedDocs, 2);
+    originalIds = new Map(storeR2.listDocuments().map((d) => [d.videoId, d.id]));
+  } finally {
+    storeR2.close();
+  }
+
+  const cleanR2 = await cleanWeimingziCorpusWorkflow({ corpusDbPath: corpusDb });
+  assert.equal(cleanR2.updatedDocs, 2);
+
+  // 2. Upgrade in-place to r3 where doc1 has revised content, status=completed, auditHigh=0, revisionFailed=0
+  const r3Docs: PolishedSourceDoc[] = [
+    {
+      ...r2Docs[0]!,
+      status: "completed",
+      outputChars: doc1BodyV3.length,
+      outputBytes: Buffer.byteLength(doc1BodyV3, "utf8"),
+      outputSha256: sha256Hex(doc1BodyV3),
+      auditHigh: 0,
+      revisionFailed: 0,
+      content: `# 【四十分钟哲学】两种真空\n\n${doc1BodyV3}\n`,
+      contentSha256: sha256Hex(`# 【四十分钟哲学】两种真空\n\n${doc1BodyV3}\n`),
+    },
+    r2Docs[1]!,
+  ];
+
+  const clusteredR3 = clusterAndDedupDocs(r3Docs, { dedup: true });
+  const storeR3 = new WeimingziCorpusStore(corpusDb);
+  try {
+    const saved = storeR3.saveIngestBatch({
+      sourceRepo: "chosenecho/weimingzi_archive",
+      sourceTag: "polished-base-test-r3",
+      sourceDir: join(root, "r3"),
+      dedupEnabled: true,
+      totalClusters: clusteredR3.stats.totalClusters,
+      docs: clusteredR3.docs,
+      edges: clusteredR3.edges,
+    });
+    assert.equal(saved.insertedDocs, 0);
+    assert.equal(saved.updatedDocs, 2);
+    assert.equal(saved.unchangedDocs, 0);
+
+    const docsAfter = storeR3.listDocuments();
+    assert.equal(docsAfter.length, 2);
+
+    const doc1 = docsAfter.find((d) => d.videoId === "BV1upgr00001")!;
+    const doc2 = docsAfter.find((d) => d.videoId === "BV1upgr00002")!;
+    assert.equal(doc1.id, originalIds.get("BV1upgr00001"));
+    assert.equal(doc2.id, originalIds.get("BV1upgr00002"));
+    assert.equal(doc1.sourceStatus, "completed");
+    assert.equal(doc1.auditHigh, 0);
+    assert.equal(doc1.revisionFailed, 0);
+    assert.equal(doc1.contentSha256, r3Docs[0]!.contentSha256);
+    assert.equal(doc1.releaseTag, "polished-base-test-r3");
+    assert.equal(doc2.releaseTag, "polished-base-test-r3");
+
+    // Revised doc has cleaning tags invalidated; unchanged doc preserves its cleaning tags
+    assert.equal(doc1.docKind, null);
+    assert.equal(doc1.usable, null);
+    assert.equal(doc2.docKind, "lecture");
+    assert.equal(doc2.usable, true);
+
+    const midStatus = storeR3.getStatus();
+    assert.equal(midStatus.schemaVersion, CORPUS_SCHEMA_VERSION);
+    assert.equal(midStatus.totalDocuments, 2);
+    assert.equal(midStatus.cleaning?.cleanedDocs, 1);
+    assert.equal(midStatus.cleaning?.uncleanedDocs, 1);
+    assert.equal(midStatus.byStatus.completed?.total, 2);
+    assert.equal(midStatus.byStatus.completed_with_failures, undefined);
+
+    // 3. Idempotent r3 rerun updates 0 rows
+    const rerun = storeR3.saveIngestBatch({
+      sourceRepo: "chosenecho/weimingzi_archive",
+      sourceTag: "polished-base-test-r3",
+      sourceDir: join(root, "r3"),
+      dedupEnabled: true,
+      totalClusters: clusteredR3.stats.totalClusters,
+      docs: clusteredR3.docs,
+      edges: clusteredR3.edges,
+    });
+    assert.equal(rerun.insertedDocs, 0);
+    assert.equal(rerun.updatedDocs, 0);
+    assert.equal(rerun.unchangedDocs, 2);
+  } finally {
+    storeR3.close();
+  }
+
+  // 4. Clean re-classifies only the invalidated doc and restores uncleanedDocs=0
+  const cleanR3 = await cleanWeimingziCorpusWorkflow({ corpusDbPath: corpusDb });
+  assert.equal(cleanR3.updatedDocs, 1);
+  assert.equal(cleanR3.unchangedDocs, 1);
+  const finalStatus = getWeimingziCorpusStatusWorkflow({ corpusDbPath: corpusDb });
+  assert.equal(finalStatus.exists, true);
+  assert.equal(finalStatus.cleaning?.cleanedDocs, 2);
+  assert.equal(finalStatus.cleaning?.uncleanedDocs, 0);
+});
+
+test("polished.db v2 (part_count, no audit columns) and r3->r4 multi-P merge prune obsolete part rows cleanly", async (t) => {
+  const root = await tempDir(t, "ingest-r4-v2-schema-");
+  const corpusDb = join(root, "weimingzi-corpus.sqlite");
+
+  const p1Body =
+    "第一分P详细讨论康德《纯粹理性批判》A版序言中的先验方法论，解释理性为何必然在形而上学问题上陷入二律背反。".repeat(3);
+  const p2Body =
+    "第二分P继续翻译并讲解B版序言里的哥白尼式革命，剖析认知主体如何以先天直观形式和范畴为自然界立法。".repeat(3);
+  const singleBody =
+    "这是一篇单P哲学讲座，完整分析黑格尔本质论中的反思规定、同一与差异以及矛盾如何推动概念自身的运动。".repeat(3);
+
+  // 1. Seed r3-style split multi-P docs (BV1mp001_p1, BV1mp001_p2) + 1 single-P doc
+  const r3Docs: PolishedSourceDoc[] = [
+    {
+      id: 1,
+      sourceGroup: "bili_23191782",
+      videoId: "BV1mp001_p1",
+      videoKey: "BV1mp001",
+      uploadDate: "2021-04-21",
+      title: "康德《纯粹理性批判》p01",
+      sourceUrl: "https://www.bilibili.com/video/BV1mp001?p=1",
+      durationSec: 600,
+      polishedMdPath: "data/polished/bili_23191782/p1.md",
+      status: "completed",
+      outputChars: p1Body.length,
+      outputBytes: Buffer.byteLength(p1Body, "utf8"),
+      outputSha256: sha256Hex(p1Body),
+      auditHigh: 1,
+      revisionFailed: 0,
+      content: `# 康德《纯粹理性批判》p01\n\n${p1Body}\n`,
+      contentSha256: sha256Hex(`# 康德《纯粹理性批判》p01\n\n${p1Body}\n`),
+    },
+    {
+      id: 2,
+      sourceGroup: "bili_23191782",
+      videoId: "BV1mp001_p2",
+      videoKey: "BV1mp001",
+      uploadDate: "2021-04-21",
+      title: "康德《纯粹理性批判》p02",
+      sourceUrl: "https://www.bilibili.com/video/BV1mp001?p=2",
+      durationSec: 600,
+      polishedMdPath: "data/polished/bili_23191782/p2.md",
+      status: "completed",
+      outputChars: p2Body.length,
+      outputBytes: Buffer.byteLength(p2Body, "utf8"),
+      outputSha256: sha256Hex(p2Body),
+      auditHigh: 0,
+      revisionFailed: 0,
+      content: `# 康德《纯粹理性批判》p02\n\n${p2Body}\n`,
+      contentSha256: sha256Hex(`# 康德《纯粹理性批判》p02\n\n${p2Body}\n`),
+    },
+    {
+      id: 3,
+      sourceGroup: "bili_23191782",
+      videoId: "BV1single01",
+      videoKey: "BV1single01",
+      uploadDate: "2022-01-01",
+      title: "黑格尔本质论",
+      sourceUrl: "https://www.bilibili.com/video/BV1single01",
+      durationSec: 600,
+      polishedMdPath: "data/polished/bili_23191782/s1.md",
+      status: "completed",
+      outputChars: singleBody.length,
+      outputBytes: Buffer.byteLength(singleBody, "utf8"),
+      outputSha256: sha256Hex(singleBody),
+      auditHigh: 0,
+      revisionFailed: 0,
+      content: `# 黑格尔本质论\n\n${singleBody}\n`,
+      contentSha256: sha256Hex(`# 黑格尔本质论\n\n${singleBody}\n`),
+    },
+  ];
+  const r3Clustered = clusterAndDedupDocs(r3Docs, { dedup: true });
+  const seedStore = new WeimingziCorpusStore(corpusDb);
+  try {
+    const saved = seedStore.saveIngestBatch({
+      sourceRepo: "chosenecho/weimingzi_archive",
+      sourceTag: "polished-base-test-r3",
+      sourceDir: join(root, "r3"),
+      dedupEnabled: true,
+      totalClusters: r3Clustered.stats.totalClusters,
+      docs: r3Clustered.docs,
+      edges: r3Clustered.edges,
+    });
+    assert.equal(saved.insertedDocs, 3);
+    assert.equal(saved.deletedDocs, 0);
+  } finally {
+    seedStore.close();
+  }
+
+  // 2. Build an extracted r4-style source dir with polished.db db_schema_version=2
+  //    (has part_count, NO audit_high / revision_failed) and merged multi-P markdown
+  const r4Extract = join(root, "r4-extracted");
+  const mergedMd = `# 康德《纯粹理性批判》\n\n## P01 A版序\n\n${p1Body}\n\n## P02 B版序\n\n${p2Body}\n`;
+  const mergedBytes = Buffer.from(mergedMd, "utf8");
+  const singleMd = `# 黑格尔本质论\n\n${singleBody}\n`;
+  const singleBytes = Buffer.from(singleMd, "utf8");
+
+  const r4Tar = createTarGz([
+    { path: "data/polished/bili_23191782/merged.md", data: mergedBytes },
+    { path: "data/polished/bili_23191782/s1.md", data: singleBytes },
+  ]);
+  await extractTarGzSafe(r4Tar, r4Extract);
+
+  const v2DbPath = join(r4Extract, "data", "db", "polished.db");
+  const v2DbDir = join(r4Extract, "data", "db");
+  await extractTarGzSafe(createTarGz([{ path: "data/db/.keep", data: Buffer.alloc(0) }]), r4Extract);
+  assert.ok(existsSync(v2DbDir));
+
+  const v2Db = new DatabaseSync(v2DbPath);
+  try {
+    v2Db.exec(`
+      CREATE TABLE polished_documents (
+        id INTEGER PRIMARY KEY,
+        source_group TEXT NOT NULL,
+        video_id TEXT NOT NULL,
+        upload_date TEXT,
+        title TEXT NOT NULL,
+        source_url TEXT,
+        duration_sec REAL,
+        part_count INTEGER NOT NULL,
+        polished_md_path TEXT NOT NULL,
+        status TEXT NOT NULL,
+        model_id TEXT,
+        input_chars INTEGER NOT NULL,
+        output_chars INTEGER NOT NULL,
+        output_bytes INTEGER NOT NULL,
+        output_sha256 TEXT NOT NULL,
+        updated_at TEXT,
+        UNIQUE(source_group, video_id)
+      );
+    `);
+    const ins = v2Db.prepare(`
+      INSERT INTO polished_documents (
+        id, source_group, video_id, upload_date, title, source_url, duration_sec, part_count,
+        polished_md_path, status, model_id, input_chars, output_chars, output_bytes, output_sha256, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    ins.run(
+      1,
+      "bili_23191782",
+      "BV1mp001",
+      "2021-04-21",
+      "康德《纯粹理性批判》",
+      "https://www.bilibili.com/video/BV1mp001",
+      null,
+      2,
+      "data/polished/bili_23191782/merged.md",
+      "completed",
+      "test-model",
+      mergedMd.length,
+      mergedMd.length,
+      mergedBytes.length,
+      sha256Buffer(mergedBytes),
+      "2026-12-04T04:48:43Z",
+    );
+    ins.run(
+      2,
+      "bili_23191782",
+      "BV1single01",
+      "2022-01-01",
+      "黑格尔本质论",
+      "https://www.bilibili.com/video/BV1single01",
+      600,
+      1,
+      "data/polished/bili_23191782/s1.md",
+      "completed",
+      "test-model",
+      singleMd.length,
+      singleMd.length,
+      singleBytes.length,
+      sha256Buffer(singleBytes),
+      "2026-12-04T04:48:43Z",
+    );
+  } finally {
+    v2Db.close();
+  }
+
+  // 3. Run full unfiltered ingest workflow over r4 sourceDir -> prunes 2 obsolete _pN rows, inserts 1 merged doc
+  const res = await runWeimingziIngestWorkflow({
+    sourceDir: r4Extract,
+    corpusDbPath: corpusDb,
+    tag: "polished-base-test-r4",
+    repo: "chosenecho/weimingzi_archive",
+  });
+  assert.equal(res.insertedDocs, 1);
+  assert.equal(res.updatedDocs, 1); // BV1single01 release_tag updated r3 -> r4
+  assert.equal(res.deletedDocs, 2); // BV1mp001_p1 and BV1mp001_p2 pruned
+  assert.equal(res.stats.totalDocs, 2);
+
+  const verifyStore = new WeimingziCorpusStore(corpusDb, { readOnly: true });
+  try {
+    const docs = verifyStore.listDocuments();
+    assert.equal(docs.length, 2);
+    const merged = docs.find((d) => d.videoId === "BV1mp001");
+    assert.ok(merged);
+    assert.equal(merged.partCount, 2);
+    assert.equal(merged.auditHigh, 0);
+    assert.equal(merged.revisionFailed, 0);
+    assert.equal(docs.some((d) => d.videoId.includes("_p")), false);
+    const status = verifyStore.getStatus();
+    assert.equal(status.latestRun?.deletedDocs, 2);
   } finally {
     verifyStore.close();
   }

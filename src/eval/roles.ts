@@ -7,6 +7,21 @@ export interface EvalPassThroughContext {
   readonly input: Record<string, unknown>;
 }
 
+function orderPrefixCacheKeys(input: Record<string, unknown>): Record<string, unknown> {
+  const ordered: Record<string, unknown> = {};
+  for (const key of ["skill", "skills", "material"] as const) {
+    if (key in input && input[key] !== undefined) {
+      ordered[key] = input[key];
+    }
+  }
+  for (const [key, value] of Object.entries(input)) {
+    if (!(key in ordered)) {
+      ordered[key] = value;
+    }
+  }
+  return ordered;
+}
+
 function makeEvalRole(options: {
   id: string;
   promptFile: string;
@@ -15,7 +30,7 @@ function makeEvalRole(options: {
   return defineRole<EvalPassThroughContext, string>({
     id: options.id,
     prompt: { kind: "file", path: join(DEFAULT_EVAL_PROMPTS_DIR, options.promptFile), label: options.label },
-    toPayload: (ctx) => ctx.input,
+    toPayload: (ctx) => orderPrefixCacheKeys(ctx.input),
     parse: (raw) => nonEmpty(raw, options.label),
   });
 }

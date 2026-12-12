@@ -1,5 +1,4 @@
-import http from "node:http";
-import https from "node:https";
+import { requestChat } from "../shared/chat-http.js";
 import { resolveApiEndpoint } from "../shared/api-config.js";
 import { createAttemptCancellation, rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
 import {
@@ -134,71 +133,6 @@ export function stripLeadingThinkBlock(text: string): string {
   return match ? match[1]!.trim() : text.trim();
 }
 
-interface RawHttpResponse {
-  status: number;
-  contentType: string;
-  bodyText: string;
-  retryAfter?: string;
-}
-
-/**
- * Uses `node:http` / `node:https` directly when no custom `fetchFn` is injected so long-running
- * non-streaming micro-batched inference servers are not aborted by undici's hard-coded 300s headersTimeout.
- */
-function postJsonViaNodeHttp(
-  endpoint: string,
-  headers: Record<string, string>,
-  body: string,
-  signal: AbortSignal,
-): Promise<RawHttpResponse> {
-  throwIfAborted(signal);
-  return new Promise((resolve, reject) => {
-    const url = new URL(endpoint);
-    const transport = url.protocol === "https:" ? https : http;
-    const payload = Buffer.from(body, "utf8");
-    let response: RawHttpResponse | undefined;
-    let failure: unknown;
-    const req = transport.request(
-      {
-        protocol: url.protocol, hostname: url.hostname, port: url.port || undefined,
-        path: `${url.pathname}${url.search}`, method: "POST",
-        headers: { ...headers, "content-length": String(payload.byteLength) },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer | string) => chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk));
-        res.on("error", (error) => { failure ??= error; req.destroy(error); });
-        res.on("end", () => {
-          const ctHeader = res.headers["content-type"];
-          const retryAfterHeader = res.headers["retry-after"];
-          response = {
-            status: res.statusCode ?? 0,
-            contentType: Array.isArray(ctHeader) ? ctHeader.join(", ") : (ctHeader ?? ""),
-            bodyText: Buffer.concat(chunks).toString("utf8"),
-            retryAfter: Array.isArray(retryAfterHeader) ? retryAfterHeader[0] : retryAfterHeader,
-          };
-        });
-      },
-    );
-    const onAbort = () => {
-      try { throwIfAborted(signal); } catch (error) { failure = error; }
-      req.destroy(failure instanceof Error ? failure : new PublicError("operation_aborted"));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    req.on("error", (error) => { failure ??= error; });
-    // Settle only after the actual request closes, including abort and response stream errors.
-    req.once("close", () => {
-      signal.removeEventListener("abort", onAbort);
-      try { throwIfAborted(signal); } catch (error) { failure = error; }
-      if (failure !== undefined) reject(failure);
-      else if (response) resolve(response);
-      else reject(new PublicError("candidate_request_failed"));
-    });
-    if (signal.aborted) onAbort();
-    else req.end(payload);
-  });
-}
-
 /**
  * Native multi-turn OpenAI-compatible `/chat/completions` client for evaluating candidate models
  * (`base`, `sft-v1`, `dpo-v1`, etc.) in exact ChatML message format without transcript leakage.
@@ -211,7 +145,9 @@ export function createOpenAiCandidateRunner(config: OpenAiCandidateConfig): Cand
 
   return async ({ messages, temperature, maxTokens, signal }) => {
     throwIfAborted(signal);
+    const queued = performance.now();
     await pacer.acquire(minIntervalMs, signal);
+    const queueMs = performance.now()-queued;
     throwIfAborted(signal);
     const cancellation = createAttemptCancellation(signal, config.timeoutMs);
     try {
@@ -230,22 +166,9 @@ export function createOpenAiCandidateRunner(config: OpenAiCandidateConfig): Cand
         stream: false,
       });
 
-      let rawResponse: RawHttpResponse;
-      if (config.fetchFn) {
-        const response = await config.fetchFn(endpoint, {
-          method: "POST", headers, body, signal: cancellation.signal,
-        });
-        rawResponse = {
-          status: response.status, contentType: response.headers.get("content-type") ?? "",
-          bodyText: await response.text(),
-          retryAfter: response.headers.get("retry-after") ?? undefined,
-        };
-      } else {
-        rawResponse = await postJsonViaNodeHttp(endpoint, headers, body, cancellation.signal);
-      }
+      const { status, contentType, bodyText, retryAfter, parsed } = await requestChat(
+        endpoint, headers, body, cancellation.signal, "eval.candidate", config.modelId, queueMs, config.fetchFn);
       throwIfAborted(cancellation.signal);
-
-      const { status, contentType, bodyText, retryAfter } = rawResponse;
       if (status === 429) {
         pacer.cooldown(parseRetryAfterMs(retryAfter) ?? Math.max(minIntervalMs * 2, 1000));
       }
@@ -258,10 +181,7 @@ export function createOpenAiCandidateRunner(config: OpenAiCandidateConfig): Cand
         throw new PublicError("candidate_html_response", { httpStatus: status });
       }
 
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(bodyText);
-      } catch {
+      if (parsed === undefined) {
         throw new PublicError("candidate_invalid_json", { httpStatus: status });
       }
 

@@ -207,6 +207,7 @@ export async function runSuiteEvaluation(
         let lastCallId: number | null = null;
         try {
           const answer = await runWithRetry({
+            usageRef: [evalRunId, item.id, turn.turnNo],
             maxAttempts: callMaxAttempts,
             delayMs: callRetryDelayMs,
             signal: workerSignal,

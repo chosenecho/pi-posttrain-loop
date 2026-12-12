@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { test, type TestContext } from "node:test";
-import { createPiClient, type EngineConfig } from "../src/engine/index.js";
+import { appendContinuationText, createPiClient, type EngineConfig } from "../src/engine/index.js";
 import { createOpenAiCandidateRunner } from "../src/eval/candidate-client.js";
 import { createWebSearchAgentTool } from "../src/shared/web-search.js";
 
@@ -243,4 +243,139 @@ test("Candidate HTTP runner paces bursts, respects 429 Retry-After cooldown, and
   assert.equal(arrivals.length, 2);
   const gapAfter429 = arrivals[1]! - arrivals[0]!;
   assert.ok(gapAfter429 >= 80, `expected cooldown >= 80ms after 429 Retry-After=0.1, got ${gapAfter429.toFixed(1)}ms`);
+});
+
+function sendChunk(
+  response: ServerResponse,
+  options: { text?: string; reasoning?: string; finishReason: "stop" | "length" },
+): void {
+  response.writeHead(200, { "Content-Type": "text/event-stream" });
+  if (options.reasoning) {
+    response.write(
+      `data: ${JSON.stringify({
+        id: "chatcmpl-cont",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "local-fixture",
+        choices: [{ index: 0, delta: { role: "assistant", reasoning_content: options.reasoning }, finish_reason: null }],
+      })}\n\n`,
+    );
+  }
+  if (options.text !== undefined) {
+    response.write(
+      `data: ${JSON.stringify({
+        id: "chatcmpl-cont",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "local-fixture",
+        choices: [{ index: 0, delta: { role: "assistant", content: options.text }, finish_reason: null }],
+      })}\n\n`,
+    );
+  }
+  response.write(
+    `data: ${JSON.stringify({
+      id: "chatcmpl-cont",
+      object: "chat.completion.chunk",
+      created: 1,
+      model: "local-fixture",
+      choices: [{ index: 0, delta: {}, finish_reason: options.finishReason }],
+    })}\n\n`,
+  );
+  response.end("data: [DONE]\n\n");
+}
+
+test("appendContinuationText trims repeated boundary overlap (>=4 chars) without stripping short coincidences", () => {
+  assert.equal(appendContinuationText("第一段结论", "第二段补充"), "第一段结论第二段补充");
+  assert.equal(
+    appendContinuationText("所以核心矛盾在于结构约束", "在于结构约束，而不是个人努力。"),
+    "所以核心矛盾在于结构约束，而不是个人努力。",
+  );
+  // Short 1–3 char overlap is preserved so legitimate repeated words/punctuation aren't eaten.
+  assert.equal(appendContinuationText("是的。", "。继续"), "是的。。继续");
+});
+
+test("Pi client auto-continues on finish_reason=length for both partial text and thinking-only truncation, preserving high thinkingLevel", async (t) => {
+  const seenBodies: Array<Record<string, unknown>> = [];
+  let scenario: "partial-text" | "thinking-only" | "exhaust" = "partial-text";
+  let turn = 0;
+
+  const baseUrl = await localApi(t, (request, response) => {
+    let raw = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk: string) => { raw += chunk; });
+    request.on("end", () => {
+      seenBodies.push(JSON.parse(raw) as Record<string, unknown>);
+      turn++;
+      if (scenario === "partial-text") {
+        if (turn === 1) {
+          sendChunk(response, { reasoning: "think-1", text: "前半段核心机制在于结构约束", finishReason: "length" });
+        } else {
+          sendChunk(response, { reasoning: "think-2", text: "在于结构约束，后半段补全收尾。", finishReason: "stop" });
+        }
+        return;
+      }
+      if (scenario === "thinking-only") {
+        if (turn === 1) {
+          sendChunk(response, { reasoning: "very long reasoning hitting 16k cap", finishReason: "length" });
+        } else {
+          sendChunk(response, { reasoning: "final concise reasoning", text: "思考截断后续跑拿到的完整回答。", finishReason: "stop" });
+        }
+        return;
+      }
+      sendChunk(response, { text: `part-${turn}`, finishReason: "length" });
+    });
+  });
+
+  const client = createPiClient(config(baseUrl, 0));
+
+  // 1) Partial text truncation -> splices with overlap dedup and keeps thinkingLevel=high
+  const res1 = await client.execute({
+    roleId: "sft.answer",
+    systemPrompt: "回答指令",
+    input: { question: "问题" },
+  });
+  assert.equal(turn, 2);
+  assert.equal(res1.text, "前半段核心机制在于结构约束，后半段补全收尾。");
+  assert.equal(res1.reasoningText, "think-1\n\nthink-2");
+  assert.equal(seenBodies[0]?.reasoning_effort, "high");
+  assert.equal(seenBodies[1]?.reasoning_effort, "high");
+
+  // 2) Thinking-only truncation (0 visible text on turn 1) -> auto-continues in same session
+  scenario = "thinking-only";
+  turn = 0;
+  const res2 = await client.execute({
+    roleId: "sft.answer",
+    systemPrompt: "回答指令",
+    input: { question: "深水问题" },
+  });
+  assert.equal(turn, 2);
+  assert.equal(res2.text, "思考截断后续跑拿到的完整回答。");
+  assert.equal(res2.reasoningText, "very long reasoning hitting 16k cap\n\nfinal concise reasoning");
+
+  // 3) Exhausting maxContinuations fails cleanly with model_incomplete
+  scenario = "exhaust";
+  turn = 0;
+  await assert.rejects(
+    client.execute({
+      roleId: "sft.answer",
+      systemPrompt: "回答指令",
+      input: { question: "无限长" },
+      maxContinuations: 1,
+    }),
+    /model_incomplete/,
+  );
+  assert.equal(turn, 2);
+
+  // 4) maxContinuations=0 disables continuation immediately
+  turn = 0;
+  await assert.rejects(
+    client.execute({
+      roleId: "sft.answer",
+      systemPrompt: "回答指令",
+      input: { question: "禁用续写" },
+      maxContinuations: 0,
+    }),
+    /model_incomplete/,
+  );
+  assert.equal(turn, 1);
 });

@@ -45,7 +45,7 @@ import {
   type SftQuestionMaterial,
 } from "./question-gen.js";
 import { DataMakerStore, formatSamplesJsonl, type DedupPolicy } from "./store/index.js";
-import { resolveDefaultSftAnswerTools, type SftAnswerToolDeps } from "./tools.js";
+import { defaultMaxSearchCallsForProfile, resolveDefaultSftAnswerTools, type SftAnswerToolDeps } from "./tools.js";
 
 export const DEFAULT_SFT_MAX_TURNS = 3;
 export const DEFAULT_SFT_MAX_ATTEMPTS = 4;
@@ -73,34 +73,21 @@ export async function getSftStatus(options: {
 
   const store = new DataMakerStore(dbPath, { readOnly: true });
   try {
-    const materials = store.listMaterials();
-    const { processedSha256s } = queryProcessedVideoIndex(store, options.profile);
-    const processedMaterials = materials.filter((m) => processedSha256s.has(m.sha256)).length;
-
-    const processedByProfile = {} as Record<SftProfile, { processedMaterials: number; unprocessedMaterials: number }>;
+    const {total, counts, unjudged} = store.progressCounts(maxTurns, options.profile);
+    const processedMaterials = counts.get(options.profile ?? null) ?? 0;
+    const processedByProfile = {} as SftStatusReport["processedByProfile"];
     for (const profile of ALL_SFT_PROFILES) {
-      const idx = queryProcessedVideoIndex(store, profile);
-      const count = materials.filter((m) => idx.processedSha256s.has(m.sha256)).length;
-      processedByProfile[profile] = {
-        processedMaterials: count,
-        unprocessedMaterials: materials.length - count,
-      };
+      const count = counts.get(profile) ?? 0;
+      processedByProfile[profile] = {processedMaterials: count, unprocessedMaterials: total - count};
     }
-
-    const unjudged = loadTargetQuestions(store, {
-      onlyUnjudged: true,
-      maxTurns,
-      generationProfile: options.profile,
-    });
-
     return {
       db: dbPath,
       ...(options.profile ? { profile: options.profile } : {}),
-      totalMaterials: materials.length,
+      totalMaterials: total,
       processedMaterials,
-      unprocessedMaterials: materials.length - processedMaterials,
+      unprocessedMaterials: total - processedMaterials,
       processedByProfile,
-      unjudgedQuestionsForMaxTurns: unjudged.length,
+      unjudgedQuestionsForMaxTurns: unjudged,
       maxTurns,
     };
   } finally {
@@ -150,7 +137,7 @@ export async function runSftQuestionWorkflow(
   const concurrency = validateConcurrency(options.concurrency ?? 10);
   const callMaxAttempts = validateCallMaxAttempts(options.callMaxAttempts ?? DEFAULT_CALL_MAX_ATTEMPTS);
   const callRetryDelayMs = validateCallRetryDelayMs(options.callRetryDelayMs ?? DEFAULT_CALL_RETRY_DELAY_MS);
-  const defaultMaxQ = profile === "trap" || profile === "search" || profile === "todo" || profile === "clarify"
+  const defaultMaxQ = profile === "trap" || profile === "todo" || profile === "clarify"
     ? 2
     : undefined;
   const maxQuestionsPerVideo = options.maxQuestionsPerVideo ?? defaultMaxQ;
@@ -174,34 +161,26 @@ export async function runSftQuestionWorkflow(
     throwIfAborted(signal);
     store.markInterruptedRuns();
 
-    const allMaterials: SftQuestionMaterial[] = options.materials
-      ? [...options.materials]
-      : store.listMaterials().map((row) => ({
-          id: row.id,
-          videoId: row.video_id,
-          content: row.content,
-          sha256: row.sha256,
-          sourcePath: row.source_path,
-        }));
-
     const videoFilter = options.videoIds && options.videoIds.length > 0
       ? new Set(options.videoIds.map((v) => v.trim()).filter(Boolean))
       : undefined;
 
-    const filtered = videoFilter
-      ? allMaterials.filter((m) => videoFilter.has(m.videoId) || videoFilter.has(extractVideoKey(m.videoId)))
-      : allMaterials;
-
-    const { processedSha256s } = queryProcessedVideoIndex(store, profile);
-    const pool = options.force
-      ? [...filtered]
-      : filtered.filter((m) => !m.sha256 || !processedSha256s.has(m.sha256));
+    const processedSha256s = options.materials && !options.force
+      ? queryProcessedVideoIndex(store, profile).processedSha256s
+      : new Set<string>();
+    const candidates = options.materials
+      ? options.materials.filter(m => !m.sha256 || !processedSha256s.has(m.sha256))
+      : store.materialKeys(options.force ? undefined : profile, options.shuffle || videoFilter ? undefined : limit);
+    const pool = videoFilter
+      ? candidates.filter(m => videoFilter.has(m.videoId) || videoFilter.has(extractVideoKey(m.videoId)))
+      : candidates;
 
     if (options.shuffle) {
       const rng = options.seed !== undefined ? createSeededRng(options.seed) : Math.random;
       shuffleInPlace(pool, rng);
     }
-    const selected = pool.slice(0, limit);
+    const keys = pool.slice(0, limit);
+    const selected = options.materials ? keys as SftQuestionMaterial[] : store.readSelected(keys.map(m => m.id!));
 
     if (selected.length === 0) {
       return {
@@ -233,7 +212,7 @@ export async function runSftQuestionWorkflow(
       callOptions: options.callOptions,
       logger,
       onProgress: options.onProgress,
-    });
+    }, processedSha256s, !options.materials);
 
     return {
       db: dbPath,
@@ -349,16 +328,16 @@ export async function runSftDialogueWorkflow(
       concurrency,
       callMaxAttempts,
       callRetryDelayMs,
-      videoId: options.videoId,
-      questionIds: options.questionIds,
-      onlyUnjudged,
-      generationProfile: options.profile,
       config: {
         mode: "live",
         profile,
         model: sanitizedModel,
         promptDirectory: assets.promptDir,
         inputSchemaVersion: "v3-decoupled-skill-input",
+        searchEnabled: Boolean(answerTools?.enableSearch && answerTools.webSearchRunner),
+        ...(answerTools?.enableSearch && answerTools.webSearchRunner
+          ? { maxSearchCalls: answerTools.maxSearchCalls ?? defaultMaxSearchCallsForProfile(profile) }
+          : {}),
       },
       exportPolicy: {
         format: "messages_jsonl",
@@ -366,7 +345,7 @@ export async function runSftDialogueWorkflow(
       },
       logger,
       onProgress: options.onProgress,
-    });
+    }, targets);
 
     return {
       db: dbPath,
@@ -399,6 +378,8 @@ export interface SftExportWorkflowOptions {
   readonly systemPrompt?: string;
   readonly generalizeTools?: boolean;
   readonly negativeToolsRatio?: number;
+  /** Declare `web_search` in every exported sample's `tools` array (default true). */
+  readonly alwaysDeclareSearch?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -449,6 +430,7 @@ export async function runSftExportWorkflow(
       systemPrompt: options.systemPrompt,
       generalizeTools: options.generalizeTools,
       negativeToolsRatio: options.negativeToolsRatio,
+      alwaysDeclareSearch: options.alwaysDeclareSearch,
     });
 
     const trainJsonl = formatSamplesJsonl(merged.train.map((r) => r.sample));
@@ -472,6 +454,7 @@ export async function runSftExportWorkflow(
       trainSamples: merged.train.length,
       valSamples: merged.val.length,
       hasSystemPrompt: options.systemPrompt !== undefined,
+      alwaysDeclareSearch: options.alwaysDeclareSearch ?? true,
       shuffled: Boolean(options.shuffle),
       ...(options.seed !== undefined ? { seed: options.seed } : {}),
       out: outPath,

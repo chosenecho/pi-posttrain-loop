@@ -243,6 +243,13 @@ export interface SftAnswerToolDeps {
   readonly extraTools?: (ctx: SftAnswerContext, hooks: ToolRuntimeHooks) => readonly AgentTool[];
 }
 
+/** Tiered per-turn `web_search` call budget by profile: 1 for short/trap, 2 for medium/long/xlong, 3 for tool profiles. */
+export function defaultMaxSearchCallsForProfile(profile?: SftProfile): number {
+  if (profile === "short" || profile === "trap") return 1;
+  if (profile === "medium" || profile === "long" || profile === "xlong") return 2;
+  return 3;
+}
+
 export function resolveSftToolMounts(
   profileName: SftProfile | undefined,
   questionMode: QuestionMode | undefined,
@@ -259,7 +266,7 @@ export function computeSftAnswerMaxToolRounds(
   deps: SftAnswerToolDeps | undefined,
 ): number {
   if (!deps) return 0;
-  const maxSearchCalls = Math.max(1, Math.floor(deps.maxSearchCalls ?? 3));
+  const maxSearchCalls = Math.max(1, Math.floor(deps.maxSearchCalls ?? defaultMaxSearchCallsForProfile(deps.profile)));
   const maxTodoCalls = Math.max(1, Math.floor(deps.maxTodoCalls ?? 12));
   const maxClarifyCalls = Math.max(1, Math.floor(deps.maxClarifyCalls ?? 1));
   const { mountTodo, mountClarify } = resolveSftToolMounts(deps.profile, ctx.questionMode);
@@ -267,7 +274,7 @@ export function computeSftAnswerMaxToolRounds(
   if (!mountTodo && !mountClarify && !(enableSearch && deps.webSearchRunner) && !deps.extraTools) {
     return 0;
   }
-  return (mountTodo ? maxTodoCalls : 0) + (mountClarify ? maxClarifyCalls : 0) + maxSearchCalls + 2;
+  return (mountTodo ? maxTodoCalls : 0) + (mountClarify ? maxClarifyCalls : 0) + (enableSearch && deps.webSearchRunner ? maxSearchCalls : 0) + 2;
 }
 
 export function buildSftAnswerTools(
@@ -277,7 +284,7 @@ export function buildSftAnswerTools(
 ): AgentTool[] {
   if (!deps) return [];
   const tools: AgentTool[] = [];
-  const maxSearchCalls = Math.max(1, Math.floor(deps.maxSearchCalls ?? 3));
+  const maxSearchCalls = Math.max(1, Math.floor(deps.maxSearchCalls ?? defaultMaxSearchCallsForProfile(deps.profile)));
   const maxTodoCalls = Math.max(1, Math.floor(deps.maxTodoCalls ?? 12));
   const maxClarifyCalls = Math.max(1, Math.floor(deps.maxClarifyCalls ?? 1));
   const enableSearch = deps.enableSearch ?? Boolean(deps.webSearchRunner);
@@ -327,16 +334,18 @@ export function buildSftAnswerTools(
 export function resolveDefaultSftAnswerTools(options: {
   profile?: SftProfile;
   enableSearch?: boolean;
+  maxSearchCalls?: number;
   webSearchRunner?: WebSearchRunner;
   simulatorClient: PiClient;
 }): SftAnswerToolDeps | undefined {
   const enableSearch = options.enableSearch ?? true;
-  const isToolProfile = options.profile === "search" || options.profile === "todo" || options.profile === "clarify";
-  const effectiveSearch = enableSearch || options.profile === "search";
+  const isToolProfile = options.profile === "todo" || options.profile === "clarify";
+  const effectiveSearch = enableSearch;
   if (!isToolProfile && !effectiveSearch) return undefined;
   return {
     profile: options.profile,
     enableSearch: effectiveSearch,
+    ...(effectiveSearch ? { maxSearchCalls: options.maxSearchCalls ?? defaultMaxSearchCallsForProfile(options.profile) } : {}),
     webSearchRunner: effectiveSearch ? (options.webSearchRunner ?? createMagpieWebSearchRunner()) : undefined,
     simulatorClient: options.simulatorClient,
   };

@@ -133,10 +133,9 @@ export class EvalBatchRepo {
       SELECT id,eval_run_id,suite_item_id,turn_no,input_json,output_text,error
       FROM eval_predictions WHERE eval_run_id=? ORDER BY suite_item_id,turn_no
     `).all(evalRunId);
-    const validIds = predictions.filter(row => !row.error && String(row.output_text ?? "").trim())
-      .map(row => Number(row.id));
-    if (targetIds.length !== validIds.length || new Set(targetIds).size !== targetIds.length
-      || targetIds.some(id => !validIds.includes(id))) fail("batch_target_invalid");
+    const validIds = new Set(predictions.filter(row => !row.error && String(row.output_text ?? "").trim())
+      .map(row => Number(row.id)));
+    if (targetIds.length !== validIds.size || targetIds.some(id => !validIds.delete(id))) fail("batch_target_invalid");
     return hash([targetIds, predictions]);
   }
 
@@ -288,12 +287,14 @@ export class EvalBatchRepo {
 
   private assertComplete(batch: BatchRecord): void {
     const rows = this.listBatchResults(batch.id);
+    const scores = new Map(rows.filter(row => row.stage === "score").map(row => [row.targetId, row.data]));
+    const answered = new Set(rows.filter(row => row.stage === "bare" && typeof row.data.bareAnswer === "string")
+      .map(row => row.targetId));
     for (const target of batch.targetIds) {
-      const score = rows.find(row => row.targetId === target && row.stage === "score");
-      if (!score || typeof score.data.score !== "number" || !Number.isFinite(score.data.score)
-        || typeof score.data.behaviorOk !== "boolean") fail("batch_incomplete");
-      if (batch.kind === "calibration" && typeof score.data.bareAnswer !== "string"
-        && !rows.some(row => row.targetId === target && row.stage === "bare" && typeof row.data.bareAnswer === "string")) {
+      const score = scores.get(target);
+      if (!score || typeof score.score !== "number" || !Number.isFinite(score.score)
+        || typeof score.behaviorOk !== "boolean") fail("batch_incomplete");
+      if (batch.kind === "calibration" && typeof score.bareAnswer !== "string" && !answered.has(target)) {
         fail("batch_incomplete");
       }
     }

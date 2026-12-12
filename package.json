@@ -5,13 +5,27 @@
   "type": "module",
   "description": "Pi Agent loop for post-training SFT synthesis, blind CoT reasoning backfill, and adversarial evaluation backed by SQLite.",
   "license": "MIT",
-  "engines": { "node": ">=22.19.0" },
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "scripts": {
     "ingest": "node --env-file-if-exists=.env --import tsx src/cli/index.ts ingest",
+    "cpt": "node --env-file-if-exists=.env --import tsx src/cli/index.ts cpt",
     "sft": "node --env-file-if-exists=.env --import tsx src/cli/index.ts sft",
     "cot": "node --env-file-if-exists=.env --import tsx src/cli/index.ts cot",
+    "dpo": "node --env-file-if-exists=.env --import tsx src/cli/index.ts dpo",
     "eval": "node --env-file-if-exists=.env --import tsx src/cli/index.ts eval",
     "status": "node --env-file-if-exists=.env --import tsx src/cli/index.ts status",
+    "verify:publication": "node --import tsx scripts/verify-output-publication.mjs",
+    "test:mutations": "node bench/mutations.mjs",
+    "test:properties": "node bench/properties.mjs",
+    "bench": "node --import tsx bench/run.mjs",
+    "bench:offline": "node --import tsx bench/offline.mjs",
+    "bench:usage": "node --import tsx bench/usage.mjs",
+    "bench:experiments": "node --import tsx bench/experiments.mjs",
+    "bench:selection": "node --import tsx bench/selection.mjs",
+    "bench:size": "node bench/size.mjs",
+    "bench:snapshot": "node bench/snapshot.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts",
     "check:ts": "npm run typecheck && npm test",
@@ -24,6 +38,7 @@
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "fast-check": "4.11.0",
     "tsx": "^4.20.0",
     "typescript": "^5.9.0"
   }

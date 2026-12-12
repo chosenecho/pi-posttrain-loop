@@ -1,4 +1,6 @@
 export {
+  DEFAULT_MAX_CONTINUATIONS,
+  MAX_CONTINUATIONS_LIMIT,
   THINKING_LEVELS,
   envInteger,
   parseOptionalInt,
@@ -40,6 +42,7 @@ export {
 } from "./tool-audit.js";
 
 export {
+  appendContinuationText,
   callRole,
   createPiClient,
   type CreatePiClientOptions,

@@ -51,6 +51,7 @@ export interface TextbookDialogueOptions {
   promptsDir?: string;
   boundRoles?: BoundTextbookRoles;
   runIdentity?: string;
+  usageRef?: readonly number[];
   maxTurns?: number;
   maxAttempts?: number;
   maxTaskMs?: number;
@@ -120,11 +121,11 @@ function explicitResults(answer: string, givens: string): string[] {
       /^(?:(?:\\[)\]]|\$)\s*)?(?:[；;。，,]|$)/.test(after)) return false;
     if (/(?:当|若|令|设|取|定义)\s*[A-Za-z][A-Za-z_{}]*\s*=$/.test(before) && /^(?:时|[，,；;。])/.test(after)) return false;
     return /(?:[=≈]|约(?:为)?|等于|算得|得到|结果为|约合|\babout)$/i.test(before) ||
-      /^(?:%|°|Ω|℃|瓦|焦|伏|安培|欧姆|千克|毫米|厘米|毫升|牛顿|秒|小时|倍|[kMGTmunµμ]?(?:Hz|Pa|W|V|A|F|J|N|Ω|K|m|s|g|L)\b)/.test(after);
+      /^(?:%|°|Ω|℃|瓦|焦|伏|安培|欧姆|千克|毫米|厘米|毫升|牛顿|秒|小时|倍|[kMGTmunµμ]?(?:Hz|Pa|Wb|W|V|A|F|H|S|T|J|N|Ω|ohm|K|m|s|g|L)\b)/.test(after);
   }).map((match) => match[0]);
 }
 
-function renderAnswer(template: string, ledger: readonly LedgerEntry[], givens: string) {
+export function renderAnswer(template: string, ledger: readonly LedgerEntry[], givens: string) {
   const issues: ValidationIssue[] = [];
   const byId = new Map(ledger.map((entry) => [entry.id, entry]));
   const used = new Set<string>();
@@ -247,6 +248,7 @@ async function runDialogue(options: TextbookDialogueOptions): Promise<TextbookDi
     let rawText: string;
     try {
       const result = await runWithRetry({
+        usageRef: options.usageRef,
         maxAttempts: callMaxAttempts,
         delayMs: DEFAULT_CALL_RETRY_DELAY_MS,
         signal: stage.signal,

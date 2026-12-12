@@ -2,6 +2,8 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+// Keep generated counterexamples in ignored output.
+process.env.HYPOTHESIS_STORAGE_DIRECTORY ??= fileURLToPath(new URL("../output/hypothesis", import.meta.url));
 const explicit = process.env.PYTHON?.trim();
 const candidates = explicit
   ? [{ command: explicit, prefix: [] }]
@@ -30,6 +32,7 @@ if (!interpreter) {
 
 const suites = [
   ["scripts", "test_publish_modelscope.py"],
+  ["scripts/tests", "test_*.py"],
 ];
 for (const [directory, pattern] of suites) {
   const result = spawnSync(interpreter.command, [

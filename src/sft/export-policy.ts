@@ -13,9 +13,12 @@ export interface ExportRunCandidate {
   exportPolicy: Record<string, unknown>;
 }
 
-/** Filters out incomplete, imported/demo, placeholder-rubric, or non-SFT runs. */
+/** Filters out incomplete, imported/demo, placeholder-rubric, or non-SFT runs.
+ * Interrupted runs are eligible because `results` rows are only committed atomically
+ * after a question passes every turn; unfinished items have no `results` rows.
+ */
 export function isFormalTrainingRun(run: ExportRunCandidate): boolean {
-  return run.kind === "answer_judge" && run.status === "completed"
+  return run.kind === "answer_judge" && (run.status === "completed" || run.status === "interrupted")
     && !run.importKey
     && (run.config?.mode === undefined || ["live", "sqlite-batch", "sqlite-judge", "sqlite-batch-no-skill", "sqlite-judge-no-skill"].includes(String(run.config.mode)))
     && (run.exportPolicy.training_enabled === true || run.exportPolicy.training_enabled === 1)
@@ -24,7 +27,7 @@ export function isFormalTrainingRun(run: ExportRunCandidate): boolean {
 
 export function assertFormalTrainingRun(run: ExportRunCandidate): void {
   if (!isFormalTrainingRun(run)) {
-    throw new Error(`run_id=${run.id} 不具备正式训练导出资格（要求 live、completed、training_enabled）`);
+    throw new Error(`run_id=${run.id} 不具备正式训练导出资格（要求 live、completed/interrupted、training_enabled）`);
   }
 }
 
@@ -34,8 +37,22 @@ interface ExportCandidates {
   materialVideoKeys: ReadonlyMap<number, { videoKey: string }>;
 }
 
-function groupResults(rows: readonly ResultTurnRow[]): Map<number, ResultTurnRow[]> {
-  const grouped = new Map<number, ResultTurnRow[]>();
+export function selectVersions<T extends {runId:number}>(byQuestion: Map<number,T[]>, dedup: MergedExportOptions["dedup"]) {
+  const selected: T[] = [];
+  const conflicts: string[] = [];
+  let duplicateQuestionsResolved = 0;
+  for (const [id, versions] of [...byQuestion].sort(([a],[b])=>a-b)) {
+    versions.sort((a,b)=>a.runId-b.runId);
+    if (versions.length>1 && dedup==="error") conflicts.push(`q${id} (runs: ${versions.map(v=>v.runId).join(",")})`);
+    duplicateQuestionsResolved += versions.length-1;
+    selected.push(dedup==="latest" ? versions.at(-1)! : versions[0]!);
+  }
+  if (conflicts.length) throw new Error(`发现同题多版本冲突（--dedup error）：${conflicts.join("; ")}`);
+  return {selected, duplicateQuestionsResolved};
+}
+
+export function groupResults<T extends {result_id:number}>(rows: readonly T[]): Map<number, T[]> {
+  const grouped = new Map<number,T[]>();
   for (const row of rows) {
     const list = grouped.get(row.result_id);
     if (list) list.push(row);
@@ -59,7 +76,7 @@ function buildSampleLine(turns: ResultTurnRow[], toolStepsByAttempt: ReadonlyMap
   const runProfile = firstTurn?.run_profile ?? undefined;
   const questionMode = firstTurn?.question_mode ?? undefined;
   const needsToolDefs = allSteps.length > 0 || Boolean(options.alwaysDeclareSearch)
-    || runProfile === "search" || runProfile === "todo" || runProfile === "clarify"
+    || runProfile === "todo" || runProfile === "clarify"
     || questionMode === "todo_plan" || questionMode === "clarify_question";
   const variant = needsToolDefs ? pickWebSearchToolVariant(options.toolRng, options.generalizeTools) : undefined;
   const messages: TrainingMessage[] = [];
@@ -72,8 +89,16 @@ function buildSampleLine(turns: ResultTurnRow[], toolStepsByAttempt: ReadonlyMap
     }
     messages.push({ role: "assistant", content: turn.assistant_content });
   }
+  const includeNegativeTodo = Boolean(options.alwaysDeclareSearch) && options.toolRng() < 0.3;
+  const includeNegativeClarify = Boolean(options.alwaysDeclareSearch) && options.toolRng() < 0.3;
   const toolDefs = needsToolDefs ? buildSampleToolDefinitions({
-    steps: allSteps, searchVariant: variant, profile: runProfile, questionMode, alwaysIncludeSearch: options.alwaysDeclareSearch,
+    steps: allSteps,
+    searchVariant: variant,
+    profile: runProfile,
+    questionMode,
+    alwaysIncludeSearch: options.alwaysDeclareSearch,
+    includeNegativeTodo,
+    includeNegativeClarify,
   }) : [];
   return toolDefs.length > 0 ? { tools: toolDefs, messages } : { messages };
 }
@@ -81,8 +106,9 @@ function buildSampleLine(turns: ResultTurnRow[], toolStepsByAttempt: ReadonlyMap
 export function projectRunSamples(rows: readonly ResultTurnRow[], toolStepsByAttempt: ReadonlyMap<number, ToolStep[]>, options: ExportOptions): TrainingSampleLine[] {
   const systemPrompt = options.systemPrompt !== undefined ? nonEmpty(options.systemPrompt, "systemPrompt") : undefined;
   const generalizeTools = options.generalizeTools ?? true;
+  const alwaysDeclareSearch = options.alwaysDeclareSearch ?? true;
   const toolRng = createSeededRng(options.seed ?? 42);
-  return [...groupResults(rows).values()].map((turns) => buildSampleLine(turns, toolStepsByAttempt, { systemPrompt, generalizeTools, toolRng }));
+  return [...groupResults(rows).values()].map((turns) => buildSampleLine(turns, toolStepsByAttempt, { systemPrompt, generalizeTools, alwaysDeclareSearch, toolRng }));
 }
 
 /** Own selection, projection, RNG consumption, dedup and video validation splitting without a database. */
@@ -123,6 +149,7 @@ export function createMergedExportPolicy(options: MergedExportOptions): {
     },
     project({ rows, toolStepsByAttempt, materialVideoKeys }) {
       const generalizeTools = options.generalizeTools ?? true;
+      const alwaysDeclareSearch = options.alwaysDeclareSearch ?? true;
       const negativeToolsRatio = options.negativeToolsRatio ?? 0;
       if (!Number.isFinite(negativeToolsRatio) || negativeToolsRatio < 0 || negativeToolsRatio > 1) throw new Error("negativeToolsRatio 必须是 [0, 1] 之间的小数");
       const toolRng = createSeededRng((options.seed ?? 42) + 1009);
@@ -130,7 +157,7 @@ export function createMergedExportPolicy(options: MergedExportOptions): {
       // Projection precedes dedup deliberately: discarded versions still consume tool RNG values.
       for (const turns of groupResults(rows).values()) {
         const first = turns[0]!;
-        let sample = buildSampleLine(turns, toolStepsByAttempt, { systemPrompt, generalizeTools, toolRng });
+        let sample = buildSampleLine(turns, toolStepsByAttempt, { systemPrompt, generalizeTools, alwaysDeclareSearch, toolRng });
         if (!sample.tools && negativeToolsRatio > 0 && toolRng() < negativeToolsRatio) sample = attachNegativeToolDeclaration(sample, toolRng, generalizeTools);
         const record: MergedExportRecord = {
           resultId: Number(first.result_id), runId: Number(first.run_id), questionId: Number(first.question_id),
@@ -140,18 +167,7 @@ export function createMergedExportPolicy(options: MergedExportOptions): {
         if (list) list.push(record);
         else byQuestion.set(record.questionId, [record]);
       }
-      const selected: MergedExportRecord[] = [];
-      let duplicateQuestionsResolved = 0;
-      const conflicts: string[] = [];
-      for (const [questionId, list] of [...byQuestion.entries()].sort((a, b) => a[0] - b[0])) {
-        list.sort((a, b) => a.runId - b.runId);
-        if (list.length > 1) {
-          if (dedup === "error") { conflicts.push(`q${questionId} (runs: ${list.map((r) => r.runId).join(",")})`); continue; }
-          duplicateQuestionsResolved += list.length - 1;
-          selected.push(dedup === "latest" ? list[list.length - 1]! : list[0]!);
-        } else selected.push(list[0]!);
-      }
-      if (conflicts.length > 0) throw new Error(`发现同题多版本冲突（--dedup error）：${conflicts.join("; ")}`);
+      const {selected, duplicateQuestionsResolved} = selectVersions(byQuestion, dedup);
       const rng = options.seed !== undefined ? createSeededRng(options.seed) : Math.random;
       const allMaterials = [...new Set(selected.map((record) => record.materialId))].sort((a, b) => a - b);
       const videoKey = (materialId: number) => materialVideoKeys.get(materialId)?.videoKey ?? String(materialId);

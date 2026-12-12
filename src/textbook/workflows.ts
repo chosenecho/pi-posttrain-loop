@@ -13,6 +13,7 @@ import { protectedDatabaseFiles, resolveAndValidateOutputPlan } from "../shared/
 import {
   DEFAULT_EVAL_DB,
   DEFAULT_MAIN_DB,
+  DEFAULT_TEXTBOOK_CORPUS_DB,
   DEFAULT_TEXTBOOK_DB,
   DEFAULT_WEIMINGZI_CORPUS_DB,
 } from "../shared/paths.js";
@@ -26,6 +27,7 @@ import {
 } from "./dialogue.js";
 import type { TextbookBook } from "./safety.js";
 import {
+  TEXTBOOK_PROFILES,
   TextbookDuplicateQuestionError,
   TextbookStore,
   type TextbookBookRecord,
@@ -80,7 +82,7 @@ export async function generateTextbookBatch(
   const poolSignal = combineSignals(options.signal, store.signal);
   const totals: TextbookBatchSummary = { attempted: 0, passed: 0, dropped: 0 };
 
-  for (const { record, book } of entries) {
+  for (const [bookIndex, { record, book }] of entries.entries()) {
     if (options.bookId && record.bookId !== options.bookId) continue;
     const groups = [...chapterGroups(book, options.scope)];
     await runConcurrentPool(groups, concurrency, async (chapterIndexes, _index, signal) => {
@@ -116,6 +118,7 @@ export async function generateTextbookBatch(
           scope: chapterIndexes.length === 1 ? "single" : "cross",
           boundRoles: roles,
           runIdentity: options.runIdentity?.(),
+          usageRef: [bookIndex, ...chapterIndexes],
           checkpoint,
           onCheckpoint: (state) => {
             try { store.saveCheckpoint(claim, state); }
@@ -164,7 +167,7 @@ export async function generateTextbookBatch(
 }
 
 /** Read-only status inspection over `textbook.sqlite`. */
-export function getTextbookStatus(options: { dbPath?: string } = {}): TextbookStatusSummary & { db: string } {
+export function getTextbookStatus(options: { dbPath?: string } = {}): TextbookStatusSummary & { db: string; profiles: ReturnType<TextbookStore["listProfiles"]> } {
   const dbPath = resolve(options.dbPath ?? DEFAULT_TEXTBOOK_DB);
   if (!existsSync(dbPath)) {
     return {
@@ -177,6 +180,7 @@ export function getTextbookStatus(options: { dbPath?: string } = {}): TextbookSt
       failedTasks: 0,
       runningTasks: 0,
       books: [],
+      profiles: TEXTBOOK_PROFILES.map((profile) => ({ profile, total: 0, unjudged: 0, passed: 0, dropped: 0 })),
     };
   }
   const store = new TextbookStore(dbPath, { readOnly: true });
@@ -184,6 +188,7 @@ export function getTextbookStatus(options: { dbPath?: string } = {}): TextbookSt
     return {
       db: dbPath,
       ...store.getStatusSummary(),
+      profiles: store.listProfiles(),
     };
   } finally {
     store.close();
@@ -206,7 +211,7 @@ export interface RunTextbookWorkflowOptions {
 }
 
 export async function runTextbookWorkflow(options: RunTextbookWorkflowOptions = {}): Promise<TextbookBatchSummary & { db: string }> {
-  const protectedDbs = protectedDatabaseFiles(DEFAULT_WEIMINGZI_CORPUS_DB, DEFAULT_MAIN_DB, DEFAULT_EVAL_DB);
+  const protectedDbs = protectedDatabaseFiles(DEFAULT_WEIMINGZI_CORPUS_DB, DEFAULT_MAIN_DB, DEFAULT_EVAL_DB, DEFAULT_TEXTBOOK_CORPUS_DB);
   const { db } = resolveAndValidateOutputPlan({ db: options.dbPath ?? DEFAULT_TEXTBOOK_DB }, protectedDbs);
   if (!existsSync(db)) {
     throw new Error(`教材库不存在：${db}（请先通过语料接入将教材书目写入 textbook.sqlite）`);
@@ -257,11 +262,11 @@ export async function runTextbookWorkflow(options: RunTextbookWorkflowOptions = 
 }
 
 export function exportTextbookWorkflow(options: { dbPath?: string; outPath: string }): { db: string; out: string; exported: number } {
-  const protectedDbs = protectedDatabaseFiles(DEFAULT_WEIMINGZI_CORPUS_DB, DEFAULT_MAIN_DB, DEFAULT_EVAL_DB);
+  const protectedDbs = protectedDatabaseFiles(DEFAULT_WEIMINGZI_CORPUS_DB, DEFAULT_MAIN_DB, DEFAULT_EVAL_DB, DEFAULT_TEXTBOOK_CORPUS_DB);
   const { db } = resolveAndValidateOutputPlan({ db: options.dbPath ?? DEFAULT_TEXTBOOK_DB }, protectedDbs);
-  const { out } = resolveAndValidateOutputPlan({ out: options.outPath }, [...protectedDbs, ...protectedDatabaseFiles(db)]);
+  const { out } = resolveAndValidateOutputPlan({ out: options.outPath }, [...protectedDbs, ...protectedDatabaseFiles(db, DEFAULT_TEXTBOOK_DB)]);
   if (!existsSync(db)) {
-    throw new Error(`教材库不存在：${db}（请先初始化教材库并运行 textbook run）`);
+    throw new Error(`教材库不存在：${db}（请先准备材料，再运行 textbook questions 和 textbook dialogue）`);
   }
   const store = new TextbookStore(db, { readOnly: true });
   try {
