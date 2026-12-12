@@ -6,6 +6,12 @@ import { nowIso } from "../../shared/utils.js";
 import type { DpoSampleRuleResult } from "../rules.js";
 import { DPO_SCHEMA_SQL, DPO_SCHEMA_VERSION } from "./schema-sql.js";
 
+// Older judges could accept a decisive winner with a tie margin.
+const contradictoryAcceptance = `decision = 'accept' AND (
+  json_extract(raw_json, '$.forward.margin') IS 'tie' OR
+  json_extract(raw_json, '$.reverse.margin') IS 'tie'
+)`;
+
 export type DpoRunStatus = "running" | "completed" | "interrupted" | "error";
 export type DpoSampleStatus = "ok" | "broken" | "error";
 export type DpoPairWinner = "A" | "B" | "tie";
@@ -366,6 +372,11 @@ export class DpoStore {
     return Number(res.lastInsertRowid);
   }
 
+  resumeSampleRun(runId: number): void {
+    this.db.prepare("UPDATE dpo_sample_runs SET status = 'running', finished_at = NULL, error = NULL WHERE id = ?")
+      .run(runId);
+  }
+
   finishSampleRun(runId: number, status: Exclude<DpoRunStatus, "running">, error?: string | null): void {
     this.db
       .prepare("UPDATE dpo_sample_runs SET status = ?, finished_at = ?, error = ? WHERE id = ?")
@@ -425,8 +436,9 @@ export class DpoStore {
           rule_json = excluded.rule_json,
           error = excluded.error,
           created_at = excluded.created_at
+        RETURNING id
       `)
-      .run(
+      .get(
         input.sampleRunId,
         input.promptId,
         input.sampleIndex,
@@ -439,7 +451,7 @@ export class DpoStore {
         input.error ?? null,
         nowIso(),
       );
-    return Number(res.lastInsertRowid);
+    return Number(res!.id);
   }
 
   completedSampleKeys(sampleRunId: number): Set<string> {
@@ -500,6 +512,11 @@ export class DpoStore {
         nowIso(),
       );
     return Number(res.lastInsertRowid);
+  }
+
+  resumeJudgeRun(runId: number): void {
+    this.db.prepare("UPDATE dpo_judge_runs SET status = 'running', finished_at = NULL, error = NULL WHERE id = ?")
+      .run(runId);
   }
 
   finishJudgeRun(runId: number, status: Exclude<DpoRunStatus, "running">, error?: string | null): void {
@@ -587,6 +604,7 @@ export class DpoStore {
     const rows = this.db.prepare(`
       SELECT prompt_id, decision, json_extract(raw_json, '$.inputHash') AS hash
       FROM dpo_pairs WHERE judge_run_id=? AND forward_winner IS NOT NULL AND reverse_winner IS NOT NULL
+        AND NOT (${contradictoryAcceptance})
     `).all(judgeRunId);
     return new Map(rows.map(row => [Number(row.prompt_id), {hash:row.hash, decision:row.decision}]));
   }
@@ -639,6 +657,9 @@ export class DpoStore {
   }
 
   listAcceptedPairBundles(judgeRunId: number, options: { profile?: string; limit?: number } = {}): DpoAcceptedPairBundle[] {
+    if (this.db.prepare(`SELECT 1 FROM dpo_pairs WHERE judge_run_id = ? AND ${contradictoryAcceptance} LIMIT 1`).get(judgeRunId)) {
+      throw new Error(`Contradictory margin in judge_run_id=${judgeRunId}. Re-judge before exporting.`);
+    }
     const clauses = ["p.judge_run_id = ?", "p.decision = 'accept'", "p.chosen_sample_id IS NOT NULL", "p.rejected_sample_id IS NOT NULL"];
     const params: Array<string | number> = [judgeRunId];
     if (options.profile && options.profile !== "all") {

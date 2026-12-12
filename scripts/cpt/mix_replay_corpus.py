@@ -421,6 +421,15 @@ def _write_split(path: Path, rows: list[dict[str, Any]]) -> tuple[int, int]:
     return chars, tokens
 
 
+def _validate_outputs(outputs: Sequence[Path], inputs: Sequence[Path]) -> None:
+    protected = {path.resolve() for path in inputs}
+    for output in outputs:
+        path = output.resolve()
+        if path in protected or (path.exists() and any(p.exists() and path.samefile(p) for p in protected)):
+            raise ValueError(f"output_path_conflict: {output} aliases an input or another output")
+        protected.add(path)
+
+
 def mix_replay_corpus(
     *,
     domain_jsonl: Path,
@@ -444,6 +453,16 @@ def mix_replay_corpus(
     if not replay_specs:
         raise ValueError("At least one replay source must be configured")
 
+    inputs = [domain_jsonl, *decontam_files]
+    inputs.extend(spec.local_path for spec in replay_specs if spec.local_path is not None)
+    if heldout_jsonl is not None:
+        if not heldout_jsonl.is_file():
+            raise FileNotFoundError(f"--heldout must be an existing file: {heldout_jsonl}")
+        inputs.append(heldout_jsonl)
+    if cpt_db is not None:
+        inputs.extend(Path(str(cpt_db) + suffix) for suffix in ("", "-wal", "-shm", "-journal"))
+    _validate_outputs([out_train, out_general_val, out_manifest], inputs)
+
     all_train = load_domain_records(domain_jsonl, tier_a_upsample=tier_a_upsample, seed=seed)
     domain_tokens = sum(r["est_tokens"] for r in all_train)
     if domain_tokens <= 0:
@@ -457,7 +476,7 @@ def mix_replay_corpus(
     # Build 13-gram decontamination index
     decontam = ThirteenGramIndex(n=13)
     decontam_sources: list[dict[str, Any]] = []
-    if heldout_jsonl is not None and heldout_jsonl.exists() and heldout_jsonl.stat().st_size > 0:
+    if heldout_jsonl is not None and heldout_jsonl.stat().st_size > 0:
         docs = decontam.add_file(heldout_jsonl)
         decontam_sources.append({"path": str(heldout_jsonl.resolve()), "docs": docs})
     for df in decontam_files:

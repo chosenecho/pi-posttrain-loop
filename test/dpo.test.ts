@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { parseDpoPairwiseDecision } from "../src/dpo/roles.js";
 import type { PiClient } from "../src/engine/index.js";
 import {
   DpoStore,
@@ -63,7 +64,7 @@ test("evaluateDpoSampleRules enforces think safety and anti-AI/anti-hedging rule
   assert.equal(runawayThink.rules.eligibleChosenByRules, false);
 });
 
-test("DPO end-to-end workflow: outcome-only judging preserves full <think> + answer in export", async () => {
+test("DPO end-to-end workflow: outcome-only judging preserves full <think> + answer in export", async t => {
   const workDir = mkdtempSync(join(tmpdir(), "pi-dpo-test-"));
   const dbPath = join(workDir, "weimingzi-dpo.sqlite");
   try {
@@ -236,7 +237,25 @@ test("DPO end-to-end workflow: outcome-only judging preserves full <think> + ans
     for (const changed of [{judgeModel:"other"}, {minChosenScore:10}, {sampleRunId:9999}, {limit:1}]) {
       await assert.rejects(runDpoJudgeWorkflow({...resumeOptions, ...changed, reusePairs:true}), /screening_mismatch/);
     }
+    await assert.rejects(runDpoJudgeWorkflow({ ...resumeOptions, minChosenScore: 90 }), /screening_mismatch/);
+    const interrupted = new DpoStore(dbPath);
+    try {
+      interrupted.finishJudgeRun(judgeRes.judgeRunId, "interrupted", "stopped");
+    } finally {
+      interrupted.close();
+    }
     const resumed = await runDpoJudgeWorkflow({...resumeOptions,reusePairs:true});
+    await t.test("judge resume clears interruption", () => {
+      const recovered = new DpoStore(dbPath, { readOnly: true });
+      try {
+        const run = recovered.getJudgeRun(judgeRes.judgeRunId)!;
+        assert.equal(run.status, "completed");
+        assert.equal(run.error, null);
+        assert.ok(run.finishedAt);
+      } finally {
+        recovered.close();
+      }
+    });
     assert.equal(replays,0);
     assert.equal(resumed.acceptedPairs,1);
     assert.equal(resumed.rejectedPairs,1);
@@ -274,12 +293,61 @@ test("DPO end-to-end workflow: outcome-only judging preserves full <think> + ans
     assert.equal(record.messages[1]!.content.includes("<think>"), false);
     assert.ok(record.messages[3]!.content.startsWith("<think>\n先区分主次矛盾"));
     assert.ok(record.rejected_response.startsWith("<think>\n从正反两方面来分析"));
+    const legacy = new DpoStore(dbPath);
+    try {
+      const { pair } = legacy.listAcceptedPairBundles(judgeRes.judgeRunId)[0]!;
+      const raw = JSON.parse(pair.rawJson);
+      raw.reverse.margin = "tie";
+      legacy.upsertPair({ ...pair, rawJson: JSON.stringify(raw) });
+      assert.throws(() => legacy.listAcceptedPairBundles(judgeRes.judgeRunId), /margin/);
+      assert.equal(legacy.completedPairs(judgeRes.judgeRunId).has(pair.promptId), false);
+    } finally {
+      legacy.close();
+    }
+    await runDpoJudgeWorkflow({ ...resumeOptions, reusePairs: true });
+    assert.equal(replays, 10, "only the invalid pair needs both votes again");
+    for (const workflow of [runDpoReviewWorkflow, runDpoExportWorkflow]) {
+      await t.test(workflow.name + " rejects unknown runs", async () => {
+        const outPath = workflow === runDpoReviewWorkflow ? reviewOut : exportOut;
+        const before = readFileSync(outPath);
+        await assert.rejects(workflow({ dbPath, outPath, judgeRunId: 999999 }), /judge_run_id=999999/);
+        assert.deepEqual(readFileSync(outPath), before);
+      });
+    }
+    for (const valOutPath of [exportOut, exportRes.manifestPath, dbPath + "-journal"]) {
+      await t.test("reject output collision " + valOutPath, async () => {
+        const before = readFileSync(exportOut);
+        await assert.rejects(runDpoExportWorkflow({
+          dbPath, outPath: exportOut, valRatio: 0.2, valOutPath,
+        }), /output_path_conflict/);
+        assert.deepEqual(readFileSync(exportOut), before);
+      });
+    }
+    for (const workflow of [runDpoReviewWorkflow, runDpoExportWorkflow]) {
+      await assert.rejects(workflow({ dbPath, outPath: dbPath }), /output_path_conflict/);
+    }
+    await t.test("an existing empty run can still be exported", async () => {
+      const empty = new DpoStore(dbPath);
+      let judgeRunId: number;
+      try {
+        judgeRunId = empty.createJudgeRun({
+          sampleRunId: sampleRes.sampleRunId, judgeModel: "empty", config: {}, prompts: {}, skills: [],
+        });
+        empty.finishJudgeRun(judgeRunId, "completed");
+      } finally {
+        empty.close();
+      }
+      const outPath = join(workDir, "empty.jsonl");
+      const result = await runDpoExportWorkflow({ dbPath, judgeRunId, outPath });
+      assert.equal(result.trainCount, 0);
+      assert.equal(readFileSync(outPath, "utf8"), "");
+    });
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
 });
 
-test("DPO resume retries only failed ordinals with the original sampling settings", async () => {
+test("DPO resume retries only failed ordinals with the original sampling settings", async t => {
   const dir = mkdtempSync(join(tmpdir(), "pi-resume-"));
   const dbPath = join(dir, "resume.sqlite");
   try {
@@ -303,6 +371,27 @@ test("DPO resume retries only failed ordinals with the original sampling setting
       },
     });
     assert.deepEqual([first.brokenSamples, first.errorSamples, first.okSamples], [1, 1, 1]);
+    const failed = new DpoStore(dbPath);
+    try {
+      failed.finishSampleRun(first.sampleRunId, "error", "synthetic");
+    } finally {
+      failed.close();
+    }
+    await t.test("cancelled resume records a fresh interruption", async () => {
+      await assert.rejects(runDpoSampleWorkflow({
+        dbPath, sampleRunId: first.sampleRunId, signal: AbortSignal.abort(),
+        sampler: async () => assert.fail("cancelled before sampling"),
+      }), { code: "operation_aborted" });
+      const cancelled = new DpoStore(dbPath, { readOnly: true });
+      try {
+        const run = cancelled.getSampleRun(first.sampleRunId)!;
+        assert.equal(run.status, "interrupted");
+        assert.notEqual(run.error, "synthetic");
+        assert.ok(run.finishedAt);
+      } finally {
+        cancelled.close();
+      }
+    });
     const resumed = await runDpoSampleWorkflow({
       dbPath, sampleRunId: first.sampleRunId, systemPrompt: "different", samplesPerPrompt: 7, callMaxAttempts: 1,
       sampler: async ({ temperature, topP, maxTokens, messages }) => {
@@ -311,14 +400,33 @@ test("DPO resume retries only failed ordinals with the original sampling setting
       },
     });
     assert.deepEqual([resumed.attemptedSamples, resumed.skippedExisting, resumed.okSamples], [1, 2, 1]);
-    const result = new DpoStore(dbPath, { readOnly: true });
+    const result = new DpoStore(dbPath);
     try {
       const rows = result.listSamplesForRun(first.sampleRunId);
       assert.deepEqual(rows.map(r => r.rawText), ["", "recovered", "answer"]);
+      await t.test("sample resume clears errors", () => {
+        const run = result.getSampleRun(first.sampleRunId)!;
+        assert.equal(run.status, "completed");
+        assert.equal(run.error, null);
+        assert.ok(run.finishedAt);
+      });
+      await t.test("upsert returns the updated ordinal's id", () => {
+        const next = { ...rows[0]!, sampleIndex: 3 };
+        const id = result.upsertSample(next);
+        assert.notEqual(result.upsertSample({ ...next, sampleIndex: 4 }), id);
+        assert.equal(result.upsertSample({ ...next, answerText: "updated" }), id);
+        assert.equal(result.listSamplesForRun(first.sampleRunId).length, 5);
+      });
     } finally {
       result.close();
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("DPO rejects contradictory pairwise margins", () => {
+  for (const winner of ["A", "B"]) {
+    assert.throws(() => parseDpoPairwiseDecision(JSON.stringify({ winner, margin: "tie", reason: "x" })), /margin/);
   }
 });

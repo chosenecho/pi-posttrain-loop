@@ -83,6 +83,9 @@ export function parseDpoPairwiseDecision(raw: string): DpoPairwiseDecision {
   if (margin !== "clear_win" && margin !== "slight_win" && margin !== "tie") {
     throw new Error("DPO Pairwise margin 必须为 clear_win、slight_win 或 tie");
   }
+  if (winner !== "tie" && margin === "tie") {
+    throw new Error("DPO Pairwise margin cannot be tie for a decisive winner");
+  }
   if (winner === "tie" && margin !== "tie") {
     return {
       winner: "tie",

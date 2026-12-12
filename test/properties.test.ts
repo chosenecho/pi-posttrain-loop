@@ -234,7 +234,8 @@ test("DPO selects the first best eligible answer and only accepts a consistent e
 
       const result = decidePair(hi, lo, forward, reverse, allowSlight);
       const winner = forward.winner === "A" ? hi : lo;
-      const votesAgree = forward.winner !== "tie" && reverse.winner !== "tie" && forward.winner !== reverse.winner;
+      const votesAgree = [forward, reverse].every(v => v.margin !== "tie") &&
+        forward.winner !== "tie" && reverse.winner !== "tie" && forward.winner !== reverse.winner;
       const clear = [forward, reverse].filter(v => v.margin === "clear_win").length;
       assert.equal(result.consistent, votesAgree && winner.screen.eligibleChosen);
       assert.equal(result.decision === "accept", result.consistent && clear >= (allowSlight ? 1 : 2));

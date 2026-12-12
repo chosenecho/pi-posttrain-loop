@@ -1,7 +1,8 @@
 import { sha256Hex } from "../shared/utils.js";
 import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { protectedDatabaseFiles, resolveAndValidateOutputPlan } from "../shared/output-plan.js";
+import { publishOutputFiles } from "../shared/output-publication.js";
+import { resolve } from "node:path";
 import type { RoleSpec } from "../shared/prompt-loader.js";
 import type { PiClient } from "../engine/index.js";
 import { rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
@@ -99,7 +100,7 @@ export async function runDpoSampleWorkflow(
 
   const store = new DpoStore(dbPath);
   let sampleRunId = options.sampleRunId;
-  let createdNewRun = false;
+  let runStarted = false;
 
   try {
     const existing = sampleRunId === undefined ? null : store.getSampleRun(sampleRunId);
@@ -126,7 +127,8 @@ export async function runDpoSampleWorkflow(
       samplesPerPrompt,
     };
     sampleRunId = existing?.id ?? store.createSampleRun(config);
-    createdNewRun = !existing;
+    if (existing) store.resumeSampleRun(sampleRunId);
+    runStarted = true;
     const { candidateName, systemPrompt, temperature, topP, maxTokens } = config;
     const prompts = store.listPrompts({ profile: options.profile, limit: options.limit });
     const doneKeys = existing && store.completedSampleKeys(existing.id);
@@ -212,9 +214,7 @@ export async function runDpoSampleWorkflow(
       { signal: options.signal },
     );
 
-    if (createdNewRun) {
-      store.finishSampleRun(sampleRunId, "completed", null);
-    }
+    store.finishSampleRun(sampleRunId, "completed", null);
 
     return {
       dbPath,
@@ -229,7 +229,7 @@ export async function runDpoSampleWorkflow(
       skippedExisting,
     };
   } catch (err) {
-    if (sampleRunId !== undefined && createdNewRun) {
+    if (sampleRunId !== undefined && runStarted) {
       const status = options.signal?.aborted ? "interrupted" : "error";
       store.finishSampleRun(sampleRunId, status, publicErrorMessage(err));
     }
@@ -318,7 +318,7 @@ export async function runDpoJudgeWorkflow(
     assets.skills.pairwise.body, minChosenScore, minScoreGap, allowSlightWin]));
   const store = new DpoStore(dbPath);
   let judgeRunId = options.judgeRunId;
-  let createdNewRun = false;
+  let runStarted = false;
 
   try {
     const existing = judgeRunId === undefined ? null : store.getJudgeRun(judgeRunId);
@@ -336,12 +336,13 @@ export async function runDpoJudgeWorkflow(
       allSamples.map(s => sha256Hex(JSON.stringify([s.id, s.promptId, s.status, s.answerText, s.rules]))),
     ]));
     if (existing) {
-      if (options.reusePairs && ((options.sampleRunId ?? sampleRunId) !== sampleRunId ||
-          JSON.parse(existing.configJson).screeningKey !== screeningKey())) {
+      if ((options.sampleRunId ?? sampleRunId) !== sampleRunId ||
+          JSON.parse(existing.configJson).screeningKey !== screeningKey()) {
         throw new Error("筛选条件或输入不匹配，请新建 judge run [screening_mismatch]");
       }
       judgeRunId = existing.id;
       judgeModel = existing.judgeModel;
+      store.resumeJudgeRun(judgeRunId);
     } else {
       judgeRunId = store.createJudgeRun({
         sampleRunId,
@@ -353,8 +354,8 @@ export async function runDpoJudgeWorkflow(
           { name: assets.skills.pairwise.name, sha256: assets.skills.pairwise.sha256 },
         ],
       });
-      createdNewRun = true;
     }
+    runStarted = true;
 
     const judge = <I, O>(role: RoleSpec<I, O>, systemPrompt: string, input: I, refs: number[]) =>
       runWithRetry({
@@ -517,9 +518,7 @@ export async function runDpoJudgeWorkflow(
       { signal: options.signal },
     );
 
-    if (createdNewRun) {
-      store.finishJudgeRun(judgeRunId, "completed", null);
-    }
+    store.finishJudgeRun(judgeRunId, "completed", null);
 
     return {
       dbPath,
@@ -533,7 +532,7 @@ export async function runDpoJudgeWorkflow(
       skippedPrompts,
     };
   } catch (err) {
-    if (judgeRunId !== undefined && createdNewRun) {
+    if (judgeRunId !== undefined && runStarted) {
       const status = options.signal?.aborted ? "interrupted" : "error";
       store.finishJudgeRun(judgeRunId, status, publicErrorMessage(err));
     }
@@ -541,6 +540,18 @@ export async function runDpoJudgeWorkflow(
   } finally {
     store.close();
   }
+}
+
+function requireJudgeRunId(store: DpoStore, requested?: number): number {
+  if (requested !== undefined) {
+    if (!store.getJudgeRun(requested)) throw new Error(`Unknown judge_run_id=${requested}`);
+    return requested;
+  }
+  const latest = store.getLatestJudgeRun();
+  if (!latest) {
+    throw new Error("尚无裁判运行记录，请先执行 npm run dpo -- weimingzi judge");
+  }
+  return latest.id;
 }
 
 export interface DpoReviewWorkflowResult {
@@ -562,17 +573,14 @@ export async function runDpoReviewWorkflow(options: {
   const outPath = resolve(options.outPath);
   const store = new DpoStore(dbPath);
   try {
-    const judgeRunId = options.judgeRunId ?? store.getLatestJudgeRun()?.id;
-    if (judgeRunId === undefined) {
-      throw new Error("尚无裁判运行记录，请先执行 npm run dpo -- weimingzi judge");
-    }
+    const judgeRunId = requireJudgeRunId(store, options.judgeRunId);
     const bundles = store.listAcceptedPairBundles(judgeRunId, {
       profile: options.profile,
       limit: options.limit ?? 30,
     });
     const markdown = formatDpoReviewMarkdown(bundles, { judgeRunId, seed: options.seed ?? 42 });
-    await mkdir(dirname(outPath), { recursive: true });
-    await writeFile(outPath, markdown, "utf8");
+    resolveAndValidateOutputPlan({ outPath }, protectedDatabaseFiles(dbPath));
+    await publishOutputFiles({ files: [{ path: outPath, content: markdown }], manifest: { content: {} } });
     return { dbPath, judgeRunId, outPath, pairCount: bundles.length };
   } finally {
     store.close();
@@ -607,10 +615,7 @@ export async function runDpoExportWorkflow(options: {
   const outPath = resolve(options.outPath);
   const store = new DpoStore(dbPath);
   try {
-    const judgeRunId = options.judgeRunId ?? store.getLatestJudgeRun()?.id;
-    if (judgeRunId === undefined) {
-      throw new Error("尚无裁判运行记录，请先执行 npm run dpo -- weimingzi judge");
-    }
+    const judgeRunId = requireJudgeRunId(store, options.judgeRunId);
     const bundles = store.listAcceptedPairBundles(judgeRunId, { profile: options.profile });
     const dataset = buildDpoExportDataset(bundles, {
       systemPrompt: options.systemPrompt,
@@ -618,9 +623,6 @@ export async function runDpoExportWorkflow(options: {
       seed: options.seed ?? 42,
       valRatio: options.valRatio,
     });
-
-    await mkdir(dirname(outPath), { recursive: true });
-    await writeFile(outPath, formatDpoJsonl(dataset.train), "utf8");
 
     let valOutPath: string | null = null;
     if (options.valRatio !== undefined) {
@@ -630,8 +632,6 @@ export async function runDpoExportWorkflow(options: {
             ? outPath.replace(/\.jsonl$/, ".val.jsonl")
             : `${outPath}.val.jsonl`),
       );
-      await mkdir(dirname(valOutPath), { recursive: true });
-      await writeFile(valOutPath, formatDpoJsonl(dataset.val), "utf8");
     }
 
     const manifestPath = `${outPath}.manifest.json`;
@@ -646,7 +646,13 @@ export async function runDpoExportWorkflow(options: {
       valVideoCount: dataset.valVideoCount,
       profileDistribution: dataset.profileDistribution,
     };
-    await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+    resolveAndValidateOutputPlan(
+      { outPath, valOutPath: valOutPath ?? undefined, manifestPath },
+      protectedDatabaseFiles(dbPath),
+    );
+    const files = [{ path: outPath, content: formatDpoJsonl(dataset.train) }];
+    if (valOutPath) files.push({ path: valOutPath, content: formatDpoJsonl(dataset.val) });
+    await publishOutputFiles({ files, manifest: { path: manifestPath, content: manifest } });
     return { ...manifest, manifestPath };
   } finally {
     store.close();

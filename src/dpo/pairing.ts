@@ -40,7 +40,8 @@ export function decidePair(
   forward: DpoPairwiseDecision, reverse: DpoPairwiseDecision, allowSlightWin: boolean,
 ) {
   const swapped = forward.winner === "B" && reverse.winner === "A" && lo.screen.eligibleChosen;
-  const consistent = swapped || (forward.winner === "A" && reverse.winner === "B");
+  const consistent = forward.margin !== "tie" && reverse.margin !== "tie" &&
+    (swapped || (forward.winner === "A" && reverse.winner === "B"));
   const tied = forward.winner === "tie" && reverse.winner === "tie";
   const clear = Number(forward.margin === "clear_win") + Number(reverse.margin === "clear_win");
   const accepted = consistent && (clear === 2 || (allowSlightWin && clear === 1));

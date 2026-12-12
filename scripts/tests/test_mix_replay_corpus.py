@@ -13,6 +13,29 @@ import mix_replay_corpus as mixer  # noqa: E402
 
 
 class MixReplayCorpusTests(unittest.TestCase):
+    def test_replay_preflight_preserves_files(self) -> None:
+        for case in ("missing", "train", "manifest", "domain", "alias", "replay", "database"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                domain = root / "domain"
+                domain.write_text(json.dumps({"text": "domain " * 50}) + "\n", encoding="utf-8")
+                replay = root / "replay"
+                replay.write_bytes(b"")
+                train = root / "train"
+                train.write_bytes(b"keep")
+                (root / "alias").hardlink_to(domain)
+                before = {p: p.read_bytes() for p in root.iterdir()}
+                error = FileNotFoundError if case == "missing" else ValueError
+                with self.assertRaisesRegex(error, "heldout|output_path_conflict"):
+                    mixer.mix_replay_corpus(
+                        domain_jsonl=domain, out_train=train, out_general_val=root / case,
+                        out_manifest=root / "manifest",
+                        replay_specs=[mixer.ReplaySourceSpec("x", 1, local_path=replay)],
+                        heldout_jsonl=root / "absent" if case == "missing" else None,
+                        cpt_db=root / "database" if case == "database" else None,
+                    )
+                self.assertEqual(before, {p: p.read_bytes() for p in root.iterdir()})
+
     def test_13gram_decontamination_catches_cjk_and_english_overlap(self) -> None:
         idx = mixer.ThirteenGramIndex(n=13)
         idx.add_text("实践唯物主义不是静态客观实存，而是人类劳动生产活动本身及其成果。")
