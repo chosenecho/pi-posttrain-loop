@@ -2,6 +2,8 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+// Keep generated counterexamples in ignored output.
+process.env.HYPOTHESIS_STORAGE_DIRECTORY ??= fileURLToPath(new URL("../output/hypothesis", import.meta.url));
 const explicit = process.env.PYTHON?.trim();
 const candidates = explicit
   ? [{ command: explicit, prefix: [] }]

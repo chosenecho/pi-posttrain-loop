@@ -97,7 +97,7 @@ export function createDpoJudgeClient(options: {
   const env = options.env ?? process.env;
   const endpoint = resolveApiEndpoint({
     baseUrl: options.baseUrl ?? env.DPO_JUDGE_BASE_URL ?? env.LLM_BASE_URL,
-    apiKey: options.apiKey ?? env.DPO_JUDGE_API_KEY,
+    apiKey: options.apiKey,
     fallbacks: [
       { baseUrl: env.DPO_JUDGE_BASE_URL ?? env.LLM_BASE_URL, apiKey: env.DPO_JUDGE_API_KEY },
       { baseUrl: env.LLM_BASE_URL, apiKey: env.LLM_API_KEY },

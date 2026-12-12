@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shared/utils.js";
 import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
@@ -49,7 +50,7 @@ export function getDpoStatus(options: { dbPath?: string } = {}): DpoStatusResult
   if (!existsSync(dbPath)) {
     return { exists: false, dbPath };
   }
-  const store = new DpoStore(dbPath);
+  const store = new DpoStore(dbPath, {readOnly:true});
   try {
     return { exists: true, dbPath, summary: store.getStatusSummary() };
   } finally {
@@ -228,6 +229,7 @@ export async function runDpoSampleWorkflow(
 
         try {
           const response = await runWithRetry({
+            usageRef: [sampleRunId!, task.prompt.id, task.sampleIndex],
             maxAttempts: callMaxAttempts,
             delayMs: callRetryDelayMs,
             signal: options.signal,
@@ -325,6 +327,7 @@ export interface DpoJudgeWorkflowOptions {
   readonly dbPath?: string;
   readonly sampleRunId?: number;
   readonly judgeRunId?: number;
+  readonly reusePairs?: boolean;
   readonly profile?: string;
   readonly limit?: number;
   readonly minChosenScore?: number;
@@ -423,6 +426,8 @@ export async function runDpoJudgeWorkflow(
       skillsDir: options.skillsDir,
     }));
 
+  if (options.reusePairs && options.judgeRunId === undefined) throw new Error("--reuse-pairs 需要指定 --judge-run");
+  let identity: unknown = ["custom",options.judgeModel,options.judgeThinkingLevel];
   let judgeClient: PiClient;
   let judgeModel: string;
   if (options.judgeClient) {
@@ -437,31 +442,43 @@ export async function runDpoJudgeWorkflow(
     });
     judgeClient = created.client;
     judgeModel = created.modelId;
+    const { endpoint, thinkingLevel, maxTokens, maxContinuations } = created.config;
+    identity = [endpoint.baseUrl, judgeModel, thinkingLevel, maxTokens, maxContinuations];
   }
 
+  const contract = sha256Hex(JSON.stringify([identity, assets.prompts, assets.skills.screen.body,
+    assets.skills.pairwise.body, minChosenScore, minScoreGap, allowSlightWin]));
   const store = new DpoStore(dbPath);
   let judgeRunId = options.judgeRunId;
   let createdNewRun = false;
 
   try {
-    let sampleRunId = options.sampleRunId;
-    if (judgeRunId !== undefined) {
-      const existingJudge = store.getJudgeRun(judgeRunId);
-      if (!existingJudge) throw new Error(`未找到 judge_run_id=${judgeRunId}`);
-      sampleRunId = existingJudge.sampleRunId;
-      judgeModel = existingJudge.judgeModel;
-    } else {
-      if (sampleRunId === undefined) {
-        const latest = store.getLatestSampleRun();
-        if (!latest) throw new Error("尚无采样运行记录，请先执行 npm run dpo -- weimingzi sample");
-        sampleRunId = latest.id;
-      } else if (!store.getSampleRun(sampleRunId)) {
-        throw new Error(`未找到 sample_run_id=${sampleRunId}`);
+    const existing = judgeRunId === undefined ? null : store.getJudgeRun(judgeRunId);
+    if (judgeRunId !== undefined && !existing) throw new Error(`未找到 judge_run_id=${judgeRunId}`);
+    const sampleRunId = existing?.sampleRunId ?? options.sampleRunId ?? store.getLatestSampleRun()?.id;
+    if (sampleRunId === undefined) throw new Error("尚无采样运行记录，请先执行 npm run dpo -- weimingzi sample");
+    if (!store.getSampleRun(sampleRunId)) throw new Error(`未找到 sample_run_id=${sampleRunId}`);
+
+    const prompts = store.listPrompts({ profile: options.profile, limit: options.limit });
+    const allSamples = store.listSamplesForRun(sampleRunId);
+    // Resume only a matching screening snapshot. A changed threshold also invalidates eligibility.
+    const screeningKey = () => sha256Hex(JSON.stringify([
+      identity, assets.prompts.screen, assets.skills.screen.body, minChosenScore,
+      prompts.map(p => sha256Hex(JSON.stringify(p))),
+      allSamples.map(s => sha256Hex(JSON.stringify([s.id, s.promptId, s.status, s.answerText, s.rules]))),
+    ]));
+    if (existing) {
+      if (options.reusePairs && ((options.sampleRunId ?? sampleRunId) !== sampleRunId ||
+          JSON.parse(existing.configJson).screeningKey !== screeningKey())) {
+        throw new Error("筛选条件或输入不匹配，请新建 judge run [screening_mismatch]");
       }
+      judgeRunId = existing.id;
+      judgeModel = existing.judgeModel;
+    } else {
       judgeRunId = store.createJudgeRun({
         sampleRunId,
         judgeModel,
-        config: { minChosenScore, minScoreGap, allowSlightWin },
+        config: { minChosenScore, minScoreGap, allowSlightWin, screeningKey: screeningKey() },
         prompts: { screen: assets.prompts.screen, pairwise: assets.prompts.pairwise },
         skills: [
           { name: assets.skills.screen.name, sha256: assets.skills.screen.sha256 },
@@ -471,8 +488,6 @@ export async function runDpoJudgeWorkflow(
       createdNewRun = true;
     }
 
-    const prompts = store.listPrompts({ profile: options.profile, limit: options.limit });
-    const allSamples = store.listSamplesForRun(sampleRunId);
     const samplesByPrompt = new Map<number, DpoSampleRecord[]>();
     for (const s of allSamples) {
       if (s.status !== "ok") continue;
@@ -505,6 +520,7 @@ export async function runDpoJudgeWorkflow(
       async ({ prompt, sample }) => {
         throwIfAborted(options.signal);
         const callResult = await runWithRetry({
+          usageRef: [judgeRunId!, prompt.id, sample.id],
           maxAttempts: callMaxAttempts,
           delayMs: callRetryDelayMs,
           signal: options.signal,
@@ -564,6 +580,7 @@ export async function runDpoJudgeWorkflow(
       screeningsBySample.set(sc.sampleId, sc);
     }
 
+    const previous = options.reusePairs ? store.completedPairs(judgeRunId) : undefined;
     // Stage 2: Position-swapped Pairwise verification on stripped final answers.
     let acceptedPairs = 0;
     let rejectedPairs = 0;
@@ -609,57 +626,43 @@ export async function runDpoJudgeWorkflow(
         }
 
         const { hi, lo } = selected;
-        const [forwardRes, reverseRes] = await Promise.all([
-          runWithRetry({
-            maxAttempts: callMaxAttempts,
-            delayMs: callRetryDelayMs,
-            signal: options.signal,
-            run: async () => {
-              const res = await judgeClient.execute({
-                roleId: dpoPairwiseRole.id,
-                systemPrompt: assets.prompts.pairwise,
-                input: dpoPairwiseRole.toPayload({
-                  sourceProfile: prompt.sourceProfile,
-                  history: prompt.history,
-                  question: prompt.question,
-                  materialExcerpt: prompt.materialExcerpt,
-                  goldAnswer: prompt.goldAnswer,
-                  answerA: hi.sample.answerText,
-                  answerB: lo.sample.answerText,
-                  skill: assets.skills.pairwise.body,
-                }),
-                signal: options.signal,
-              });
-              return { value: parseDpoPairwiseDecision(res.text), raw: res.text };
-            },
-          }),
-          runWithRetry({
-            maxAttempts: callMaxAttempts,
-            delayMs: callRetryDelayMs,
-            signal: options.signal,
-            run: async () => {
-              const res = await judgeClient.execute({
-                roleId: dpoPairwiseRole.id,
-                systemPrompt: assets.prompts.pairwise,
-                input: dpoPairwiseRole.toPayload({
-                  sourceProfile: prompt.sourceProfile,
-                  history: prompt.history,
-                  question: prompt.question,
-                  materialExcerpt: prompt.materialExcerpt,
-                  goldAnswer: prompt.goldAnswer,
-                  answerA: lo.sample.answerText,
-                  answerB: hi.sample.answerText,
-                  skill: assets.skills.pairwise.body,
-                }),
-                signal: options.signal,
-              });
-              return { value: parseDpoPairwiseDecision(res.text), raw: res.text };
-            },
-          }),
-        ]);
-
-        const fwd = forwardRes.value;
-        const rev = reverseRes.value;
+        const inputHash = sha256Hex(JSON.stringify([contract, prompt, hi.sample.id, hi.sample.answerText,
+          lo.sample.id, lo.sample.answerText, lo.screen.eligibleChosen]));
+        const prior = previous?.get(prompt.id);
+        if (prior?.hash === inputHash) {
+          if (prior.decision === "accept") acceptedPairs++;
+          else rejectedPairs++;
+          return;
+        }
+        const judgeOrder = (a: ScreenedCandidate, b: ScreenedCandidate) => runWithRetry({
+          usageRef: [judgeRunId!, prompt.id, a.sample.id, b.sample.id],
+          maxAttempts: callMaxAttempts,
+          delayMs: callRetryDelayMs,
+          signal: options.signal,
+          run: async () => {
+            const res = await judgeClient.execute({
+              roleId: dpoPairwiseRole.id,
+              systemPrompt: assets.prompts.pairwise,
+              input: dpoPairwiseRole.toPayload({
+                sourceProfile: prompt.sourceProfile,
+                history: prompt.history,
+                question: prompt.question,
+                materialExcerpt: prompt.materialExcerpt,
+                goldAnswer: prompt.goldAnswer,
+                answerA: a.sample.answerText,
+                answerB: b.sample.answerText,
+                skill: assets.skills.pairwise.body,
+              }),
+              signal: options.signal,
+            });
+            return parseDpoPairwiseDecision(res.text);
+          },
+        });
+        const pair = [judgeOrder(hi, lo), judgeOrder(lo, hi)] as const;
+        const [fwd, rev] = await Promise.all(pair).catch(async error => {
+          await Promise.allSettled(pair);
+          throw error;
+        });
         const hiWonBoth = fwd.winner === "A" && rev.winner === "B";
         const loWonBoth = fwd.winner === "B" && rev.winner === "A";
         const consistent = hiWonBoth || (loWonBoth && lo.screen.eligibleChosen);
@@ -694,7 +697,7 @@ export async function runDpoJudgeWorkflow(
           margin: finalMargin,
           decision,
           reason: `正序: ${fwd.reason} | 反序: ${rev.reason}`,
-          rawJson: JSON.stringify({ forward: fwd, reverse: rev }),
+          rawJson: JSON.stringify({ forward: fwd, reverse: rev, inputHash }),
         });
 
         if (decision === "accept") acceptedPairs++;

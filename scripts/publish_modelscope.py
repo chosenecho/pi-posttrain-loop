@@ -342,6 +342,53 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def dataset_size(num_bytes: int) -> str:
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.2f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024.0
+    return f"{num_bytes} B"
+
+
+def percentile(sorted_values: list[int], p: float) -> int:
+    if not sorted_values:
+        return 0
+    idx = min(len(sorted_values) - 1, int((p / 100.0) * len(sorted_values)))
+    return sorted_values[idx]
+
+
+def upload_snapshot(api, already_exists, args, release_dir: Path, repo_id: str, files) -> None:
+    with tempfile.TemporaryDirectory(prefix="ms_dataset_upload_") as tmpdir:
+        snapshot = Path(tmpdir)
+        for rel in files:
+            dest = snapshot / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(release_dir / rel, dest)
+
+        if args.create:
+            try:
+                api.create_repo(
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    visibility=args.visibility,
+                    license=args.license,
+                    chinese_name=args.chinese_name,
+                    description=args.description,
+                )
+            except already_exists:
+                pass
+
+        api.upload_folder(
+            repo_id=repo_id,
+            repo_type="dataset",
+            folder_path=str(snapshot),
+            commit_message=args.commit_message,
+            revision=args.revision,
+            ignore_patterns=[CACHE_NAME, CACHE_NAME + "/*", CACHE_NAME + "/**"],
+        )
+
+
 def format_size(num_bytes: int) -> str:
     if num_bytes >= 1024 * 1024:
         return f"{num_bytes / (1024 * 1024):.2f} MB"

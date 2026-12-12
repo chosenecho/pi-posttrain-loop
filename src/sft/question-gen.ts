@@ -91,6 +91,8 @@ export function queryProcessedVideoIndex(
 
 export async function runQuestionGeneration(
   options: RunQuestionGenerationOptions,
+  preparedHashes?: ReadonlySet<string>,
+  fromStore = false,
 ): Promise<RunQuestionGenerationSummary> {
   const { store, config, systemPrompt, skill, materials } = options;
   const signal = combineSignals(options.signal, store.signal);
@@ -104,7 +106,7 @@ export async function runQuestionGeneration(
   const logger = (options.logger ?? createEnvLogger()).child({ pipeline: "sft.questions" });
   const client = options.client ?? createPiClient(config, { logger });
   const boundQuestionRole = bindRolePrompt(sftQuestionRole, systemPrompt);
-  const { processedSha256s } = queryProcessedVideoIndex(store, options.profile);
+  const processedSha256s = preparedHashes ?? queryProcessedVideoIndex(store, options.profile).processedSha256s;
 
   const runId = store.createRun({
     kind: "question_generation",
@@ -158,11 +160,10 @@ export async function runQuestionGeneration(
 
     const maxQuestions = options.maxQuestionsPerVideo ?? 8;
     const partCount = item.partCount ?? 1;
-    const material = store.upsertMaterial({
-      videoId: item.videoId,
-      content: normalizedContent,
-      sourcePath: item.sourcePath,
-    });
+    const material = fromStore && item.id !== undefined && item.sha256 === sha256Hex(normalizedContent)
+        && normalizedContent === item.content && item.videoId.trim() === item.videoId
+      ? { id: item.id, video_id: item.videoId, content: item.content }
+      : store.upsertMaterial({videoId:item.videoId,content:normalizedContent,sourcePath:item.sourcePath});
 
     const callId = store.startModelCall({
       runId,
@@ -180,6 +181,7 @@ export async function runQuestionGeneration(
     let lastRawOutput: string | undefined;
     try {
       const result = await runWithRetry({
+        usageRef: [runId, material.id, callId],
         maxAttempts: callMaxAttempts,
         delayMs: callRetryDelayMs,
         signal: workerSignal,

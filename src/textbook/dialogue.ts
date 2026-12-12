@@ -51,6 +51,7 @@ export interface TextbookDialogueOptions {
   promptsDir?: string;
   boundRoles?: BoundTextbookRoles;
   runIdentity?: string;
+  usageRef?: readonly number[];
   maxTurns?: number;
   maxAttempts?: number;
   maxTaskMs?: number;
@@ -247,6 +248,7 @@ async function runDialogue(options: TextbookDialogueOptions): Promise<TextbookDi
     let rawText: string;
     try {
       const result = await runWithRetry({
+        usageRef: options.usageRef,
         maxAttempts: callMaxAttempts,
         delayMs: DEFAULT_CALL_RETRY_DELAY_MS,
         signal: stage.signal,

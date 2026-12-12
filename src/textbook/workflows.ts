@@ -82,7 +82,7 @@ export async function generateTextbookBatch(
   const poolSignal = combineSignals(options.signal, store.signal);
   const totals: TextbookBatchSummary = { attempted: 0, passed: 0, dropped: 0 };
 
-  for (const { record, book } of entries) {
+  for (const [bookIndex, { record, book }] of entries.entries()) {
     if (options.bookId && record.bookId !== options.bookId) continue;
     const groups = [...chapterGroups(book, options.scope)];
     await runConcurrentPool(groups, concurrency, async (chapterIndexes, _index, signal) => {
@@ -118,6 +118,7 @@ export async function generateTextbookBatch(
           scope: chapterIndexes.length === 1 ? "single" : "cross",
           boundRoles: roles,
           runIdentity: options.runIdentity?.(),
+          usageRef: [bookIndex, ...chapterIndexes],
           checkpoint,
           onCheckpoint: (state) => {
             try { store.saveCheckpoint(claim, state); }

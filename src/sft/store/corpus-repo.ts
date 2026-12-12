@@ -14,6 +14,15 @@ export interface InsertQuestionInput {
   createdAt?: string;
 }
 
+// A completed call with no generated question is still processed for that profile.
+const processed = `
+  SELECT m.video_id, m.sha256, lower(coalesce(json_extract(r.config_json,'$.profile'),'legacy')) profile
+  FROM questions q JOIN materials m ON m.id=q.material_id LEFT JOIN runs r ON r.id=q.generation_run_id
+  UNION ALL
+  SELECT m.video_id, m.sha256, lower(coalesce(json_extract(r.config_json,'$.profile'),'legacy'))
+  FROM model_calls c JOIN materials m ON m.id=c.material_id JOIN runs r ON r.id=c.run_id
+  WHERE c.role='question' AND c.status='completed'`;
+
 export class CorpusRepository {
   constructor(private readonly db: DatabaseSync) {}
 
@@ -99,38 +108,53 @@ export class CorpusRepository {
     return { record, inserted: true };
   }
 
-  listProcessedVideoRows(profile?: string): Array<{ video_id: string; sha256: string }> {
-    if (profile !== undefined) {
-      const normalized = profile.trim().toLowerCase();
-      return this.db.prepare(`
-        SELECT m.video_id, m.sha256
-        FROM questions q
-        JOIN materials m ON m.id = q.material_id
-        LEFT JOIN runs r ON r.id = q.generation_run_id
-        WHERE LOWER(COALESCE(json_extract(r.config_json, '$.profile'), 'legacy')) = ?
-        UNION
-        SELECT m.video_id, m.sha256
-        FROM model_calls c
-        JOIN runs r ON r.id = c.run_id
-        JOIN materials m ON m.id = c.material_id
-        WHERE c.material_id IS NOT NULL
-          AND c.role = 'question'
-          AND c.status = 'completed'
-          AND LOWER(COALESCE(json_extract(r.config_json, '$.profile'), 'legacy')) = ?
-      `).all(normalized, normalized) as Array<{ video_id: string; sha256: string }>;
-    }
+  /** A SHA can identify several material rows and several independent profiles. */
+  progressCounts() {
+    // A newly seeded corpus has no outcomes. The primary count needs no SHA grouping.
+    const summary = this.db.prepare(`
+      SELECT (SELECT count(*) FROM materials) AS n,
+             EXISTS(SELECT 1 FROM questions) OR EXISTS(SELECT 1 FROM model_calls) AS started
+    `).get()!;
+    const total = Number(summary.n);
+    if (!summary.started) return { total, counts: new Map<string | null, number>() };
+
+    const rows = this.db.prepare(`
+      WITH weights AS (SELECT sha256, COUNT(*) n FROM materials GROUP BY sha256),
+      seen AS (SELECT DISTINCT sha256, profile FROM (${processed}))
+      SELECT profile, SUM(n) n FROM seen JOIN weights USING(sha256) GROUP BY profile
+      UNION ALL SELECT NULL, total(n) FROM weights WHERE sha256 IN (SELECT sha256 FROM seen)
+    `).all();
+    return {
+      total,
+      counts: new Map(rows.map(row => [row.profile as string | null, Number(row.n)])),
+    };
+  }
+
+  // Keep duplicates within the pending set. Batch de-duplication happens after limit.
+  materialKeys(skipProcessedProfile?: string, limit = -1) {
+    const where = skipProcessedProfile === undefined ? "" :
+      `WHERE sha256 NOT IN (SELECT sha256 FROM (${processed}) WHERE profile = ?)`;
+    const params = skipProcessedProfile === undefined ? [] : [skipProcessedProfile.trim().toLowerCase()];
+    return this.db.prepare(`SELECT id, video_id AS videoId, sha256 FROM materials ${where} ORDER BY id LIMIT ?`)
+      .all(...params, limit) as Array<{id:number; videoId:string; sha256:string}>;
+  }
+
+  readSelected(ids: number[]) {
+    // json_each carries the chosen order without SQLite parameter-count limits.
     return this.db.prepare(`
-      SELECT m.video_id, m.sha256
-      FROM questions q
-      JOIN materials m ON m.id = q.material_id
-      UNION
-      SELECT m.video_id, m.sha256
-      FROM model_calls c
-      JOIN materials m ON m.id = c.material_id
-      WHERE c.material_id IS NOT NULL
-        AND c.role = 'question'
-        AND c.status = 'completed'
-    `).all() as Array<{ video_id: string; sha256: string }>;
+      SELECT m.id, m.video_id AS videoId, m.content, m.sha256, m.source_path AS sourcePath
+      FROM json_each(?) selected CROSS JOIN materials m ON m.id=selected.value
+      ORDER BY selected.key
+    `).all(JSON.stringify(ids)) as Array<{
+      id:number; videoId:string; content:string; sha256:string; sourcePath:string|null;
+    }>;
+  }
+
+  listProcessedVideoRows(profile?: string): Array<{ video_id: string; sha256: string }> {
+    const filter = profile === undefined ? "" : " WHERE profile = ?";
+    const sql = `SELECT DISTINCT video_id, sha256 FROM (${processed})${filter} ORDER BY video_id, sha256`;
+    return this.db.prepare(sql).all(...(profile === undefined ? [] : [profile.trim().toLowerCase()])) as
+      Array<{ video_id: string; sha256: string }>;
   }
 
   listAllMaterials(): Array<{ id: number; video_id: string; content: string; sha256: string; source_path: string | null }> {

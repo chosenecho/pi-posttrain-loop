@@ -25,27 +25,7 @@ import {
   type CptTier,
 } from "./schema-sql.js";
 
-export {
-  CPT_SCHEMA_SQL,
-  CPT_SCHEMA_VERSION,
-  type CptArtifactStatus,
-  type CptCallRole,
-  type CptCallStatus,
-  type CptExportKind,
-  type CptExportRunRecord,
-  type CptIntegrityReport,
-  type CptJudgeVerdict,
-  type CptMaterialRecord,
-  type CptMaterialTierRecord,
-  type CptRewriteRecord,
-  type CptRewriteView,
-  type CptRunKind,
-  type CptRunRecord,
-  type CptRunStatus,
-  type CptStatusSummary,
-  type CptSynthesisRecord,
-  type CptTier,
-};
+export * from "./schema-sql.js";
 
 export interface InsertCptMaterialInput {
   videoId: string;
@@ -168,6 +148,61 @@ export interface CptRewriteReviewRow {
   material: CptMaterialRecord;
   tier: CptTier | null;
   series: string | null;
+}
+
+const REWRITE_QUERY = `
+  SELECT
+    r.id AS r_id, r.material_id AS r_material_id, r.run_id AS r_run_id, r.view AS r_view,
+    r.attempt_no AS r_attempt_no, r.status AS r_status, r.content AS r_content,
+    r.sha256 AS r_sha256, r.char_count AS r_char_count, r.rule_checks_json AS r_rule_checks_json,
+    r.judge_verdict AS r_judge_verdict, r.judge_issues_json AS r_judge_issues_json,
+    r.judge_feedback AS r_judge_feedback, r.created_at AS r_created_at, r.updated_at AS r_updated_at,
+    m.id AS m_id, m.video_id AS m_video_id, m.video_key AS m_video_key, m.cluster_id AS m_cluster_id,
+    m.source_group AS m_source_group, m.title AS m_title, m.upload_date AS m_upload_date,
+    m.part_count AS m_part_count, m.content AS m_content, m.sha256 AS m_sha256,
+    m.char_count AS m_char_count, m.source_path AS m_source_path, m.created_at AS m_created_at,
+    t.tier AS t_tier, t.series AS t_series, t.topics_json AS t_topics_json
+  FROM rewrites r
+  INNER JOIN materials m ON m.id = r.material_id
+  LEFT JOIN material_tiers t ON t.material_id = m.id`;
+
+function readRewrite(row: Record<string, unknown>): CptRewriteReviewRow {
+  return {
+    rewrite: {
+      id: Number(row.r_id),
+      material_id: Number(row.r_material_id),
+      run_id: Number(row.r_run_id),
+      view: row.r_view as CptRewriteView,
+      attempt_no: Number(row.r_attempt_no),
+      status: row.r_status as CptArtifactStatus,
+      content: String(row.r_content),
+      sha256: String(row.r_sha256),
+      char_count: Number(row.r_char_count),
+      rule_checks_json: String(row.r_rule_checks_json),
+      judge_verdict: (row.r_judge_verdict as CptJudgeVerdict | null) ?? null,
+      judge_issues_json: (row.r_judge_issues_json as string | null) ?? null,
+      judge_feedback: (row.r_judge_feedback as string | null) ?? null,
+      created_at: String(row.r_created_at),
+      updated_at: String(row.r_updated_at),
+    },
+    material: {
+      id: Number(row.m_id),
+      video_id: String(row.m_video_id),
+      video_key: String(row.m_video_key),
+      cluster_id: String(row.m_cluster_id),
+      source_group: String(row.m_source_group),
+      title: String(row.m_title),
+      upload_date: (row.m_upload_date as string | null) ?? null,
+      part_count: Number(row.m_part_count),
+      content: String(row.m_content),
+      sha256: String(row.m_sha256),
+      char_count: Number(row.m_char_count),
+      source_path: (row.m_source_path as string | null) ?? null,
+      created_at: String(row.m_created_at),
+    },
+    tier: (row.t_tier as CptTier | null) ?? null,
+    series: (row.t_series as string | null) ?? null,
+  };
 }
 
 function parseJsonStringArray(raw: string | null | undefined): string[] {
@@ -405,8 +440,28 @@ export class CptStore {
     tiers?: readonly CptTier[];
     limit?: number;
   } = {}): CptMaterialWithTier[] {
+    return this.queryTieredMaterials(options);
+  }
+
+  listMaterialsPendingRewrite(options: {
+    view: CptRewriteView;
+    tiers?: readonly CptTier[];
+    limit?: number;
+  }): CptMaterialWithTier[] {
+    return this.queryTieredMaterials({...options, pendingView: options.view});
+  }
+
+  private queryTieredMaterials(options: {
+    pendingView?: CptRewriteView;
+    tiers?: readonly CptTier[];
+    limit?: number;
+  } = {}): CptMaterialWithTier[] {
     const where: string[] = [];
     const params: Array<string | number> = [];
+    if (options.pendingView !== undefined) {
+      where.push("NOT EXISTS (SELECT 1 FROM rewrites r WHERE r.material_id = m.id AND r.view = ? AND r.status = 'pass')");
+      params.push(options.pendingView);
+    }
     if (options.tiers && options.tiers.length > 0) {
       where.push(`t.tier IN (${options.tiers.map(() => "?").join(", ")})`);
       params.push(...options.tiers);
@@ -435,85 +490,12 @@ export class CptStore {
       }
     >;
 
-    return rows.map((row) => ({
-      material: {
-        id: Number(row.id),
-        video_id: row.video_id,
-        video_key: row.video_key,
-        cluster_id: row.cluster_id,
-        source_group: row.source_group,
-        title: row.title,
-        upload_date: row.upload_date,
-        part_count: Number(row.part_count),
-        content: row.content,
-        sha256: row.sha256,
-        char_count: Number(row.char_count),
-        source_path: row.source_path,
-        created_at: row.created_at,
-      },
-      tier: row.tier_value,
-      series: row.tier_series,
-      topics: parseJsonStringArray(row.tier_topics_json),
-      reason: row.tier_reason,
-    }));
-  }
-
-  listMaterialsPendingRewrite(options: {
-    view: CptRewriteView;
-    tiers?: readonly CptTier[];
-    limit?: number;
-  }): CptMaterialWithTier[] {
-    const where: string[] = [
-      "NOT EXISTS (SELECT 1 FROM rewrites r WHERE r.material_id = m.id AND r.view = ? AND r.status = 'pass')",
-    ];
-    const params: Array<string | number> = [options.view];
-    if (options.tiers && options.tiers.length > 0) {
-      where.push(`t.tier IN (${options.tiers.map(() => "?").join(", ")})`);
-      params.push(...options.tiers);
-    }
-    const limitSql = options.limit !== undefined ? " LIMIT ?" : "";
-    if (options.limit !== undefined) params.push(options.limit);
-
-    const rows = this.db
-      .prepare(`
-        SELECT
-          m.id, m.video_id, m.video_key, m.cluster_id, m.source_group, m.title,
-          m.upload_date, m.part_count, m.content, m.sha256, m.char_count, m.source_path, m.created_at,
-          t.tier AS tier_value, t.series AS tier_series, t.topics_json AS tier_topics_json, t.reason AS tier_reason
-        FROM materials m
-        INNER JOIN material_tiers t ON t.material_id = m.id
-        WHERE ${where.join(" AND ")}
-        ORDER BY m.id ASC${limitSql}
-      `)
-      .all(...params) as unknown as Array<
-      CptMaterialRecord & {
-        tier_value: CptTier;
-        tier_series: string | null;
-        tier_topics_json: string;
-        tier_reason: string;
-      }
-    >;
-
-    return rows.map((row) => ({
-      material: {
-        id: Number(row.id),
-        video_id: row.video_id,
-        video_key: row.video_key,
-        cluster_id: row.cluster_id,
-        source_group: row.source_group,
-        title: row.title,
-        upload_date: row.upload_date,
-        part_count: Number(row.part_count),
-        content: row.content,
-        sha256: row.sha256,
-        char_count: Number(row.char_count),
-        source_path: row.source_path,
-        created_at: row.created_at,
-      },
-      tier: row.tier_value,
-      series: row.tier_series,
-      topics: parseJsonStringArray(row.tier_topics_json),
-      reason: row.tier_reason,
+    return rows.map(({tier_value, tier_series, tier_topics_json, tier_reason, ...material}) => ({
+      material,
+      tier: tier_value,
+      series: tier_series,
+      topics: parseJsonStringArray(tier_topics_json),
+      reason: tier_reason,
     }));
   }
 
@@ -557,20 +539,7 @@ export class CptStore {
 
     const rows = this.db
       .prepare(`
-        SELECT
-          r.id AS r_id, r.material_id AS r_material_id, r.run_id AS r_run_id, r.view AS r_view,
-          r.attempt_no AS r_attempt_no, r.status AS r_status, r.content AS r_content,
-          r.sha256 AS r_sha256, r.char_count AS r_char_count, r.rule_checks_json AS r_rule_checks_json,
-          r.judge_verdict AS r_judge_verdict, r.judge_issues_json AS r_judge_issues_json,
-          r.judge_feedback AS r_judge_feedback, r.created_at AS r_created_at, r.updated_at AS r_updated_at,
-          m.id AS m_id, m.video_id AS m_video_id, m.video_key AS m_video_key, m.cluster_id AS m_cluster_id,
-          m.source_group AS m_source_group, m.title AS m_title, m.upload_date AS m_upload_date,
-          m.part_count AS m_part_count, m.content AS m_content, m.sha256 AS m_sha256,
-          m.char_count AS m_char_count, m.source_path AS m_source_path, m.created_at AS m_created_at,
-          t.tier AS t_tier, t.series AS t_series, t.topics_json AS t_topics_json
-        FROM rewrites r
-        INNER JOIN materials m ON m.id = r.material_id
-        LEFT JOIN material_tiers t ON t.material_id = m.id
+        ${REWRITE_QUERY}
         WHERE ${where.join(" AND ")}
         ORDER BY r.material_id ASC, r.view ASC, r.attempt_no DESC, r.id DESC
       `)
@@ -582,43 +551,7 @@ export class CptStore {
       const key = `${String(row.r_material_id)}:${String(row.r_view)}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      out.push({
-        rewrite: {
-          id: Number(row.r_id),
-          material_id: Number(row.r_material_id),
-          run_id: Number(row.r_run_id),
-          view: row.r_view as CptRewriteView,
-          attempt_no: Number(row.r_attempt_no),
-          status: row.r_status as CptArtifactStatus,
-          content: String(row.r_content),
-          sha256: String(row.r_sha256),
-          char_count: Number(row.r_char_count),
-          rule_checks_json: String(row.r_rule_checks_json),
-          judge_verdict: (row.r_judge_verdict as CptJudgeVerdict | null) ?? null,
-          judge_issues_json: (row.r_judge_issues_json as string | null) ?? null,
-          judge_feedback: (row.r_judge_feedback as string | null) ?? null,
-          created_at: String(row.r_created_at),
-          updated_at: String(row.r_updated_at),
-        },
-        material: {
-          id: Number(row.m_id),
-          video_id: String(row.m_video_id),
-          video_key: String(row.m_video_key),
-          cluster_id: String(row.m_cluster_id),
-          source_group: String(row.m_source_group),
-          title: String(row.m_title),
-          upload_date: (row.m_upload_date as string | null) ?? null,
-          part_count: Number(row.m_part_count),
-          content: String(row.m_content),
-          sha256: String(row.m_sha256),
-          char_count: Number(row.m_char_count),
-          source_path: (row.m_source_path as string | null) ?? null,
-          created_at: String(row.m_created_at),
-        },
-        tier: (row.t_tier as CptTier | null) ?? null,
-        series: (row.t_series as string | null) ?? null,
-        topics: parseJsonStringArray(row.t_topics_json as string | null),
-      });
+      out.push({...readRewrite(row), topics: parseJsonStringArray(row.t_topics_json as string | null)});
     }
     return out;
   }
@@ -685,61 +618,13 @@ export class CptStore {
 
     const rows = this.db
       .prepare(`
-        SELECT
-          r.id AS r_id, r.material_id AS r_material_id, r.run_id AS r_run_id, r.view AS r_view,
-          r.attempt_no AS r_attempt_no, r.status AS r_status, r.content AS r_content,
-          r.sha256 AS r_sha256, r.char_count AS r_char_count, r.rule_checks_json AS r_rule_checks_json,
-          r.judge_verdict AS r_judge_verdict, r.judge_issues_json AS r_judge_issues_json,
-          r.judge_feedback AS r_judge_feedback, r.created_at AS r_created_at, r.updated_at AS r_updated_at,
-          m.id AS m_id, m.video_id AS m_video_id, m.video_key AS m_video_key, m.cluster_id AS m_cluster_id,
-          m.source_group AS m_source_group, m.title AS m_title, m.upload_date AS m_upload_date,
-          m.part_count AS m_part_count, m.content AS m_content, m.sha256 AS m_sha256,
-          m.char_count AS m_char_count, m.source_path AS m_source_path, m.created_at AS m_created_at,
-          t.tier AS t_tier, t.series AS t_series
-        FROM rewrites r
-        INNER JOIN materials m ON m.id = r.material_id
-        LEFT JOIN material_tiers t ON t.material_id = m.id
+        ${REWRITE_QUERY}
         ${whereSql}
         ORDER BY r.id DESC${limitSql}
       `)
       .all(...params) as Array<Record<string, unknown>>;
 
-    return rows.map((row) => ({
-      rewrite: {
-        id: Number(row.r_id),
-        material_id: Number(row.r_material_id),
-        run_id: Number(row.r_run_id),
-        view: row.r_view as CptRewriteView,
-        attempt_no: Number(row.r_attempt_no),
-        status: row.r_status as CptArtifactStatus,
-        content: String(row.r_content),
-        sha256: String(row.r_sha256),
-        char_count: Number(row.r_char_count),
-        rule_checks_json: String(row.r_rule_checks_json),
-        judge_verdict: (row.r_judge_verdict as CptJudgeVerdict | null) ?? null,
-        judge_issues_json: (row.r_judge_issues_json as string | null) ?? null,
-        judge_feedback: (row.r_judge_feedback as string | null) ?? null,
-        created_at: String(row.r_created_at),
-        updated_at: String(row.r_updated_at),
-      },
-      material: {
-        id: Number(row.m_id),
-        video_id: String(row.m_video_id),
-        video_key: String(row.m_video_key),
-        cluster_id: String(row.m_cluster_id),
-        source_group: String(row.m_source_group),
-        title: String(row.m_title),
-        upload_date: (row.m_upload_date as string | null) ?? null,
-        part_count: Number(row.m_part_count),
-        content: String(row.m_content),
-        sha256: String(row.m_sha256),
-        char_count: Number(row.m_char_count),
-        source_path: (row.m_source_path as string | null) ?? null,
-        created_at: String(row.m_created_at),
-      },
-      tier: (row.t_tier as CptTier | null) ?? null,
-      series: (row.t_series as string | null) ?? null,
-    }));
+    return rows.map(readRewrite);
   }
 
   upsertMaterialTier(input: UpsertMaterialTierInput): number {

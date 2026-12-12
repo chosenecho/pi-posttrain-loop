@@ -242,6 +242,7 @@ export async function runCptRewriteWorkflow(
               if (windows.length === 1 || (rev > 0 && previousOutput && previousOutput.length <= 28_000)) {
                 const sourceText = windows.length === 1 ? windows[0]!.text : judgeSource;
                 draft = await runWithRetry({
+                  usageRef: [runId, material.id],
                   maxAttempts: callMaxAttempts,
                   delayMs: callRetryDelayMs,
                   signal: workerSignal,
@@ -293,6 +294,7 @@ export async function runCptRewriteWorkflow(
                       ? extractContinuationContext(windowOutputs[windowOutputs.length - 1]!)
                       : undefined;
                   const winText = await runWithRetry({
+                    usageRef: [runId, material.id],
                     maxAttempts: callMaxAttempts,
                     delayMs: callRetryDelayMs,
                     signal: workerSignal,
@@ -385,6 +387,7 @@ export async function runCptRewriteWorkflow(
               }
 
               const review = await runWithRetry({
+                usageRef: [runId, material.id],
                 maxAttempts: callMaxAttempts,
                 delayMs: callRetryDelayMs,
                 signal: workerSignal,

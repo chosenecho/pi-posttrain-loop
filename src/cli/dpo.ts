@@ -172,6 +172,7 @@ export async function runDpoCli(args: string[]): Promise<void> {
         db: { type: "string" },
         "sample-run": { type: "string" },
         "judge-run": { type: "string" },
+        "reuse-pairs": { type: "boolean" },
         profile: { type: "string" },
         limit: { type: "string" },
         "min-chosen-score": { type: "string" },
@@ -185,12 +186,13 @@ export async function runDpoCli(args: string[]): Promise<void> {
       },
     });
     if (values.help) {
-      console.log("用法：npm run dpo -- weimingzi judge [--sample-run <id>] [--judge-model <id>] [--limit 30] [--concurrency 4]");
+      console.log("用法：npm run dpo -- weimingzi judge [--sample-run <id>] [--judge-run <id> --reuse-pairs] [--judge-model <id>] [--limit 30] [--concurrency 4]");
       return;
     }
     const res = await runDpoJudgeWorkflow({
       dbPath: values.db,
       sampleRunId: values["sample-run"] ? parsePositiveInt(values["sample-run"], "--sample-run") : undefined,
+      reusePairs: values["reuse-pairs"],
       judgeRunId: values["judge-run"] ? parsePositiveInt(values["judge-run"], "--judge-run") : undefined,
       profile: values.profile ? parseProfileFilter(values.profile) : undefined,
       limit: values.limit ? parsePositiveInt(values.limit, "--limit") : undefined,

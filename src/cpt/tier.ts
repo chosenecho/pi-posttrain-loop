@@ -166,6 +166,7 @@ export async function runCptTierWorkflow(
           throwIfAborted(workerSignal);
           try {
             const decision = await runWithRetry({
+              usageRef: [runId, material.id],
               maxAttempts: callMaxAttempts,
               delayMs: callRetryDelayMs,
               signal: workerSignal,

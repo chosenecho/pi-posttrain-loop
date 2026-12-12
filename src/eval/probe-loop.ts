@@ -308,6 +308,7 @@ export async function runProbeBuildLoop(options: RunProbeBuildLoopOptions): Prom
       role,
       true,
       () => runWithRetry({
+        usageRef: [runId, plan.id, slot?.id ?? 0],
         maxAttempts: callMaxAttempts,
         delayMs: callRetryDelayMs,
         signal: operationSignal,

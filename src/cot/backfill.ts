@@ -250,6 +250,7 @@ export async function runCotBackfill(options: CotBackfillOptions): Promise<CotBa
             };
 
             const writerResult = await runWithRetry({
+              usageRef: [cotRunId, traceId],
               maxAttempts: callMaxAttempts,
               delayMs: callRetryDelayMs,
               signal: workerSignal,
@@ -308,6 +309,7 @@ export async function runCotBackfill(options: CotBackfillOptions): Promise<CotBa
               ...(options.judgeSkill ? { skill: options.judgeSkill.body } : {}),
             };
             const review = await runWithRetry({
+              usageRef: [cotRunId, traceId],
               maxAttempts: callMaxAttempts,
               delayMs: callRetryDelayMs,
               signal: workerSignal,

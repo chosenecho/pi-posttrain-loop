@@ -1,7 +1,8 @@
+import { readAttemptSteps } from "../shared/attempt-steps.js";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { createMergedExportPolicy, type ExportRunCandidate } from "../sft/export-policy.js";
+import { createMergedExportPolicy, groupResults, selectVersions, type ExportRunCandidate } from "../sft/export-policy.js";
 import { nonEmpty } from "../shared/schema.js";
 import { TaskSession, ensureRunOwnerColumn } from "../shared/task-store.js";
 import { ALL_SFT_PROFILES, type DedupPolicy, type ToolStep } from "../shared/types.js";
@@ -186,6 +187,27 @@ interface RawResultTurnRow {
   user_content: string;
   assistant_content: string;
 }
+
+const resultTurnsSql = `
+  SELECT r.id AS result_id,
+         i.run_id,
+         COALESCE(json_extract(ru.config_json, '$.profile'), 'standard') AS source_profile,
+         q.id AS question_id,
+         q.material_id,
+         m.video_id,
+         r.turn_count,
+         t.turn_no,
+         a.id AS attempt_id,
+         COALESCE(t.user_content, q.question) AS user_content,
+         a.answer AS assistant_content
+  FROM results r
+  JOIN run_items i ON i.id = r.run_item_id
+  JOIN runs ru ON ru.id = i.run_id
+  JOIN questions q ON q.id = i.question_id
+  JOIN materials m ON m.id = q.material_id
+  JOIN turns t ON t.run_item_id = i.id AND t.status = 'pass'
+  JOIN attempts a ON a.id = t.passed_attempt_id
+`;
 
 export class CotStore {
   private readonly db: DatabaseSync;
@@ -405,93 +427,22 @@ export class CotStore {
     return row ? Number(row.id) : undefined;
   }
 
-  private queryAttemptToolStepsMap(attemptIds: number[]): Map<number, ToolStep[]> {
-    const map = new Map<number, ToolStep[]>();
-    if (attemptIds.length === 0 || !this.hasTable("attempt_tool_steps")) return map;
-    const uniqueIds = [...new Set(attemptIds)];
-    const chunkSize = 500;
-    for (let offset = 0; offset < uniqueIds.length; offset += chunkSize) {
-      const chunk = uniqueIds.slice(offset, offset + chunkSize);
-      const placeholders = chunk.map(() => "?").join(", ");
-      const rows = this.db
-        .prepare(
-          `SELECT attempt_id, step_no, tool_name, arguments_json, tool_output, pre_call_thought
-           FROM attempt_tool_steps
-           WHERE attempt_id IN (${placeholders})
-           ORDER BY attempt_id, step_no`,
-        )
-        .all(...chunk) as Array<{
-        attempt_id: number;
-        step_no: number;
-        tool_name: string;
-        arguments_json: string;
-        tool_output: string;
-        pre_call_thought: string | null;
-      }>;
-
-      for (const row of rows) {
-        const attemptId = Number(row.attempt_id);
-        let args: Record<string, unknown> = {};
-        try {
-          args = JSON.parse(row.arguments_json) as Record<string, unknown>;
-        } catch {
-          args = {};
-        }
-        const step: ToolStep = {
-          stepNo: Number(row.step_no),
-          toolName: row.tool_name,
-          arguments: args,
-          toolOutput: row.tool_output,
-          ...(row.pre_call_thought ? { preCallThought: row.pre_call_thought } : {}),
-        };
-        const list = map.get(attemptId);
-        if (list) list.push(step);
-        else map.set(attemptId, [step]);
-      }
-    }
-    return map;
-  }
-
   /** Returns a map from attempt_id -> passed reasoning string for a specific CoT run (or latest passed across all runs). */
   getPassedCotMap(cotRunId?: number): Map<number, { reasoning: string; cotRunId: number; traceId: number; lengthTier: ThinkTier }> {
     const map = new Map<number, { reasoning: string; cotRunId: number; traceId: number; lengthTier: ThinkTier }>();
     if (!this.hasTable("cot_traces")) return map;
 
-    const rows = cotRunId !== undefined
-      ? (this.db
-          .prepare(
-            `SELECT id, cot_run_id, attempt_id, length_tier, reasoning
-             FROM cot_traces
-             WHERE cot_run_id = ? AND status = 'completed' AND decision = 'pass' AND reasoning IS NOT NULL`,
-          )
-          .all(cotRunId) as Array<{
-            id: number;
-            cot_run_id: number;
-            attempt_id: number;
-            length_tier: ThinkTier;
-            reasoning: string;
-          }>)
-      : (this.db
-          .prepare(
-            `SELECT id, cot_run_id, attempt_id, length_tier, reasoning
-             FROM cot_traces
-             WHERE status = 'completed' AND decision = 'pass' AND reasoning IS NOT NULL
-             ORDER BY cot_run_id ASC, id ASC`,
-          )
-          .all() as Array<{
-            id: number;
-            cot_run_id: number;
-            attempt_id: number;
-            length_tier: ThinkTier;
-            reasoning: string;
-          }>);
-
+    const rows = this.db.prepare(`
+      SELECT id, cot_run_id, attempt_id, length_tier, reasoning FROM cot_traces
+      WHERE status='completed' AND decision='pass' AND reasoning IS NOT NULL
+      ${cotRunId === undefined ? "" : "AND cot_run_id=?"} ORDER BY cot_run_id, id
+    `).iterate(...(cotRunId === undefined ? [] : [cotRunId]));
     for (const row of rows) {
       map.set(Number(row.attempt_id), {
-        reasoning: row.reasoning,
+        reasoning: String(row.reasoning),
         cotRunId: Number(row.cot_run_id),
         traceId: Number(row.id),
-        lengthTier: row.length_tier,
+        lengthTier: row.length_tier as ThinkTier,
       });
     }
     return map;
@@ -521,7 +472,7 @@ export class CotStore {
    * Queries formal passed SFT turns from the unified SQLite DB, applying run selection,
    * per-question dedup, and optional `--only-missing` filtering against existing passed `cot_traces`.
    */
-  queryCandidateTurns(options: CandidateTurnQueryOptions = {}): CandidateTurn[] {
+  private selectedDialogues(options: CandidateTurnQueryOptions): RawResultTurnRow[][] {
     if (!this.hasTable("results") || !this.hasTable("runs")) {
       return [];
     }
@@ -540,29 +491,8 @@ export class CotStore {
 
     if (candidateRunIds.length === 0) return [];
 
-    const placeholders = candidateRunIds.map(() => "?").join(", ");
-    const params: Array<number | string> = [...candidateRunIds];
-    let sql = `
-      SELECT r.id AS result_id,
-             i.run_id,
-             COALESCE(json_extract(ru.config_json, '$.profile'), 'standard') AS source_profile,
-             q.id AS question_id,
-             q.material_id,
-             m.video_id,
-             r.turn_count,
-             t.turn_no,
-             a.id AS attempt_id,
-             COALESCE(t.user_content, q.question) AS user_content,
-             a.answer AS assistant_content
-      FROM results r
-      JOIN run_items i ON i.id = r.run_item_id
-      JOIN runs ru ON ru.id = i.run_id
-      JOIN questions q ON q.id = i.question_id
-      JOIN materials m ON m.id = q.material_id
-      JOIN turns t ON t.run_item_id = i.id AND t.status = 'pass'
-      JOIN attempts a ON a.id = t.passed_attempt_id
-      WHERE i.run_id IN (${placeholders})
-    `;
+    const params: Array<number | string> = [JSON.stringify(candidateRunIds)];
+    let sql = resultTurnsSql + " WHERE i.run_id IN (SELECT value FROM json_each(?))";
     if (profileFilter !== "all") {
       sql += " AND LOWER(COALESCE(json_extract(ru.config_json, '$.profile'), 'standard')) = ?";
       params.push(profileFilter);
@@ -578,13 +508,7 @@ export class CotStore {
     sql += " ORDER BY i.run_id, q.id, t.turn_no";
 
     const rawRows = this.db.prepare(sql).all(...params) as unknown as RawResultTurnRow[];
-    const groupedByResult = new Map<number, RawResultTurnRow[]>();
-    for (const row of rawRows) {
-      const list = groupedByResult.get(Number(row.result_id));
-      if (list) list.push(row);
-      else groupedByResult.set(Number(row.result_id), [row]);
-    }
-
+    const groupedByResult = groupResults(rawRows);
     // Deduplicate per question_id using the same policy as exportMergedDataset
     const byQuestion = new Map<number, Array<{ runId: number; turns: RawResultTurnRow[] }>>();
     for (const turns of groupedByResult.values()) {
@@ -596,28 +520,24 @@ export class CotStore {
       else byQuestion.set(qid, [entry]);
     }
 
-    const selectedDialogues: RawResultTurnRow[][] = [];
-    const conflicts: string[] = [];
-    for (const [qid, list] of [...byQuestion.entries()].sort((a, b) => a[0] - b[0])) {
-      list.sort((a, b) => a.runId - b.runId);
-      if (list.length > 1) {
-        if (dedup === "error") {
-          conflicts.push(`q${qid} (runs: ${list.map((e) => e.runId).join(",")})`);
-          continue;
-        }
-        selectedDialogues.push(dedup === "latest" ? list[list.length - 1].turns : list[0].turns);
-      } else {
-        selectedDialogues.push(list[0].turns);
-      }
-    }
-    if (conflicts.length > 0) {
-      throw new Error(`发现同题多版本冲突（--dedup error）：${conflicts.join("; ")}`);
-    }
+    return selectVersions(byQuestion,dedup).selected.map(entry=>entry.turns);
+  }
 
-    const passedMap = options.onlyMissing ? this.getPassedCotMap(options.missingAgainstRunId) : undefined;
+  private passedIds(runId?:number) {
+    if (!this.hasTable("cot_traces")) return new Set<number>();
+    const rows = this.db.prepare(`
+      SELECT DISTINCT attempt_id FROM cot_traces
+      WHERE status='completed' AND decision='pass' AND reasoning IS NOT NULL
+      ${runId === undefined ? "" : "AND cot_run_id=?"}`).all(...(runId===undefined?[]:[runId]));
+    return new Set(rows.map(r=>Number(r.attempt_id)));
+  }
+
+  queryCandidateTurns(options: CandidateTurnQueryOptions = {}): CandidateTurn[] {
+    const selectedDialogues = this.selectedDialogues(options);
+    const passedMap = options.onlyMissing ? this.passedIds(options.missingAgainstRunId) : undefined;
     const tierFilter = options.tiers && options.tiers.length > 0 ? new Set<ThinkTier>(options.tiers) : undefined;
     const allAttemptIds = selectedDialogues.flatMap((turns) => turns.map((row) => Number(row.attempt_id)));
-    const toolStepsMap = this.queryAttemptToolStepsMap(allAttemptIds);
+    const toolStepsMap = readAttemptSteps(this.db, allAttemptIds);
     const candidates: CandidateTurn[] = [];
 
     for (const turns of selectedDialogues) {
@@ -672,40 +592,11 @@ export class CotStore {
     if (traces.length === 0) return [];
 
     const resultIds = [...new Set(traces.map((t) => Number(t.result_id)))];
-    const placeholders = resultIds.map(() => "?").join(", ");
     const turnRows = this.db
-      .prepare(
-        `SELECT r.id AS result_id,
-                i.run_id,
-                COALESCE(json_extract(ru.config_json, '$.profile'), 'standard') AS source_profile,
-                q.id AS question_id,
-                q.material_id,
-                m.video_id,
-                r.turn_count,
-                t.turn_no,
-                a.id AS attempt_id,
-                COALESCE(t.user_content, q.question) AS user_content,
-                a.answer AS assistant_content
-         FROM results r
-         JOIN run_items i ON i.id = r.run_item_id
-         JOIN runs ru ON ru.id = i.run_id
-         JOIN questions q ON q.id = i.question_id
-         JOIN materials m ON m.id = q.material_id
-         JOIN turns t ON t.run_item_id = i.id AND t.status = 'pass'
-         JOIN attempts a ON a.id = t.passed_attempt_id
-         WHERE r.id IN (${placeholders})
-         ORDER BY r.id, t.turn_no`,
-      )
-      .all(...resultIds) as unknown as RawResultTurnRow[];
-
-    const turnsByResult = new Map<number, RawResultTurnRow[]>();
-    for (const row of turnRows) {
-      const rid = Number(row.result_id);
-      const list = turnsByResult.get(rid);
-      if (list) list.push(row);
-      else turnsByResult.set(rid, [row]);
-    }
-    const toolStepsMap = this.queryAttemptToolStepsMap(traces.map((t) => Number(t.attempt_id)));
+      .prepare(resultTurnsSql + " WHERE r.id IN (SELECT value FROM json_each(?)) ORDER BY r.id, t.turn_no")
+      .all(JSON.stringify(resultIds)) as unknown as RawResultTurnRow[];
+    const turnsByResult = groupResults(turnRows);
+    const toolStepsMap = readAttemptSteps(this.db, traces.map((t) => Number(t.attempt_id)));
 
     const output: TraceWithContext[] = [];
     for (const trace of traces) {
@@ -743,8 +634,9 @@ export class CotStore {
   }
 
   getStatusSummary(options: CandidateTurnQueryOptions = {}): CotStatusSummary {
-    const allCandidates = this.queryCandidateTurns({ ...options, onlyMissing: false });
-    const passedMap = this.getPassedCotMap();
+    const dialogues = this.selectedDialogues(options);
+    const passedMap = this.passedIds();
+    let candidateTurns = 0;
     const byTier: Record<ThinkTier, number> = { short: 0, medium: 0, long: 0 };
     const byTurnNo: Record<number, number> = {};
     const byProfile = Object.fromEntries(
@@ -756,51 +648,37 @@ export class CotStore {
     const resultIds = new Set<number>();
     let missingTurns = 0;
 
-    for (const c of allCandidates) {
-      resultIds.add(c.resultId);
-      profileResultIds[c.sourceProfile].add(c.resultId);
-      byProfile[c.sourceProfile].turns++;
-      byTier[c.lengthTier]++;
-      byTurnNo[c.turnNo] = (byTurnNo[c.turnNo] ?? 0) + 1;
-      if (!passedMap.has(c.attemptId)) {
+    for (const turns of dialogues) for (const row of turns) {
+      const tier = inferThinkTier(countContentChars(row.assistant_content));
+      if (options.tiers?.length && !options.tiers.includes(tier)) continue;
+      const profile = normalizeSourceProfile(row.source_profile);
+      candidateTurns++;
+      resultIds.add(row.result_id);
+      profileResultIds[profile].add(row.result_id);
+      byProfile[profile].turns++;
+      byTier[tier]++;
+      byTurnNo[row.turn_no] = (byTurnNo[row.turn_no] ?? 0) + 1;
+      if (!passedMap.has(row.attempt_id)) {
         missingTurns++;
-        byProfile[c.sourceProfile].missingTurns++;
+        byProfile[profile].missingTurns++;
       }
     }
     for (const p of ALL_SFT_PROFILES) {
       byProfile[p].results = profileResultIds[p].size;
     }
 
-    const runs = this.listCotRuns();
-    const cotRuns = runs.map((run) => {
-      const counts = this.db
-        .prepare(
-          `SELECT
-             COUNT(*) AS total,
-             SUM(CASE WHEN status = 'completed' AND decision = 'pass' THEN 1 ELSE 0 END) AS passed,
-             SUM(CASE WHEN status = 'completed' AND decision = 'drop' THEN 1 ELSE 0 END) AS dropped,
-             SUM(CASE WHEN status IN ('error', 'interrupted') THEN 1 ELSE 0 END) AS errored
-           FROM cot_traces
-           WHERE cot_run_id = ?`,
-        )
-        .get(run.id) as { total: number; passed: number | null; dropped: number | null; errored: number | null };
-      return {
-        id: Number(run.id),
-        status: run.status,
-        writerModel: run.writer_model,
-        judgeModel: run.judge_model,
-        startedAt: run.started_at,
-        finishedAt: run.finished_at,
-        total: Number(counts.total ?? 0),
-        passed: Number(counts.passed ?? 0),
-        dropped: Number(counts.dropped ?? 0),
-        errored: Number(counts.errored ?? 0),
-      };
-    });
+    const cotRuns = this.hasTable("cot_runs") ? this.db.prepare(`
+      SELECT r.id, r.status, r.writer_model AS writerModel, r.judge_model AS judgeModel,
+             r.started_at AS startedAt, r.finished_at AS finishedAt, COUNT(t.id) AS total,
+             SUM(CASE WHEN t.status='completed' AND t.decision='pass' THEN 1 ELSE 0 END) AS passed,
+             SUM(CASE WHEN t.status='completed' AND t.decision='drop' THEN 1 ELSE 0 END) AS dropped,
+             SUM(CASE WHEN t.status IN ('error','interrupted') THEN 1 ELSE 0 END) AS errored
+      FROM cot_runs r LEFT JOIN cot_traces t ON t.cot_run_id=r.id GROUP BY r.id ORDER BY r.id
+    `).all().map(row=>({...row})) as CotStatusSummary["cotRuns"] : [];
 
     return {
       candidateResults: resultIds.size,
-      candidateTurns: allCandidates.length,
+      candidateTurns,
       missingTurns,
       byProfile,
       byTier,

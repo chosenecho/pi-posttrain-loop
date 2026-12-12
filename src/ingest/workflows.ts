@@ -50,8 +50,7 @@ export interface PlanWeimingziIngestOptions extends CommonWeimingziSourceOptions
   readonly manifestOutPath?: string;
 }
 
-export interface PlanWeimingziIngestResult {
-  readonly action: "plan";
+interface IngestSummary {
   readonly sourceDir: string;
   readonly release?: {
     readonly repo: string;
@@ -63,6 +62,10 @@ export interface PlanWeimingziIngestResult {
   readonly stats: ClusteringStats;
   readonly byGroup: Record<string, { total: number; kept: number; deduped: number }>;
   readonly byStatus: Record<string, { total: number; kept: number; deduped: number }>;
+}
+
+export interface PlanWeimingziIngestResult extends IngestSummary {
+  readonly action: "plan";
   readonly manifestPath?: string;
   readonly docs: ClusteredDoc[];
   readonly clusters: ClusterSummary[];
@@ -76,21 +79,10 @@ export interface RunWeimingziIngestOptions extends CommonWeimingziSourceOptions 
   readonly manifestOutPath?: string;
 }
 
-export interface RunWeimingziIngestResult {
+export interface RunWeimingziIngestResult extends IngestSummary {
   readonly action: "run";
   readonly dryRun: boolean;
   readonly corpusDbPath: string;
-  readonly sourceDir: string;
-  readonly release?: {
-    readonly repo: string;
-    readonly tag: string;
-    readonly downloadedAssets: string[];
-    readonly reusedAssets: string[];
-    readonly reusedExtraction: boolean;
-  };
-  readonly stats: ClusteringStats;
-  readonly byGroup: Record<string, { total: number; kept: number; deduped: number }>;
-  readonly byStatus: Record<string, { total: number; kept: number; deduped: number }>;
   readonly runId?: number;
   readonly insertedDocs: number;
   readonly updatedDocs: number;

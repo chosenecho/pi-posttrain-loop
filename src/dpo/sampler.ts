@@ -1,5 +1,5 @@
-import http from "node:http";
-import https from "node:https";
+import { requestChat } from "../shared/chat-http.js";
+import { PublicError, toPublicError } from "../shared/public-error.js";
 import { resolveApiEndpoint } from "../shared/api-config.js";
 import { createAttemptCancellation, rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
 import {
@@ -83,7 +83,9 @@ export function createOpenAiDpoSampler(config: OpenAiDpoSamplerConfig): DpoSampl
 
   return async ({ messages, temperature, topP, maxTokens, signal }) => {
     throwIfAborted(signal);
+    const queued = performance.now();
     await pacer.acquire(minIntervalMs, signal);
+    const queueMs = performance.now()-queued;
     throwIfAborted(signal);
 
     const attempt = createAttemptCancellation(signal, timeoutMs);
@@ -96,66 +98,17 @@ export function createOpenAiDpoSampler(config: OpenAiDpoSamplerConfig): DpoSampl
         stream: false,
       };
       if (topP !== undefined) bodyObj.top_p = topP;
-      const bodyStr = JSON.stringify(bodyObj);
-
-      const response = await new Promise<{
-        statusCode: number;
-        headers: http.IncomingHttpHeaders;
-        text: string;
-      }>((resolvePromise, rejectPromise) => {
-        const transport = endpointUrl.protocol === "https:" ? https : http;
-        const headers: Record<string, string> = {
-          "content-type": "application/json",
-          "content-length": String(Buffer.byteLength(bodyStr)),
-        };
-        if (config.apiKey.trim()) {
-          headers.authorization = `Bearer ${config.apiKey.trim()}`;
-        }
-
-        const req = transport.request(
-          endpointUrl,
-          {
-            method: "POST",
-            headers,
-            signal: attempt.signal,
-          },
-          (res) => {
-            const chunks: Buffer[] = [];
-            res.on("data", (chunk: Buffer) => chunks.push(chunk));
-            res.on("end", () => {
-              resolvePromise({
-                statusCode: res.statusCode ?? 0,
-                headers: res.headers,
-                text: Buffer.concat(chunks).toString("utf8"),
-              });
-            });
-            res.on("error", rejectPromise);
-          },
-        );
-        req.on("error", rejectPromise);
-        req.write(bodyStr);
-        req.end();
-      });
-
-      if (response.statusCode === 429) {
-        const retryAfter = parseRetryAfterMs(
-          Array.isArray(response.headers["retry-after"])
-            ? response.headers["retry-after"][0]
-            : response.headers["retry-after"],
-        );
-        if (retryAfter) pacer.cooldown(retryAfter);
-      }
-
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        const snippet = response.text.slice(0, 240).replace(/\s+/g, " ");
-        throw new Error(`采样接口 HTTP ${response.statusCode}：${snippet}`);
-      }
-
-      const parsed = JSON.parse(response.text) as unknown;
+      const headers: Record<string,string> = {"content-type":"application/json"};
+      if (config.apiKey.trim()) headers.authorization = `Bearer ${config.apiKey.trim()}`;
+      const {status,retryAfter,parsed} = await requestChat(endpointUrl.href, headers, JSON.stringify(bodyObj),
+        attempt.signal, "dpo.sample", modelId, queueMs);
+      if (status === 429) pacer.cooldown(parseRetryAfterMs(retryAfter) ?? Math.max(1000,minIntervalMs*2));
+      if (status < 200 || status >= 300) throw new PublicError("candidate_http_error", {httpStatus:status});
+      if (parsed === undefined) throw new PublicError("candidate_invalid_json", {httpStatus:status});
       return extractMessageParts(parsed);
     } catch (error) {
       rethrowIfAborted(error, attempt.signal);
-      throw error;
+      throw toPublicError(error,"candidate_request_failed");
     } finally {
       attempt.dispose();
     }
@@ -168,10 +121,12 @@ export function resolveDpoSamplerEndpoint(options: {
   env?: NodeJS.ProcessEnv;
 } = {}): { baseUrl: string; apiKey: string } {
   const env = options.env ?? process.env;
+  const configured = env.DPO_CANDIDATE_BASE_URL ?? env.CANDIDATE_LLM_BASE_URL ?? env.LLM_BASE_URL;
   return resolveApiEndpoint({
-    baseUrl: options.baseUrl ?? env.DPO_CANDIDATE_BASE_URL ?? env.CANDIDATE_LLM_BASE_URL ?? env.LLM_BASE_URL,
-    apiKey: options.apiKey ?? env.DPO_CANDIDATE_API_KEY ?? env.CANDIDATE_LLM_API_KEY,
+    baseUrl: options.baseUrl ?? configured,
+    apiKey: options.apiKey,
     fallbacks: [
+      { baseUrl: configured, apiKey: env.DPO_CANDIDATE_API_KEY },
       { baseUrl: env.CANDIDATE_LLM_BASE_URL ?? env.LLM_BASE_URL, apiKey: env.CANDIDATE_LLM_API_KEY },
       { baseUrl: env.LLM_BASE_URL, apiKey: env.LLM_API_KEY },
     ],

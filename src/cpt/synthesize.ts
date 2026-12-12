@@ -344,6 +344,7 @@ export async function runCptSynthesizeWorkflow(
           for (let rev = 0; rev <= maxRevisions; rev++) {
             throwIfAborted(workerSignal);
             const draft = await runWithRetry({
+              usageRef: [runId, ...sourceMaterialIds],
               maxAttempts: callMaxAttempts,
               delayMs: callRetryDelayMs,
               signal: workerSignal,
@@ -418,6 +419,7 @@ export async function runCptSynthesizeWorkflow(
             }
 
             const review = await runWithRetry({
+              usageRef: [runId, ...sourceMaterialIds],
               maxAttempts: callMaxAttempts,
               delayMs: callRetryDelayMs,
               signal: workerSignal,
@@ -519,4 +521,3 @@ export async function runCptSynthesizeWorkflow(
     store.close();
   }
 }
-

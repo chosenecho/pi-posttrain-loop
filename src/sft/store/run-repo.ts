@@ -1,3 +1,4 @@
+import { readAttemptSteps } from "../../shared/attempt-steps.js";
 import type { DatabaseSync } from "node:sqlite";
 import { nonEmpty, validateMaxAttempts, validateMaxTurns } from "../../shared/schema.js";
 import type { Review, ToolStep } from "../../shared/types.js";
@@ -17,7 +18,6 @@ import {
 export class RunRepository {
   constructor(
     private readonly db: DatabaseSync,
-    private readonly hasTable: (name: string) => boolean,
     private readonly ownerToken?: string,
   ) {}
 
@@ -275,15 +275,14 @@ export class RunRepository {
     return Number(info.lastInsertRowid);
   }
 
-  queryTargetQuestions(filter: {
+  private targetQuery(filter: {
     videoId?: string;
     questionIds?: number[];
     onlyUnjudged?: boolean;
     maxTurns?: number;
     generationProfile?: string;
-  }): TargetQuestionRow[] {
+  }) {
     let sql = `
-      SELECT q.id, q.material_id, m.video_id, m.content, q.question, q.question_mode, q.task_spec_json
       FROM questions q
       JOIN materials m ON m.id = q.material_id
       LEFT JOIN runs gr ON gr.id = q.generation_run_id
@@ -318,7 +317,19 @@ export class RunRepository {
     if (clauses.length > 0) {
       sql += ` WHERE ${clauses.join(" AND ")}`;
     }
-    sql += " ORDER BY q.material_id, q.id";
+    return {sql, params};
+  }
+
+  countUnjudged(maxTurns: number, generationProfile?: string): number {
+    const {sql, params} = this.targetQuery({onlyUnjudged:true, maxTurns, generationProfile});
+    return Number(this.db.prepare("SELECT count(*) n " + sql).get(...params)!.n);
+  }
+
+  queryTargetQuestions(filter: Parameters<RunRepository["targetQuery"]>[0]): TargetQuestionRow[] {
+    const query = this.targetQuery(filter);
+    const params = query.params;
+    const sql = `SELECT q.id, q.material_id, m.video_id, m.content, q.question, q.question_mode, q.task_spec_json
+      ${query.sql} ORDER BY q.material_id, q.id`;
 
     const rows = this.db.prepare(sql).all(...params) as Array<{
       id: number;
@@ -354,8 +365,9 @@ export class RunRepository {
     });
   }
 
-  queryResultTurns(runId: number): ResultTurnRow[] {
-    return this.db.prepare(`
+  queryResultTurns(runId: number | number[], options: {minTurns?:number; maxTurns?:number} = {}): ResultTurnRow[] {
+    const params = [JSON.stringify(Array.isArray(runId) ? runId : [runId])] as (string | number)[];
+    let sql = `
       SELECT r.id AS result_id,
              i.run_id,
              json_extract(ru.config_json, '$.profile') AS run_profile,
@@ -374,9 +386,10 @@ export class RunRepository {
       JOIN questions q ON q.id = i.question_id
       JOIN turns t ON t.run_item_id = i.id
       JOIN attempts a ON a.id = t.passed_attempt_id
-      WHERE i.run_id = ?
-      ORDER BY q.id, t.turn_no
-    `).all(runId) as unknown as ResultTurnRow[];
+      WHERE i.run_id IN (SELECT value FROM json_each(?))`;
+    if (options.minTurns !== undefined) { sql += " AND r.turn_count >= ?"; params.push(options.minTurns); }
+    if (options.maxTurns !== undefined) { sql += " AND r.turn_count <= ?"; params.push(options.maxTurns); }
+    return this.db.prepare(sql + " ORDER BY i.run_id, q.id, t.turn_no").all(...params) as unknown as ResultTurnRow[];
   }
 
   recordAttemptToolSteps(attemptId: number, steps: ToolStep[], createdAt = nowIso()): void {
@@ -402,48 +415,7 @@ export class RunRepository {
   }
 
   queryAttemptToolStepsMap(attemptIds: number[]): Map<number, ToolStep[]> {
-    const map = new Map<number, ToolStep[]>();
-    if (attemptIds.length === 0 || !this.hasTable("attempt_tool_steps")) return map;
-    const uniqueIds = [...new Set(attemptIds)];
-    const chunkSize = 500;
-    for (let offset = 0; offset < uniqueIds.length; offset += chunkSize) {
-      const chunk = uniqueIds.slice(offset, offset + chunkSize);
-      const placeholders = chunk.map(() => "?").join(", ");
-      const rows = this.db.prepare(`
-        SELECT attempt_id, step_no, tool_name, arguments_json, tool_output, pre_call_thought
-        FROM attempt_tool_steps
-        WHERE attempt_id IN (${placeholders})
-        ORDER BY attempt_id, step_no
-      `).all(...chunk) as Array<{
-        attempt_id: number;
-        step_no: number;
-        tool_name: string;
-        arguments_json: string;
-        tool_output: string;
-        pre_call_thought: string | null;
-      }>;
-
-      for (const row of rows) {
-        const attemptId = Number(row.attempt_id);
-        let args: Record<string, unknown> = {};
-        try {
-          args = JSON.parse(row.arguments_json) as Record<string, unknown>;
-        } catch {
-          args = {};
-        }
-        const step: ToolStep = {
-          stepNo: Number(row.step_no),
-          toolName: row.tool_name,
-          arguments: args,
-          toolOutput: row.tool_output,
-          ...(row.pre_call_thought ? { preCallThought: row.pre_call_thought } : {}),
-        };
-        const list = map.get(attemptId);
-        if (list) list.push(step);
-        else map.set(attemptId, [step]);
-      }
-    }
-    return map;
+    return readAttemptSteps(this.db, attemptIds);
   }
 
   queryOutcomeCounts(runId: number): Record<string, number> {

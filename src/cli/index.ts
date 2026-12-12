@@ -1,13 +1,9 @@
 import { resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { withUsage } from "../shared/usage.js";
 import { fileURLToPath } from "node:url";
 import { errorMessage } from "../shared/schema.js";
-import { runCotCli } from "./cot.js";
-import { runCptCli } from "./cpt.js";
-import { runDpoCli } from "./dpo.js";
-import { runEvalCli } from "./eval.js";
-import { runIngestCli } from "./ingest.js";
-import { runSftCli } from "./sft.js";
-import { runStatusCli } from "./status.js";
 
 const ROOT_HELP = `pi-posttrain-loop 命令行入口（<流程> <语料集> <动作>）
 
@@ -51,35 +47,27 @@ export async function runCli(args: string[]): Promise<void> {
   const group = args[0]!.toLowerCase();
   const rest = args.slice(1);
 
-  if (group === "status") {
-    await runStatusCli(rest);
-    return;
+  const handlers = {
+    status: async () => (await import("./status.js")).runStatusCli(rest),
+    ingest: async () => (await import("./ingest.js")).runIngestCli(rest),
+    cpt: async () => (await import("./cpt.js")).runCptCli(rest),
+    sft: async () => (await import("./sft.js")).runSftCli(rest),
+    cot: async () => (await import("./cot.js")).runCotCli(rest),
+    dpo: async () => (await import("./dpo.js")).runDpoCli(rest),
+    eval: async () => (await import("./eval.js")).runEvalCli(rest),
+  };
+  if (Object.hasOwn(handlers,group)) {
+    const run = handlers[group as keyof typeof handlers];
+    if (process.env.PPL_METER !== "1" || group==="status" || rest[1]?.toLowerCase()==="status") return run();
+    mkdirSync("output/usage", {recursive:true});
+    const path = resolve("output/usage",group+"-"+randomUUID()+".jsonl");
+    let failed = false;
+    return withUsage(row => {
+      if (failed) return;
+      try { appendFileSync(path, JSON.stringify(row)+"\n",{mode:0o600}); }
+      catch { failed = true; console.error("用量记录写入失败，本次账本不完整"); }
+    },run);
   }
-  if (group === "ingest") {
-    await runIngestCli(rest);
-    return;
-  }
-  if (group === "cpt") {
-    await runCptCli(rest);
-    return;
-  }
-  if (group === "sft") {
-    await runSftCli(rest);
-    return;
-  }
-  if (group === "cot") {
-    await runCotCli(rest);
-    return;
-  }
-  if (group === "dpo") {
-    await runDpoCli(rest);
-    return;
-  }
-  if (group === "eval") {
-    await runEvalCli(rest);
-    return;
-  }
-
   throw new Error(`未知流程：${args[0]}（可选：ingest、cpt、sft、cot、dpo、eval、status；使用 --help 查看说明）`);
 }
 

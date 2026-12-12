@@ -121,7 +121,7 @@ export function loadTargetQuestions(
  * System prompts contain only `prompts/*.md`; optional skills are passed inside `input.skill`.
  * No database write transaction is ever held while awaiting model network requests.
  */
-export async function runDialogueBatch(options: RunDialogueBatchOptions): Promise<RunDialogueBatchSummary> {
+export async function runDialogueBatch(options: RunDialogueBatchOptions, prepared?: LoadedQuestion[]): Promise<RunDialogueBatchSummary> {
   const { store, client, answerTools } = options;
   const signal = combineSignals(options.signal, store.signal);
   throwIfAborted(signal);
@@ -144,7 +144,7 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
     ? bindRolePrompt(sftFollowupRole, followupPromptText)
     : undefined;
 
-  const questions = loadTargetQuestions(store, {
+  const questions = prepared ?? loadTargetQuestions(store, {
     videoId: options.videoId,
     questionIds: options.questionIds,
     onlyUnjudged: options.onlyUnjudged,
@@ -220,6 +220,7 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
         params.warmupKey,
         warmupEnabled,
         () => runWithRetry({
+          usageRef: [runId, params.turnId, callId],
           maxAttempts: callMaxAttempts,
           delayMs: callRetryDelayMs,
           signal: params.workerSignal,
@@ -276,7 +277,6 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
       async (item, _index, workerSignal) => {
         throwIfAborted(workerSignal);
         const runItemId = runItemIdByQuestion.get(item.id)!;
-        store.startRunItem(runItemId);
 
         const historyMessages: TrainingMessage[] = [];
         const historyRefs: Array<{ turn_id: number; attempt_id: number }> = [];
@@ -284,10 +284,11 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
 
         for (let turnNo = 1; turnNo <= maxTurns; turnNo++) {
           throwIfAborted(workerSignal);
-          const turnId = store.createTurn({
-            runItemId,
-            turnNo,
-            ...(turnNo > 1 ? { userContent: currentUserContent } : {}),
+          const {turnId, firstAttempt} = store.transaction(() => {
+            if (turnNo === 1) store.startRunItem(runItemId);
+            const turnId = store.createTurn({runItemId, turnNo,
+              ...(turnNo > 1 ? {userContent:currentUserContent} : {})});
+            return {turnId, firstAttempt:store.startAttempt({turnId, attemptNo:1})};
           });
 
           let previousAttemptId: number | undefined;
@@ -300,7 +301,7 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
           for (let attemptNo = 1; attemptNo <= maxAttempts; attemptNo++) {
             throwIfAborted(workerSignal);
             const attemptTag = `[q${item.id}:t${turnNo}/${maxTurns}:a${attemptNo}/${maxAttempts}]`;
-            const attemptId = store.startAttempt({ turnId, attemptNo });
+            const attemptId = attemptNo === 1 ? firstAttempt : store.startAttempt({ turnId, attemptNo });
 
             const answerInputRefs: Record<string, unknown> = {
               material: { material_id: item.materialId, field: "content" },

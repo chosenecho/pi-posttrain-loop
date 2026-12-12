@@ -11,6 +11,30 @@ import { RunRepository } from "./run-repo.js";
 import { ToolAuditRepository } from "./tool-audit-repo.js";
 import {
   SCHEMA_SQL,
+  type CallRole,
+  type CreateRunInput,
+  type ExportOptions,
+  type IntegrityReport,
+  type InterruptedCounts,
+  type MaterialRecord,
+  type MergedExportOptions,
+  type MergedExportResult,
+  type QuestionRecord,
+  type ResultTurnRow,
+  type RunStatus,
+  type TargetQuestionRow,
+  type TrainingSampleLine,
+} from "./schema-sql.js";
+
+export {
+  createSeededRng,
+  extractVideoKey,
+  normalizeText,
+  sha256Hex,
+  validateMaxTurns,
+};
+
+export {
   formatSamplesJsonl,
   type AttemptStatus,
   type CallRole,
@@ -36,37 +60,6 @@ import {
   type TurnStatus,
 } from "./schema-sql.js";
 
-export {
-  createSeededRng,
-  extractVideoKey,
-  formatSamplesJsonl,
-  normalizeText,
-  sha256Hex,
-  validateMaxTurns,
-  type AttemptStatus,
-  type CallRole,
-  type CallStatus,
-  type CreateRunInput,
-  type DedupPolicy,
-  type ExportOptions,
-  type IntegrityReport,
-  type InterruptedCounts,
-  type MaterialRecord,
-  type MergedExportOptions,
-  type MergedExportRecord,
-  type MergedExportResult,
-  type QuestionRecord,
-  type ResultTurnRow,
-  type RunItemStatus,
-  type RunKind,
-  type RunRecord,
-  type RunStatus,
-  type TargetQuestionRow,
-  type TrainingMessage,
-  type TrainingSampleLine,
-  type TurnStatus,
-};
-
 /**
  * Unified SQLite store facade backed by modular corpus, run, and export repositories.
  * Production callers use business actions; low-level constraint fixtures stay in test/.
@@ -87,6 +80,8 @@ export class DataMakerStore {
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 5000};`);
     try {
+      // Keep status aggregation off the temporary filesystem. No change to persistent DB settings.
+      if (options.readOnly) this.db.exec("PRAGMA temp_store = MEMORY");
       if (!options.readOnly) {
         this.task = new TaskSession(this.db, "sft");
         if (databasePath !== ":memory:") this.db.exec("PRAGMA journal_mode = WAL;");
@@ -100,10 +95,9 @@ export class DataMakerStore {
       throw error;
     }
 
-    const hasTable = (name: string) => this.hasTable(name);
     this.corpus = new CorpusRepository(this.db);
-    this.runs = new RunRepository(this.db, hasTable, this.task?.ownerToken);
-    this.exports = new ExportRepository(this.db, hasTable, this.corpus, this.runs);
+    this.runs = new RunRepository(this.db, this.task?.ownerToken);
+    this.exports = new ExportRepository(this.db, this.corpus, this.runs);
   }
 
   get signal(): AbortSignal | undefined { return this.task?.signal; }
@@ -165,6 +159,15 @@ export class DataMakerStore {
   listProcessedVideoRows(profile?: string): Array<{ video_id: string; sha256: string }> {
     return this.corpus.listProcessedVideoRows(profile);
   }
+
+  progressCounts(maxTurns: number, profile?: string) {
+    return {...this.corpus.progressCounts(), unjudged:this.runs.countUnjudged(maxTurns, profile)};
+  }
+
+  materialKeys(skipProcessedProfile?: string, limit?: number) {
+    return this.corpus.materialKeys(skipProcessedProfile, limit);
+  }
+  readSelected(ids: number[]) { return this.corpus.readSelected(ids); }
 
   listMaterials(): Array<{ id: number; video_id: string; content: string; sha256: string; source_path: string | null }> {
     return this.corpus.listAllMaterials();

@@ -1,3 +1,4 @@
+import { beginRequest } from "../shared/usage.js";
 import { randomUUID } from "node:crypto";
 import { Agent, type AgentTool } from "@earendil-works/pi-agent-core";
 import { createModels, createProvider, type Model } from "@earendil-works/pi-ai";
@@ -283,7 +284,9 @@ export function createPiClient(defaults: EngineConfig, clientOptions: CreatePiCl
       });
 
       try {
-        let initialPermitConsumed = false;
+        let round = 0;
+        let continuation = false;
+        let finish: ReturnType<typeof beginRequest>;
         let httpStatus: number | undefined;
         let toolRounds = 0;
 
@@ -327,11 +330,16 @@ export function createPiClient(defaults: EngineConfig, clientOptions: CreatePiCl
             timeoutMs,
             maxRetries: 0,
             fetch: async (req, init) => {
-              if (initialPermitConsumed) {
+              const queued = performance.now();
+              if (round) {
                 await pacer.acquire(minIntervalMs, combineSignals(timeout.signal, init?.signal ?? undefined));
-              } else {
-                initialPermitConsumed = true;
               }
+              finish?.(httpStatus);
+              const wait = round ? performance.now() - queued : queueWaitMs;
+              const kind = continuation ? "continuation" : round ? "tool" : "initial";
+              continuation = false;
+              httpStatus = undefined;
+              finish = beginRequest(request.roleId, endpoint.modelId, wait, ++round, kind);
               // Redirects could forward model inputs or credentials beyond the configured API root.
               const response = await globalThis.fetch(req, { ...init, redirect: "manual" });
               httpStatus = response.status;
@@ -347,7 +355,13 @@ export function createPiClient(defaults: EngineConfig, clientOptions: CreatePiCl
         });
 
         abortAgentRef = () => agent.abort();
-        const unsubscribe = agent.subscribe((event) => audit.handleEvent(event));
+        const unsubscribe = agent.subscribe((event) => {
+          if (event.type === "message_end" && event.message.role === "assistant") {
+            finish?.(httpStatus, event.message.usage);
+            finish = undefined;
+          }
+          return audit.handleEvent(event);
+        });
         timeout.signal.addEventListener("abort", abortAgentRef, { once: true });
 
         try {
@@ -419,6 +433,7 @@ export function createPiClient(defaults: EngineConfig, clientOptions: CreatePiCl
               }
               const hadVisibleText = accumulatedText.length > 0;
               continuations++;
+              continuation = true;
               log.info("pi.call.continue", {
                 continuation: continuations,
                 maxContinuations,
@@ -501,6 +516,7 @@ export function createPiClient(defaults: EngineConfig, clientOptions: CreatePiCl
             try {
               audit.finalizePending();
             } finally {
+              finish?.(httpStatus);
               unsubscribe();
             }
           }

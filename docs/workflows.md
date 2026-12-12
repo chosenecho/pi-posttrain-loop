@@ -1,8 +1,35 @@
 # Workflows
 
-All workflows follow the orthogonal pattern: `npm run <ingest|cpt|sft|cot|eval> -- <weimingzi|textbook> <action>` (plus `npm run status`).
+All workflows follow the orthogonal pattern: `npm run <ingest|cpt|sft|cot|dpo|eval> -- <weimingzi|textbook> <action>` (plus `npm run status`).
 
 All TypeScript pipelines operate over pure SQLite boundaries (pre-ingested materials/books/sources in their respective DBs).
+
+## Local verification and recovery
+
+Install with `npm ci` and `python -m pip install -r requirements-dev.txt`. Run `npm run check`, then `npm run test:properties` for longer randomized sequences. Set `PROPERTY_SEED` to the printed integer for replay. `npm run test:mutations` checks isolated faulty copies. All three use synthetic data or local mocks.
+
+Run `npm run bench:snapshot` once **before** a change. It refuses to overwrite an existing baseline. Use `npm run bench:snapshot -- --verify`, `npm run bench:size`, `npm run bench -- --full`, and `npm run bench:offline`. Only compare matching runtimes and input hashes. See the [offline results](pdr/production-efficiency-results.md) for assumptions.
+
+For a manifest produced by the shared publication writer, use `npm run verify:publication -- <manifest-path>` before consumption. It verifies local files against a trusted manifest. On failure stop consumption and restore the previous complete set in its original location. Back up a live WAL database through SQLite backup, close writers, verify integrity and foreign keys, and rehearse recovery on a separate copy. Retain any newer committed results for reconciliation.
+
+### Request accounting
+
+Set `PPL_METER=1` for an authorized run to append one private JSONL per command under `output/usage/`. Status stays read-only. Request numbers are local to that file. Logical call, attempt and round connect retries, tool turns and continuations. Numeric `ref` links SFT to run, material or turn, and call. For Eval it identifies plan, batch or evaluation run and target. DPO records the run and the ordered prompt or sample identifiers. Textbook uses the book position and chapter indices for this invocation. No key, URL, prompt, answer, reasoning, or tool output belongs in the ledger.
+
+To test this locally after snapshotting, run `npm run bench:experiments`. It writes a simulated SFT ledger and SIM price table. This PowerShell example uses actual wall time from that experiment.
+
+```powershell
+$run = Get-Content -Raw output/bench/experiments.json | ConvertFrom-Json
+npm run bench:usage -- output/bench/fixture.jsonl --accepted 10 --elapsed-ms $run.fixture.ms --pricing output/bench/rates.json
+```
+
+Pass one or more distinct logs from the same batch, the number of unique qualifying outputs and actual elapsed wall time. Specify rates per million tokens by model hash for input, output, cacheRead and cacheWrite, with currency and version. Omit pricing for a request and token report. Keep logs separate when rates differ by provider or period. Unknown usage or missing price makes total estimated cost null. Reject files with gaps or a write warning. An interrupted file can lose a suffix even when its lines parse, so reconcile with the task store and provider before drawing billing conclusions. Aggregate service time includes overlapping calls. Business rejection and parse failure need task outcomes.
+
+Use `npm run bench:selection` for the in-memory preselection comparison and `npm run bench -- --replay-only` for isolated CLI and SFT replay. Both stay offline.
+
+## DPO on weimingzi
+
+The DPO database is populated separately by `scripts/weimingzi/seed-dpo-db.ts`. Run `npm run dpo -- weimingzi status` to inspect it. The remaining actions are `sample`, `judge`, `review` and `export`. Sampling and judging can incur fees. Judging normally starts fresh. For a deliberate resume, add `--judge-run <id> --reuse-pairs` to the judge action with the original sampling scope. The screening snapshot must match the original model, scope, assets, threshold and samples. Legacy judge runs without that snapshot must start a new run for this mode. A changed pair policy may cause new calls. A model alias that changed remotely cannot be detected from its name. Use an immutable model ID and a new run when the backend changes. When overriding a DPO API root, explicitly provide credentials for that root. An environment fallback can only follow its own normalized API root. Review and export can pin the judge run with `--judge-run <id>`.
 
 ## 0. Global Read-Only Status
 ```bash

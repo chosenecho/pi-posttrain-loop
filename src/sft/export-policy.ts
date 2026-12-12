@@ -37,8 +37,22 @@ interface ExportCandidates {
   materialVideoKeys: ReadonlyMap<number, { videoKey: string }>;
 }
 
-function groupResults(rows: readonly ResultTurnRow[]): Map<number, ResultTurnRow[]> {
-  const grouped = new Map<number, ResultTurnRow[]>();
+export function selectVersions<T extends {runId:number}>(byQuestion: Map<number,T[]>, dedup: MergedExportOptions["dedup"]) {
+  const selected: T[] = [];
+  const conflicts: string[] = [];
+  let duplicateQuestionsResolved = 0;
+  for (const [id, versions] of [...byQuestion].sort(([a],[b])=>a-b)) {
+    versions.sort((a,b)=>a.runId-b.runId);
+    if (versions.length>1 && dedup==="error") conflicts.push(`q${id} (runs: ${versions.map(v=>v.runId).join(",")})`);
+    duplicateQuestionsResolved += versions.length-1;
+    selected.push(dedup==="latest" ? versions.at(-1)! : versions[0]!);
+  }
+  if (conflicts.length) throw new Error(`发现同题多版本冲突（--dedup error）：${conflicts.join("; ")}`);
+  return {selected, duplicateQuestionsResolved};
+}
+
+export function groupResults<T extends {result_id:number}>(rows: readonly T[]): Map<number, T[]> {
+  const grouped = new Map<number,T[]>();
   for (const row of rows) {
     const list = grouped.get(row.result_id);
     if (list) list.push(row);
@@ -153,18 +167,7 @@ export function createMergedExportPolicy(options: MergedExportOptions): {
         if (list) list.push(record);
         else byQuestion.set(record.questionId, [record]);
       }
-      const selected: MergedExportRecord[] = [];
-      let duplicateQuestionsResolved = 0;
-      const conflicts: string[] = [];
-      for (const [questionId, list] of [...byQuestion.entries()].sort((a, b) => a[0] - b[0])) {
-        list.sort((a, b) => a.runId - b.runId);
-        if (list.length > 1) {
-          if (dedup === "error") { conflicts.push(`q${questionId} (runs: ${list.map((r) => r.runId).join(",")})`); continue; }
-          duplicateQuestionsResolved += list.length - 1;
-          selected.push(dedup === "latest" ? list[list.length - 1]! : list[0]!);
-        } else selected.push(list[0]!);
-      }
-      if (conflicts.length > 0) throw new Error(`发现同题多版本冲突（--dedup error）：${conflicts.join("; ")}`);
+      const {selected, duplicateQuestionsResolved} = selectVersions(byQuestion, dedup);
       const rng = options.seed !== undefined ? createSeededRng(options.seed) : Math.random;
       const allMaterials = [...new Set(selected.map((record) => record.materialId))].sort((a, b) => a - b);
       const videoKey = (materialId: number) => materialVideoKeys.get(materialId)?.videoKey ?? String(materialId);

@@ -229,6 +229,7 @@ export async function runProbeCalibration(options: RunProbeCalibrationOptions): 
               }
               const role = stage === "bare" ? "bare_answer" : "eval_grader";
               return warmup.run(role, true, () => runWithRetry({
+                usageRef: [batch.id, probe.id, turn.turnNo],
                 maxAttempts: callMaxAttempts,
                 delayMs: callRetryDelayMs,
                 signal: workerSignal,

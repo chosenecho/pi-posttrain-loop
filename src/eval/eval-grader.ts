@@ -108,8 +108,9 @@ export async function gradeEvalRun(options: GradeEvalRunOptions): Promise<GradeE
   const signal = combineSignals(evalStore.signal, options.signal);
   throwIfAborted(signal);
 
+  const predictions = evalStore.listEvalPredictions(evalRunId);
   const sameModelNotice = graderModelId.trim().toLowerCase() === spec.modelId.trim().toLowerCase();
-  if (sameModelNotice && !options.allowSameModel && evalStore.listEvalPredictions(evalRunId).some((prediction) =>
+  if (sameModelNotice && !options.allowSameModel && predictions.some((prediction) =>
     prediction.error === null && prediction.outputText !== null && prediction.outputText.trim().length > 0)) {
     throw new Error(
       `批卷守卫拦截：批卷模型（${graderModelId}）与被测候选模型（${evalRun.model}）相同。` +
@@ -125,14 +126,12 @@ export async function gradeEvalRun(options: GradeEvalRunOptions): Promise<GradeE
     turnsByItemId.set(item.id, extractSuiteDialogueTurns(item));
   }
 
-  const predictions = evalStore.listEvalPredictions(evalRunId);
   if (predictions.length === 0) {
     throw new Error(`eval_run #${evalRunId} 尚无候选模型预测记录`);
   }
 
-  const validPredictions = predictions.filter((pred) => pred.error === null && pred.outputText !== null && pred.outputText.trim());
-  const skippedErroredPredictions = predictions.length - validPredictions.length;
-  const toGrade = [...validPredictions];
+  const toGrade = predictions.filter((pred) => pred.error === null && pred.outputText !== null && pred.outputText.trim());
+  const skippedErroredPredictions = predictions.length - toGrade.length;
   let skippedAlreadyGraded = 0;
 
   const selectedItemIds = new Set(spec.itemIds);
@@ -154,7 +153,7 @@ export async function gradeEvalRun(options: GradeEvalRunOptions): Promise<GradeE
     skills: options.skills ?? [],
   };
   const specHash = batchSpecHash(gradingSpec);
-  const targetIds = validPredictions.map((pred) => pred.id);
+  const targetIds = toGrade.map((pred) => pred.id);
   const inputHash = evalStore.getBatchInputHash("grading", evalRunId, targetIds);
   if (options.resumeGradeBatchId !== undefined && options.abandonGradeBatchId !== undefined) {
     throw new Error("batch_config_conflict: 续跑与放弃批次不能同时指定");
@@ -181,6 +180,8 @@ export async function gradeEvalRun(options: GradeEvalRunOptions): Promise<GradeE
     batch = evalStore.beginBatch({ kind: "grading", objectId: evalRunId, spec: gradingSpec, specHash, inputHash, targetIds });
   }
   const checkpoints = batch ? evalStore.listBatchResults(batch.id) : [];
+  const recoverable = new Map(checkpoints.filter(r => r.stage === "score" && r.raw !== null && !r.data.invalid)
+    .map(r => [r.targetId, r]));
   const existingScoredPredIds = new Set(checkpoints.filter((r) => r.stage === "score" &&
     typeof r.data.score === "number").map((r) => r.targetId));
   skippedAlreadyGraded = existingScoredPredIds.size;
@@ -223,7 +224,7 @@ export async function gradeEvalRun(options: GradeEvalRunOptions): Promise<GradeE
         ...(graderSkill ? { skill: graderSkill } : {}),
       };
 
-      let recovered = checkpoints.find((row) => row.targetId === pred.id && row.stage === "score" && row.raw !== null && !row.data.invalid);
+      let recovered = recoverable.get(pred.id);
       try {
         // Validate an interrupted raw checkpoint before spending a fresh call attempt.
         if (recovered) {
@@ -236,6 +237,7 @@ export async function gradeEvalRun(options: GradeEvalRunOptions): Promise<GradeE
           }
         }
         const graded = await runWithRetry({
+          usageRef: [evalRunId, pred.id],
           maxAttempts: callMaxAttempts,
           delayMs: callRetryDelayMs,
           signal: workerSignal,

@@ -141,7 +141,7 @@ export function formatCotJsonl(samples: CotTrainingSampleLine[]): string {
  * (zero `<think>` / `reasoning_content`) and only the final assistant turn carries the backfilled CoT.
  */
 export function buildCotExportDataset(
-  store: CotStore,
+  store: Pick<CotStore, "getCotRun" | "queryCandidateTurns" | "getPassedCotMap">,
   options: CotExportOptions = {},
 ): CotExportResult {
   const expandTurns = options.expandTurns ?? true;

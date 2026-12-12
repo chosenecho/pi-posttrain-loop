@@ -6,6 +6,7 @@ import test from "node:test";
 import type { PiClient } from "../src/engine/index.js";
 import {
   DpoStore,
+  getDpoStatus,
   evaluateDpoSampleRules,
   loadDpoJudgeAssets,
   runDpoExportWorkflow,
@@ -105,6 +106,9 @@ test("DPO end-to-end workflow: outcome-only judging preserves full <think> + ans
       store.close();
     }
 
+    const beforeStatus = readFileSync(dbPath);
+    assert.equal(getDpoStatus({dbPath}).summary?.totalPrompts,2);
+    assert.deepEqual(readFileSync(dbPath),beforeStatus);
     const callsByPrompt = new Map<string, number>();
     const fakeSampler: DpoSampler = async ({ messages }) => {
       const lastUser = messages[messages.length - 1]!.content;
@@ -212,6 +216,7 @@ test("DPO end-to-end workflow: outcome-only judging preserves full <think> + ans
     const judgeRes = await runDpoJudgeWorkflow({
       dbPath,
       sampleRunId: sampleRes.sampleRunId,
+      minScoreGap: 0,
       judgeClient: fakeJudgeClient,
       judgeModel: "mock-judge",
       assets,
@@ -219,6 +224,26 @@ test("DPO end-to-end workflow: outcome-only judging preserves full <think> + ans
     });
     assert.equal(judgeRes.acceptedPairs, 1);
     assert.equal(judgeRes.rejectedPairs, 1);
+
+    let replays = 0;
+    const resumeOptions = {
+      dbPath,judgeRunId:judgeRes.judgeRunId,judgeModel:"mock-judge",assets,concurrency:1,minScoreGap:0,
+      judgeClient: {execute: async (request: Parameters<PiClient["execute"]>[0]) => {
+        replays++;
+        return fakeJudgeClient.execute(request);
+      }},
+    };
+    for (const changed of [{judgeModel:"other"}, {minChosenScore:10}, {sampleRunId:9999}, {limit:1}]) {
+      await assert.rejects(runDpoJudgeWorkflow({...resumeOptions, ...changed, reusePairs:true}), /screening_mismatch/);
+    }
+    const resumed = await runDpoJudgeWorkflow({...resumeOptions,reusePairs:true});
+    assert.equal(replays,0);
+    assert.equal(resumed.acceptedPairs,1);
+    assert.equal(resumed.rejectedPairs,1);
+    await runDpoJudgeWorkflow({...resumeOptions,reusePairs:true,allowSlightWin:true});
+    assert.equal(replays,4,"changed policy must run both directions");
+    await runDpoJudgeWorkflow(resumeOptions);
+    assert.equal(replays,8,"default must preserve explicit re-judging");
 
     const reviewOut = join(workDir, "review.md");
     const reviewRes = await runDpoReviewWorkflow({

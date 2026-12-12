@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { rethrowIfAborted, throwIfAborted } from "./cancellation.js";
+import { retryMeter } from "./usage.js";
 import { PublicError } from "./public-error.js";
 
 export const DEFAULT_CALL_MAX_ATTEMPTS = 3;
@@ -65,6 +66,8 @@ export async function runWithRetry<T>(options: {
   jitter?: boolean;
   maxDelayMs?: number;
   random?: () => number;
+  /** Numeric database references only. Never include prompt or provider text. */
+  usageRef?: readonly number[];
   run: (attempt: number, signal?: AbortSignal) => Promise<T>;
   shouldRetry?: (error: unknown, attempt: number) => boolean;
   onRetry?: (attempt: number, maxAttempts: number, error: unknown, nextDelayMs: number) => void;
@@ -72,11 +75,14 @@ export async function runWithRetry<T>(options: {
   const maxAttempts = validateCallMaxAttempts(options.maxAttempts);
   const delayMs = validateCallRetryDelayMs(options.delayMs);
   let lastError: unknown;
+  const meter = retryMeter(options.usageRef);
+  let backoffMs = 0;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       throwIfAborted(options.signal);
-      const result = await options.run(attempt, options.signal);
+      const run = () => options.run(attempt, options.signal);
+      const result = await (meter ? meter(attempt, backoffMs, run) : run());
       throwIfAborted(options.signal);
       return result;
     } catch (error) {
@@ -96,6 +102,7 @@ export async function runWithRetry<T>(options: {
       });
       options.onRetry?.(attempt, maxAttempts, error, nextDelayMs);
       await sleep(nextDelayMs, options.signal);
+      backoffMs = nextDelayMs;
     }
   }
 

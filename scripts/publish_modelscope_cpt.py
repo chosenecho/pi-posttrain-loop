@@ -17,7 +17,6 @@ import json
 import os
 import shutil
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -53,28 +52,9 @@ RELEASE_FILES = (
 CHECKSUM_FILES = RELEASE_FILES[1:4]
 
 
-def format_size(num_bytes: int) -> str:
-    value = float(num_bytes)
-    for unit in ("B", "KB", "MB", "GB"):
-        if value < 1024 or unit == "GB":
-            return f"{value:.2f} {unit}" if unit != "B" else f"{int(value)} B"
-        value /= 1024.0
-    return f"{num_bytes} B"
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def percentile(sorted_values: list[int], p: float) -> int:
-    if not sorted_values:
-        return 0
-    idx = min(len(sorted_values) - 1, int((p / 100.0) * len(sorted_values)))
-    return sorted_values[idx]
+format_size = base.dataset_size
+sha256_file = base.sha256_file
+percentile = base.percentile
 
 
 def validate_cpt_jsonl(path: Path, label: str) -> dict[str, Any]:
@@ -556,34 +536,7 @@ def cmd_upload(args: argparse.Namespace) -> int:
         base.fail("upload", "missing_token")
 
     print(f"[2/2] Uploading to ModelScope dataset repo {repo_id} ...")
-    with tempfile.TemporaryDirectory(prefix="ms_cpt_upload_") as tmpdir:
-        snapshot = Path(tmpdir)
-        for rel in RELEASE_FILES:
-            dest = snapshot / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(release_dir / rel, dest)
-
-        if args.create:
-            try:
-                api.create_repo(
-                    repo_id=repo_id,
-                    repo_type="dataset",
-                    visibility=args.visibility,
-                    license=args.license,
-                    chinese_name=args.chinese_name,
-                    description=args.description,
-                )
-            except AlreadyExistsError:
-                pass
-
-        api.upload_folder(
-            repo_id=repo_id,
-            repo_type="dataset",
-            folder_path=str(snapshot),
-            commit_message=args.commit_message,
-            revision=args.revision,
-            ignore_patterns=[base.CACHE_NAME, base.CACHE_NAME + "/*", base.CACHE_NAME + "/**"],
-        )
+    base.upload_snapshot(api, AlreadyExistsError, args, release_dir, repo_id, RELEASE_FILES)
     print("Upload complete.")
     return 0
 

@@ -5,7 +5,7 @@ Node >= 22.19 (built-in `node:sqlite`, TypeScript ESM via `tsx`) + Python 3 (`sc
 ## Orthogonal CLI Design: `<pipeline> <corpus> <action>`
 All default paths live in `src/shared/paths.ts`; daily runs never need `--db` / `--eval-db`.
 
-5 independent pipelines × 2 parallel corpora (`weimingzi` | `textbook`) + read-only `npm run status`:
+6 independent pipelines × 2 parallel corpora (`weimingzi` | `textbook`) + read-only `npm run status`:
 
 | Pipeline | `weimingzi` (video transcript corpus) | `textbook` (compiled textbook corpus) |
 | :--- | :--- | :--- |
@@ -13,6 +13,7 @@ All default paths live in `src/shared/paths.ts`; daily runs never need `--db` / 
 | **`npm run cpt --`** | `status`, `tier`, `rewrite`, `synthesize`, `review`, `export` | *(reserved, not yet implemented)* |
 | **`npm run sft --`** | `status`, `questions`, `dialogue`, `export` | `status`, `questions`, `dialogue`, `export` |
 | **`npm run cot --`** | `pilot`, `full`, `review`, `export`, `status` | *(reserved, not yet implemented)* |
+| **`npm run dpo --`** | `status`, `sample`, `judge`, `review`, `export` | *(reserved, not yet implemented)* |
 | **`npm run eval --`** | `build`, `calibrate`, `freeze`, `evaluate`, `report`, `compare`, `inspect`, `suites` | *(reserved, not yet implemented)* |
 
 Common daily commands:
@@ -29,6 +30,7 @@ Common daily commands:
 - `data/weimingzi-corpus.sqlite` — `weimingzi` standalone, pipeline-neutral corpus DB (verbatim transcripts + provenance metadata + cluster/dedup annotations; does not belong to `sft`/`eval`/`cot`).
 - `data/weimingzi-sft-cot.sqlite` — `weimingzi` SFT + CoT working DB (`sft` 7 profiles + `cot` blind traces; consumes pre-ingested `materials`).
 - `data/weimingzi-cpt.sqlite` — `weimingzi` CPT working DB (consumes pre-ingested `materials` with `video_key` & `cluster_id` metadata).
+- `data/weimingzi-dpo.sqlite` — independent DPO prompt, sample, screen and pair store. Judges see answer text only. Keep independent sample ordinals and both judging directions.
 - `data/weimingzi-eval.sqlite` — `weimingzi` isolated evaluation DB (consumes pre-ingested `source_materials` + immutable suites + blind candidate scores).
 - `data/textbook/textbook-corpus.sqlite` — read-only textbook summary snapshot with OCR source coordinates.
 - `data/textbook.sqlite` — textbook SFT working DB for seeded chapters, questions, and reviews.
@@ -46,6 +48,9 @@ Common daily commands:
 5. **Windows SQLite safety**: Always close `DatabaseSync` / store handles in `finally` blocks so temp directories clean up cleanly on Windows.
 
 ## Verification
+
+Install test dependencies with `npm ci` and `python -m pip install -r requirements-dev.txt`. For each bug fix, add a minimal counterexample and link its executable property in [the regression ledger](docs/bug-properties.md). Run `npm run test:properties` for extended offline coverage. Use synthetic fixtures for benchmarking. Keep credentials, private corpora and usage logs out of version control.
+
 ```bash
 npm run check
 ```

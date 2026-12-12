@@ -239,18 +239,21 @@ export class DpoStore {
   private readonly db: DatabaseSync;
   private closed = false;
 
-  constructor(readonly dbPath: string) {
-    if (dbPath !== ":memory:") {
+  constructor(readonly dbPath: string, {readOnly = false} = {}) {
+    if (!readOnly && dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
-    this.db = new DatabaseSync(dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA foreign_keys = ON;");
-    this.db.exec("PRAGMA busy_timeout = 5000;");
-    this.db.exec(DPO_SCHEMA_SQL);
-    this.db
-      .prepare("INSERT OR IGNORE INTO dpo_meta (key, value) VALUES ('schema_version', ?)")
-      .run(DPO_SCHEMA_VERSION);
+    this.db = new DatabaseSync(dbPath, {readOnly});
+    try {
+      this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+      if (readOnly) return;
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec(DPO_SCHEMA_SQL);
+      this.db.prepare("INSERT OR IGNORE INTO dpo_meta (key, value) VALUES ('schema_version', ?)").run(DPO_SCHEMA_VERSION);
+    } catch (error) {
+      this.close();
+      throw error;
+    }
   }
 
   close(): void {
@@ -554,6 +557,14 @@ export class DpoStore {
     return rows.map(mapScreeningRow);
   }
 
+  completedPairs(judgeRunId: number) {
+    const rows = this.db.prepare(`
+      SELECT prompt_id, decision, json_extract(raw_json, '$.inputHash') AS hash
+      FROM dpo_pairs WHERE judge_run_id=? AND forward_winner IS NOT NULL AND reverse_winner IS NOT NULL
+    `).all(judgeRunId);
+    return new Map(rows.map(row => [Number(row.prompt_id), {hash:row.hash, decision:row.decision}]));
+  }
+
   upsertPair(input: {
     judgeRunId: number;
     promptId: number;
@@ -623,29 +634,26 @@ export class DpoStore {
       .all(...params) as Array<Record<string, unknown>>;
 
     const pairs = pairRows.map(mapPairRow);
-    const screeningsBySample = new Map<number, DpoScreeningRecord>();
-    for (const sc of this.listScreeningsForRun(judgeRunId)) {
-      screeningsBySample.set(sc.sampleId, sc);
-    }
-
-    const bundles: DpoAcceptedPairBundle[] = [];
-    for (const pair of pairs) {
-      const prompt = this.getPromptById(pair.promptId);
-      const chosenRow = this.db.prepare("SELECT * FROM dpo_samples WHERE id = ?").get(pair.chosenSampleId!) as Record<string, unknown> | undefined;
-      const rejectedRow = this.db.prepare("SELECT * FROM dpo_samples WHERE id = ?").get(pair.rejectedSampleId!) as Record<string, unknown> | undefined;
-      if (!prompt || !chosenRow || !rejectedRow) continue;
-      const chosen = mapSampleRow(chosenRow);
-      const rejected = mapSampleRow(rejectedRow);
-      bundles.push({
-        pair,
-        prompt,
-        chosen,
-        rejected,
-        chosenScreen: screeningsBySample.get(chosen.id),
-        rejectedScreen: screeningsBySample.get(rejected.id),
-      });
-    }
-    return bundles;
+    const ids = pairs.flatMap(pair => [pair.chosenSampleId!, pair.rejectedSampleId!]);
+    const byId = (table: "dpo_prompts" | "dpo_samples", keys:number[]) => {
+      const rows = this.db.prepare(`SELECT * FROM ${table} WHERE id IN (SELECT value FROM json_each(?))`)
+        .all(JSON.stringify(keys));
+      return new Map(rows.map(row => [Number(row.id), row]));
+    };
+    const prompts = byId("dpo_prompts", pairs.map(p=>p.promptId));
+    const samples = byId("dpo_samples", ids);
+    const screenings = this.db.prepare(`
+      SELECT * FROM dpo_screenings WHERE judge_run_id=? AND sample_id IN (SELECT value FROM json_each(?))
+    `).all(judgeRunId, JSON.stringify(ids));
+    const screens = new Map(screenings.map(row => [Number(row.sample_id),mapScreeningRow(row)]));
+    return pairs.flatMap(pair => {
+      const prompt = prompts.get(pair.promptId);
+      const a = samples.get(pair.chosenSampleId!);
+      const b = samples.get(pair.rejectedSampleId!);
+      if (!prompt || !a || !b) return [];
+      return [{pair,prompt:mapPromptRow(prompt),chosen:mapSampleRow(a),rejected:mapSampleRow(b),
+        chosenScreen:screens.get(pair.chosenSampleId!),rejectedScreen:screens.get(pair.rejectedSampleId!)}];
+    });
   }
 
   getStatusSummary(): DpoStatusSummary {
