@@ -51,6 +51,7 @@ export const cotWriterRole = defineRole<CotWriterContext, string>({
   toPayload: (ctx) => {
     const serializedToolSteps = serializeToolSteps(ctx.toolSteps);
     return {
+      ...(ctx.skill ? { skill: ctx.skill } : {}),
       ...(ctx.history.length > 0 ? { history: ctx.history } : {}),
       question: ctx.question,
       ...(serializedToolSteps ? { toolSteps: serializedToolSteps } : {}),
@@ -58,7 +59,6 @@ export const cotWriterRole = defineRole<CotWriterContext, string>({
       ...(ctx.previousReasoning !== undefined && ctx.feedback !== undefined
         ? { previousReasoning: ctx.previousReasoning, feedback: ctx.feedback }
         : {}),
-      ...(ctx.skill ? { skill: ctx.skill } : {}),
     };
   },
   parse: (raw) => raw.trim(),
@@ -70,6 +70,7 @@ export const cotJudgeRole = defineRole<CotJudgeContext, Review>({
   toPayload: (ctx) => {
     const serializedToolSteps = serializeToolSteps(ctx.toolSteps);
     return {
+      ...(ctx.skill ? { skill: ctx.skill } : {}),
       ...(ctx.history.length > 0 ? { history: ctx.history } : {}),
       question: ctx.question,
       ...(serializedToolSteps ? { toolSteps: serializedToolSteps } : {}),
@@ -83,7 +84,6 @@ export const cotJudgeRole = defineRole<CotJudgeContext, Review>({
           ? { maxVerbatimSnippet: ctx.metrics.maxVerbatimSnippet }
           : {}),
       },
-      ...(ctx.skill ? { skill: ctx.skill } : {}),
     };
   },
   parse: (raw) => parseReview(raw),

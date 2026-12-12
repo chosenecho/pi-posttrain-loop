@@ -307,8 +307,8 @@ test("E2E [Sft -> CoT]: real CLI + HTTP SSE verifies per-role thinking levels, r
       assert.equal(req.userRaw.includes(SECRET_MARKER), false, "cot.writer must never receive source transcript");
       assert.equal("material" in (req.userJson ?? {}), false, "cot.writer input must omit material");
       if (cotWriterCalls === 1) {
-        // Trigger host rule short-circuit (banned reference leak phrase)
-        sendSseText(res, req.model, "根据参考答案，直接照着写就行了。");
+        // Trigger host rule short-circuit (nested <think> tag)
+        sendSseText(res, req.model, "<think>先抓核心矛盾，再展开分析。</think>");
       } else if (cotWriterCalls === 2) {
         // Passes host rule check, will get revised by cot.judge
         sendSseText(

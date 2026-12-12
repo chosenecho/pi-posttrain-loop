@@ -7,7 +7,7 @@ import {
   type PiModelOptions,
 } from "../engine/index.js";
 import { combineSignals, isOperationAborted, rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
-import { createWarmupGate, runConcurrentPool } from "../shared/concurrency.js";
+import { createWarmupGate, interleaveByKey, runConcurrentPool } from "../shared/concurrency.js";
 import { bindRolePrompt, type CompiledRole } from "../shared/prompt-loader.js";
 import { publicErrorMessage, toPublicError } from "../shared/public-error.js";
 import {
@@ -265,9 +265,13 @@ export async function runDialogueBatch(options: RunDialogueBatchOptions): Promis
     }
   }
 
+  const scheduledQuestions = concurrency > 1
+    ? interleaveByKey(questions, (q) => q.materialId, { weightOf: (q) => q.materialContent.length })
+    : questions;
+
   try {
     await runConcurrentPool(
-      questions,
+      scheduledQuestions,
       concurrency,
       async (item, _index, workerSignal) => {
         throwIfAborted(workerSignal);

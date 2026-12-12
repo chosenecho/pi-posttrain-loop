@@ -6,18 +6,16 @@ export type SftProfile =
   | "long"
   | "xlong"
   | "trap"
-  | "search"
   | "todo"
   | "clarify";
 
-/** The 8 Skill-driven length/type/tool profiles run per video so train distribution emerges naturally. */
+/** The 7 Skill-driven length/type/tool profiles run per video so train distribution emerges naturally. */
 export const TRAIN_SUITE_PROFILES = [
   "short",
   "medium",
   "long",
   "xlong",
   "trap",
-  "search",
   "todo",
   "clarify",
 ] as const;

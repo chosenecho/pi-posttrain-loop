@@ -4,11 +4,13 @@ export interface TextbookChapter {
   summary: string;
   startLine: number;
   endLine: number;
+  fullText?: string;
 }
 
 export interface TextbookBook {
   bookId: string;
   title: string;
+  sourceSha256?: string;
   chapters: TextbookChapter[];
 }
 

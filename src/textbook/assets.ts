@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { DEFAULT_TEXTBOOK_PROMPTS_DIR } from "../shared/paths.js";
+import { DEFAULT_TEXTBOOK_PROMPTS_DIR, DEFAULT_TEXTBOOK_SKILLS_DIR } from "../shared/paths.js";
 import { bindRolePrompt, type AssembledRole } from "../shared/prompt-loader.js";
 import { nonEmpty } from "../shared/schema.js";
+import { readSkillFile } from "../shared/skill-loader.js";
 import { normalizeText } from "../shared/utils.js";
 import {
   textbookFollowupRole,
@@ -50,4 +51,19 @@ export async function loadTextbookRoles(promptsDir = DEFAULT_TEXTBOOK_PROMPTS_DI
     judge: bindRolePrompt(textbookJudgeRole, judgePrompt),
     followup: bindRolePrompt(textbookFollowupRole, followupPrompt),
   };
+}
+
+export async function loadTextbookSkill(slot: "question-design" | "answer-style" | "quality-judge"): Promise<string> {
+  const path = join(DEFAULT_TEXTBOOK_SKILLS_DIR, slot, "SKILL.md");
+  const skill = await readSkillFile(path, path);
+  if (skill.status !== "ready") throw new Error(`教材 SFT skill 尚未就绪：${path}`);
+  return skill.body;
+}
+
+export async function loadTextbookDialogueSkills(): Promise<{ solve: string; judge: string }> {
+  const [solve, judge] = await Promise.all([
+    loadTextbookSkill("answer-style"),
+    loadTextbookSkill("quality-judge"),
+  ]);
+  return { solve, judge };
 }

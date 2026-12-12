@@ -8,6 +8,7 @@ import { runTextbookDialogue } from "../src/textbook/dialogue.js";
 import { evaluateExpression, executeLedger, LedgerValidationError } from "../src/textbook/ledger.js";
 import { hasUnsafeTextbookContent, type TextbookBook } from "../src/textbook/safety.js";
 import { TextbookStore } from "../src/textbook/store.js";
+import { runTextbookDialogueWorkflow, runTextbookQuestionsWorkflow } from "../src/textbook/staged-workflows.js";
 import { exportTextbookWorkflow, getTextbookStatus, runTextbookWorkflow } from "../src/textbook/workflows.js";
 
 const sampleBook: TextbookBook = {
@@ -46,6 +47,11 @@ test("TEXTBOOK ledger evaluates expressions, dependencies, SI unit conversion, r
   assert.equal(first[1].displayValue, 2);
   assert.equal(first[1].text, "2.000 kPa");
   assert.equal(first[1].reused, false);
+
+  const [inductance] = executeLedger({ entries: [
+    { id: "inductance", expression: "0.01", unit: "Ω*s", displayUnit: "mH", decimals: 1 },
+  ] });
+  assert.equal(inductance.text, "10.0 mH");
 
   const second = executeLedger(
     {
@@ -194,6 +200,86 @@ test("TEXTBOOK pure DB workflows enforce unsafe topic filter, run over pre-inges
     assert.equal(exp.exported, 1);
     const lines = (await readFile(outPath, "utf8")).trim().split("\n");
     assert.equal(lines.length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("TEXTBOOK staged workflows isolate OCR, persist independent reads, and export only reviewed answers", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-textbook-staged-"));
+  const dbPath = join(dir, "textbook.sqlite");
+  const outPath = join(dir, "train.jsonl");
+  const ocr = "现场检查先确认压力表零点与取压口状态。";
+  const question = "某工厂发现管道收缩段的静压测量结果与预期相反。流量保持稳定，压力表刚更换，现场观察到取压管出现积液。在维持运行的约束下，应优先核对哪些测量条件，并如何区分堵塞、取压误差与真实的流态变化？";
+  const answer = "先核对压力表零点，再检查取压口是否堵塞。确认测量可信后，对比同一流量下的上下游静压。";
+  try {
+    const seedStore = new TextbookStore(dbPath);
+    try {
+      seedStore.upsertBook({ ...sampleBook, chapters: [{ ...sampleBook.chapters[0], fullText: ocr }] });
+    } finally {
+      seedStore.close();
+    }
+
+    let readerCalls = 0;
+    let judgeCalls = 0;
+    const client: PiClient = {
+      async execute(req) {
+        assert.doesNotMatch(JSON.stringify(req.input), /现场检查先确认压力表零点/);
+        let payload;
+        if (req.roleId === "textbook.question") {
+          assert.equal(req.tools, undefined);
+          assert.ok(typeof req.input.skill === "string");
+          assert.match(req.input.skill, /^# 教材出题要求/);
+          assert.doesNotMatch(req.systemPrompt ?? "", /## 四类提问切口/);
+          payload = { action: "question", question, quantitative: false,
+            anchors: [{ chapterIndex: 1, quote: "截面积收缩使流速升高、静压下降" }] };
+        } else {
+          assert.ok(Array.isArray(req.tools));
+          const reader = req.tools[0];
+          assert.equal(reader.name, "read_chapter_ocr");
+          const match = await reader.execute("match", { chapterIndex: 1, query: "压力表" });
+          assert.deepEqual(match.details, { chapterIndex: 1, matches: [{ offset: 7, line: 1 }] });
+          await assert.rejects(reader.execute("out-of-scope", { chapterIndex: 2, start: 0, end: 1 }), /选定章节/);
+          const result = await reader.execute("slice", { chapterIndex: 1, start: 0, end: ocr.length });
+          assert.deepEqual(result.content, [{ type: "text", text: ocr }]);
+          readerCalls++;
+          assert.ok(typeof req.input.skill === "string");
+          assert.doesNotMatch(req.systemPrompt ?? "", /## (原文核对|验收维度)/);
+          if (req.roleId === "textbook.question.solve") {
+            assert.match(req.input.skill, /^# 教材作答要求/);
+            payload = { answer: req.input.revision ? answer : "先确认静压达到 123 Pa。" };
+          } else {
+            assert.equal(req.roleId, "textbook.question.judge");
+            assert.match(req.input.skill, /^# 教材质检验收标准/);
+            assert.equal(req.input.answer, answer);
+            assert.equal(req.input.ocrReads, undefined);
+            const passed = ++judgeCalls === 4;
+            payload = { decision: passed ? "pass" : "revise", issues: [],
+              feedback: passed ? "可复核" : "请补充现场核对步骤", quantitative: false,
+              groundedChapters: [1], repair: "prose", resultIds: [] };
+          }
+        }
+        return { text: JSON.stringify(payload), toolSteps: [], toolAttempts: [], durationMs: 0 };
+      },
+    };
+    const options = { dbPath, profile: "medium" as const, client };
+    assert.equal((await runTextbookQuestionsWorkflow({ ...options, limit: 1 })).saved, 1);
+    assert.equal((await runTextbookQuestionsWorkflow({ ...options, limit: 1 })).attempted, 0);
+    assert.equal(exportTextbookWorkflow({ dbPath, outPath }).exported, 0);
+    assert.equal((await runTextbookDialogueWorkflow({ ...options, onlyUnjudged: true })).passed, 1);
+    assert.equal((await runTextbookDialogueWorkflow({ ...options, onlyUnjudged: true })).attempted, 0);
+    assert.equal(judgeCalls, 4);
+    assert.equal(readerCalls, 9);
+    assert.deepEqual(getTextbookStatus({ dbPath }).profiles[1],
+      { profile: "medium", total: 1, unjudged: 0, passed: 1, dropped: 0 });
+    assert.equal(exportTextbookWorkflow({ dbPath, outPath }).exported, 1);
+    assert.deepEqual(JSON.parse(await readFile(outPath, "utf8")),
+      { messages: [{ role: "user", content: question }, { role: "assistant", content: answer }] });
+
+    assert.equal((await runTextbookDialogueWorkflow(options)).dropped, 1);
+    assert.equal(judgeCalls, 8);
+    assert.equal(readerCalls, 18);
+    assert.equal(exportTextbookWorkflow({ dbPath, outPath }).exported, 0);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

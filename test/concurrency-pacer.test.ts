@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  DEFAULT_REQUEST_MIN_INTERVAL_MS,
   createRequestPacer,
   createWarmupGate,
+  interleaveByKey,
   parseRetryAfterMs,
   runConcurrentPool,
 } from "../src/shared/concurrency.js";
@@ -160,4 +162,29 @@ test("runWithRetry reports actual backed-off delay to onRetry", async () => {
 
   assert.equal(value, "ok");
   assert.deepEqual(delays, [20, 80]);
+});
+
+test("DEFAULT_REQUEST_MIN_INTERVAL_MS defaults to 10ms and interleaveByKey spreads WarmupGate keys with LPT group priority", () => {
+  assert.equal(DEFAULT_REQUEST_MIN_INTERVAL_MS, 10);
+
+  const items = [
+    { id: "m1-q1", mat: 1, len: 100 },
+    { id: "m1-q2", mat: 1, len: 100 },
+    { id: "m2-q1", mat: 2, len: 500 },
+    { id: "m2-q2", mat: 2, len: 500 },
+    { id: "m2-q3", mat: 2, len: 500 },
+    { id: "m3-q1", mat: 3, len: 300 },
+  ];
+
+  // Pure round-robin preserves first-seen group order
+  assert.deepEqual(
+    interleaveByKey(items, (x) => x.mat).map((x) => x.id),
+    ["m1-q1", "m2-q1", "m3-q1", "m1-q2", "m2-q2", "m2-q3"],
+  );
+
+  // LPT-weighted round-robin launches heaviest materials first while keeping per-group relative order
+  assert.deepEqual(
+    interleaveByKey(items, (x) => x.mat, { weightOf: (x) => x.len }).map((x) => x.id),
+    ["m2-q1", "m3-q1", "m1-q1", "m2-q2", "m1-q2", "m2-q3"],
+  );
 });

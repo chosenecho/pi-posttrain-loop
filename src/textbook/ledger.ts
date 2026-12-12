@@ -113,6 +113,12 @@ const units = new Map<string, Unit>([
   ["C", { scale: 1, dimensions: dimensions(0, 0, 1, 1) }],
   ["V", { scale: 1, dimensions: dimensions(2, 1, -3, -1) }],
   ["ohm", { scale: 1, dimensions: dimensions(2, 1, -3, -2) }],
+  ["Ω", { scale: 1, dimensions: dimensions(2, 1, -3, -2) }],
+  ["F", { scale: 1, dimensions: dimensions(-2, -1, 4, 2) }],
+  ["S", { scale: 1, dimensions: dimensions(-2, -1, 3, 2) }],
+  ["Wb", { scale: 1, dimensions: dimensions(2, 1, -2, -1) }],
+  ["T", { scale: 1, dimensions: dimensions(0, 1, -2, -1) }],
+  ["H", { scale: 1, dimensions: dimensions(2, 1, -2, -2) }],
 ]);
 const prefixes = new Map<string, number>([["da", 1e1], ["Y", 1e24], ["Z", 1e21], ["E", 1e18], ["P", 1e15], ["T", 1e12], ["G", 1e9], ["M", 1e6], ["k", 1e3], ["h", 1e2], ["d", 1e-1], ["c", 1e-2], ["m", 1e-3], ["u", 1e-6], ["µ", 1e-6], ["μ", 1e-6], ["n", 1e-9], ["p", 1e-12], ["f", 1e-15], ["a", 1e-18], ["z", 1e-21], ["y", 1e-24]]);
 function fail(resultId: string, code: string, expected: unknown, actual: unknown): never {
@@ -132,7 +138,7 @@ function atom(symbol: string, id: string): Unit {
 function parseUnit(source: string, id: string): Unit {
   if (/\s/u.test(source)) return fail(id, "invalid_unit", "unit without internal whitespace; use explicit * for products", source);
   const text = source.replace(/·/g, "*").replace(/²/g, "^2").replace(/³/g, "^3");
-  const pattern = /(1|%|°|[A-Za-zµμ]+)(?:\^(-?\d+))?/y;
+  const pattern = /(1|%|°|[A-Za-zµμΩ]+)(?:\^(-?\d+))?/y;
   let index = 0;
   let direction = 1;
   let scale = 1;

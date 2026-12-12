@@ -2,9 +2,13 @@ import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { getCotStatus } from "../cot/workflows.js";
+import { CptStore, type CptStatusSummary } from "../cpt/index.js";
+import { getDpoStatus } from "../dpo/workflows.js";
 import { listEvalSuitesWorkflow } from "../eval/workflows.js";
 import { getWeimingziCorpusStatusWorkflow } from "../ingest/workflows.js";
 import {
+  DEFAULT_CPT_DB,
+  DEFAULT_DPO_DB,
   DEFAULT_EVAL_DB,
   DEFAULT_MAIN_DB,
   DEFAULT_TEXTBOOK_DB,
@@ -41,6 +45,26 @@ export interface UnifiedStatusReport {
     unjudgedQuestions?: number;
     cot?: { totalTurns: number; passedTurns: number; missingTurns: number };
   };
+  cptDb: {
+    path: string;
+    exists: boolean;
+    sizeBytes: number;
+    schemaVersion?: string | null;
+    totalMaterials?: number;
+    totalVideos?: number;
+    totalClusters?: number;
+    totalChars?: number;
+    summary?: CptStatusSummary;
+  };
+  dpoDb: {
+    path: string;
+    exists: boolean;
+    sizeBytes: number;
+    totalPrompts?: number;
+    totalVideos?: number;
+    sampleRuns?: number;
+    acceptedPairs?: number;
+  };
   evalDb: {
     path: string;
     exists: boolean;
@@ -73,17 +97,23 @@ function formatBytes(bytes: number): string {
 export async function getUnifiedStatus(options: {
   corpusDbPath?: string;
   dbPath?: string;
+  cptDbPath?: string;
+  dpoDbPath?: string;
   evalDbPath?: string;
   textbookDbPath?: string;
 } = {}): Promise<UnifiedStatusReport> {
   const corpusDbPath = resolve(options.corpusDbPath ?? DEFAULT_WEIMINGZI_CORPUS_DB);
   const mainDbPath = resolve(options.dbPath ?? DEFAULT_MAIN_DB);
+  const cptDbPath = resolve(options.cptDbPath ?? DEFAULT_CPT_DB);
+  const dpoDbPath = resolve(options.dpoDbPath ?? DEFAULT_DPO_DB);
   const evalDbPath = resolve(options.evalDbPath ?? DEFAULT_EVAL_DB);
   const textbookDbPath = resolve(options.textbookDbPath ?? DEFAULT_TEXTBOOK_DB);
 
   const report: UnifiedStatusReport = {
     corpusDb: fileInfo(corpusDbPath),
     mainDb: fileInfo(mainDbPath),
+    cptDb: fileInfo(cptDbPath),
+    dpoDb: fileInfo(dpoDbPath),
     evalDb: fileInfo(evalDbPath),
     textbookDb: fileInfo(textbookDbPath),
   };
@@ -121,6 +151,37 @@ export async function getUnifiedStatus(options: {
     };
   }
 
+  if (report.cptDb.exists) {
+    const cptStore = new CptStore(cptDbPath, { readOnly: true });
+    try {
+      const summary = cptStore.getSummary();
+      report.cptDb.schemaVersion = summary.schemaVersion;
+      report.cptDb.totalMaterials = summary.totalMaterials;
+      report.cptDb.totalVideos = summary.totalVideos;
+      report.cptDb.totalClusters = summary.totalClusters;
+      report.cptDb.totalChars = summary.totalChars;
+      report.cptDb.summary = summary;
+    } catch {
+      // Ignore if CPT schema is absent or being initialized.
+    } finally {
+      cptStore.close();
+    }
+  }
+
+  if (report.dpoDb.exists) {
+    try {
+      const dpo = getDpoStatus({ dbPath: dpoDbPath });
+      if (dpo.summary) {
+        report.dpoDb.totalPrompts = dpo.summary.totalPrompts;
+        report.dpoDb.totalVideos = dpo.summary.totalVideos;
+        report.dpoDb.sampleRuns = dpo.summary.sampleRuns.length;
+        report.dpoDb.acceptedPairs = dpo.summary.judgeRuns[0]?.acceptedPairs ?? 0;
+      }
+    } catch {
+      // Ignore if DPO schema is absent or being initialized.
+    }
+  }
+
   if (report.evalDb.exists) {
     const suites = listEvalSuitesWorkflow({ evalDbPath });
     report.evalDb.sources = suites.sourceMaterials;
@@ -132,8 +193,8 @@ export async function getUnifiedStatus(options: {
     try {
       const textbook = getTextbookStatus({ dbPath: textbookDbPath });
       report.textbookDb.books = textbook.activeBooks;
-      report.textbookDb.passedTasks = textbook.completedTasks;
-      report.textbookDb.totalTasks = textbook.totalTasks;
+      report.textbookDb.passedTasks = textbook.profiles.reduce((total, profile) => total + profile.passed, textbook.completedTasks);
+      report.textbookDb.totalTasks = textbook.profiles.reduce((total, profile) => total + profile.total, textbook.totalTasks);
     } catch {
       // Ignore if textbook schema is absent or being initialized.
     }
@@ -156,8 +217,9 @@ export function formatUnifiedStatus(report: UnifiedStatusReport): string {
     if (report.corpusDb.cleaning) {
       const c = report.corpusDb.cleaning;
       const kinds = c.byDocKind;
+      const uncleanedNote = c.uncleanedDocs > 0 ? ` | 待清洗 ${c.uncleanedDocs}` : "";
       lines.push(
-        `  - 清洗标注：可用 ${c.usableDocs} | 排除 ${c.excludedDocs}（lecture:${kinds.lecture ?? 0}, notice:${kinds.notice ?? 0}, music:${kinds.music ?? 0}, invalid:${kinds.invalid ?? 0}）`,
+        `  - 清洗标注：可用 ${c.usableDocs} | 排除 ${c.excludedDocs}${uncleanedNote}（lecture:${kinds.lecture ?? 0}, notice:${kinds.notice ?? 0}, music:${kinds.music ?? 0}, invalid:${kinds.invalid ?? 0}）`,
       );
     } else {
       lines.push("  - 清洗标注：尚未执行（可运行 npm run ingest -- weimingzi clean）");
@@ -184,18 +246,48 @@ export function formatUnifiedStatus(report: UnifiedStatusReport): string {
 
   lines.push("");
   lines.push(
-    `[3] weimingzi 评测库 weimingzi-eval.sqlite：${report.evalDb.exists ? `就绪 (${formatBytes(report.evalDb.sizeBytes)})` : "尚未初始化"}`,
+    `[3] weimingzi CPT 库 weimingzi-cpt.sqlite：${report.cptDb.exists ? `就绪 (${formatBytes(report.cptDb.sizeBytes)})` : "尚未初始化"}`,
   );
-  if (report.evalDb.exists) {
-    const suiteText = report.evalDb.suites && report.evalDb.suites.length > 0 ? report.evalDb.suites.join(", ") : "无";
+  if (report.cptDb.exists && report.cptDb.totalMaterials !== undefined) {
+    const verNote = report.cptDb.schemaVersion ? ` | schema v${report.cptDb.schemaVersion}` : "";
     lines.push(
-      `  - test 语料源：${report.evalDb.sources ?? 0} | 冻结套卷：${suiteText} | 评测记录：${report.evalDb.recentEvalRuns ?? 0}`,
+      `  - 已入库材料数：${report.cptDb.totalMaterials}（独立视频 ${report.cptDb.totalVideos ?? 0}，独立簇 ${report.cptDb.totalClusters ?? 0}）| 总字符数：${(report.cptDb.totalChars ?? 0).toLocaleString("en-US")}${verNote}`,
+    );
+    if (report.cptDb.summary) {
+      const s = report.cptDb.summary;
+      lines.push(
+        `  - 分层标注：已分层 ${s.tieredMaterials}（A:${s.byTier.A} / B:${s.byTier.B} / drop:${s.byTier.drop}）| 待分层 ${s.untieredMaterials}`,
+      );
+      lines.push(
+        `  - 改写与综述：v0 ${s.rewritesByView.v0_source.passed}/${s.rewritesByView.v0_source.total} | v1 ${s.rewritesByView.v1_essay.passed}/${s.rewritesByView.v1_essay.total} | v2 ${s.rewritesByView.v2_notes.passed}/${s.rewritesByView.v2_notes.total} | 综述 ${s.syntheses.passed}/${s.syntheses.total} | 导出记录 ${s.exportRuns}`,
+      );
+    }
+  }
+
+  lines.push("");
+  lines.push(
+    `[4] weimingzi DPO 库 weimingzi-dpo.sqlite：${report.dpoDb.exists ? `就绪 (${formatBytes(report.dpoDb.sizeBytes)})` : "尚未初始化"}`,
+  );
+  if (report.dpoDb.exists && report.dpoDb.totalPrompts !== undefined) {
+    lines.push(
+      `  - 已入库题目：${report.dpoDb.totalPrompts}（独立视频 ${report.dpoDb.totalVideos ?? 0}）| 采样运行：${report.dpoDb.sampleRuns ?? 0} | 最新通过偏好对：${report.dpoDb.acceptedPairs ?? 0}`,
     );
   }
 
   lines.push("");
   lines.push(
-    `[4] textbook 教材库 textbook.sqlite：${report.textbookDb.exists ? `就绪 (${formatBytes(report.textbookDb.sizeBytes)})` : "未启用"}`,
+    `[5] weimingzi 评测库 weimingzi-eval.sqlite：${report.evalDb.exists ? `就绪 (${formatBytes(report.evalDb.sizeBytes)})` : "尚未初始化"}`,
+  );
+  if (report.evalDb.exists) {
+    const suiteText = report.evalDb.suites && report.evalDb.suites.length > 0 ? report.evalDb.suites.join(", ") : "无";
+    lines.push(
+      `  - 评测语料源：${report.evalDb.sources ?? 0} | 冻结套卷：${suiteText} | 评测记录：${report.evalDb.recentEvalRuns ?? 0}`,
+    );
+  }
+
+  lines.push("");
+  lines.push(
+    `[6] textbook 教材库 textbook.sqlite：${report.textbookDb.exists ? `就绪 (${formatBytes(report.textbookDb.sizeBytes)})` : "未启用"}`,
   );
   if (report.textbookDb.exists && report.textbookDb.books !== undefined) {
     lines.push(
@@ -205,7 +297,7 @@ export function formatUnifiedStatus(report: UnifiedStatusReport): string {
 
   lines.push("");
   lines.push(
-    "流程入口：npm run ingest -- <weimingzi|textbook> ... | npm run sft -- <weimingzi|textbook> ... | npm run cot -- <weimingzi|textbook> ... | npm run eval -- <weimingzi|textbook> ...",
+    "流程入口：npm run ingest -- <weimingzi|textbook> ... | npm run cpt -- <weimingzi|textbook> ... | npm run sft -- <weimingzi|textbook> ... | npm run cot -- <weimingzi|textbook> ... | npm run dpo -- <weimingzi|textbook> ... | npm run eval -- <weimingzi|textbook> ...",
   );
   return lines.join("\n");
 }
@@ -217,6 +309,8 @@ export async function runStatusCli(args: string[]): Promise<void> {
       json: { type: "boolean", default: false },
       "corpus-db": { type: "string" },
       db: { type: "string" },
+      "cpt-db": { type: "string" },
+      "dpo-db": { type: "string" },
       "eval-db": { type: "string" },
       "textbook-db": { type: "string" },
       help: { type: "boolean", short: "h", default: false },
@@ -233,6 +327,8 @@ export async function runStatusCli(args: string[]): Promise<void> {
   const report = await getUnifiedStatus({
     corpusDbPath: values["corpus-db"],
     dbPath: values.db,
+    cptDbPath: values["cpt-db"],
+    dpoDbPath: values["dpo-db"],
     evalDbPath: values["eval-db"],
     textbookDbPath: values["textbook-db"],
   });

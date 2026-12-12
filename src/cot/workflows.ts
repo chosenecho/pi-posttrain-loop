@@ -103,6 +103,7 @@ export async function writeCotExportFiles(
     seed?: number;
     generalizeTools?: boolean;
     negativeToolsRatio?: number;
+    alwaysDeclareSearch?: boolean;
   },
 ): Promise<Record<string, unknown>> {
   throwIfAborted(input.signal);
@@ -131,6 +132,7 @@ export async function writeCotExportFiles(
     valRatio: input.valRatio,
     generalizeTools: input.generalizeTools,
     negativeToolsRatio: input.negativeToolsRatio,
+    alwaysDeclareSearch: input.alwaysDeclareSearch,
   });
 
   const trainJsonl = formatCotJsonl(exportResult.train.map((r) => r.sample));
@@ -193,6 +195,7 @@ export interface CotExportWorkflowOptions extends CotQueryFilterOptions {
   seed?: number;
   generalizeTools?: boolean;
   negativeToolsRatio?: number;
+  alwaysDeclareSearch?: boolean;
 }
 
 export async function runCotExportWorkflow(
@@ -234,6 +237,7 @@ export async function runCotExportWorkflow(
         seed: options.seed,
         generalizeTools: options.generalizeTools,
         negativeToolsRatio: options.negativeToolsRatio,
+        alwaysDeclareSearch: options.alwaysDeclareSearch,
       });
     }
     if (options.reviewMdPath !== undefined) {
@@ -275,6 +279,7 @@ export interface CotBackfillWorkflowOptions extends CotQueryFilterOptions {
   systemPrompt?: string;
   generalizeTools?: boolean;
   negativeToolsRatio?: number;
+  alwaysDeclareSearch?: boolean;
   client?: PiClient;
   onProgress?: (line: string) => void;
 }
@@ -411,6 +416,7 @@ export async function runCotBackfillWorkflow(
         seed: options.seed,
         generalizeTools: options.generalizeTools,
         negativeToolsRatio: options.negativeToolsRatio,
+        alwaysDeclareSearch: options.alwaysDeclareSearch,
       });
     }
 

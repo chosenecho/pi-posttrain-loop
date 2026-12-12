@@ -8,8 +8,10 @@
   "engines": { "node": ">=22.19.0" },
   "scripts": {
     "ingest": "node --env-file-if-exists=.env --import tsx src/cli/index.ts ingest",
+    "cpt": "node --env-file-if-exists=.env --import tsx src/cli/index.ts cpt",
     "sft": "node --env-file-if-exists=.env --import tsx src/cli/index.ts sft",
     "cot": "node --env-file-if-exists=.env --import tsx src/cli/index.ts cot",
+    "dpo": "node --env-file-if-exists=.env --import tsx src/cli/index.ts dpo",
     "eval": "node --env-file-if-exists=.env --import tsx src/cli/index.ts eval",
     "status": "node --env-file-if-exists=.env --import tsx src/cli/index.ts status",
     "typecheck": "tsc --noEmit",

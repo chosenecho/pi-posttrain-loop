@@ -84,8 +84,22 @@ function selectWithEasyCap(
   const sortedEasy = [...easy].sort(
     (a, b) => (scoreById.get(a.id) ?? 100) - (scoreById.get(b.id) ?? 100) || a.id - b.id,
   );
-  const keptEasy = sortedEasy.slice(0, maxAllowedEasy);
-  const excludedEasyProbeIds = sortedEasy
+  // Within the easy cap, prioritize 1 hardest easy probe per uncovered source_material
+  // so freezing does not leave coverage holes across themes/videos.
+  const coveredSources = new Set(nonEasy.map((p) => p.sourceMaterialId));
+  const coveragePicks: ProbeRecord[] = [];
+  const remainderEasy: ProbeRecord[] = [];
+  for (const p of sortedEasy) {
+    if (!coveredSources.has(p.sourceMaterialId)) {
+      coveredSources.add(p.sourceMaterialId);
+      coveragePicks.push(p);
+    } else {
+      remainderEasy.push(p);
+    }
+  }
+  const prioritizedEasy = [...coveragePicks, ...remainderEasy];
+  const keptEasy = prioritizedEasy.slice(0, maxAllowedEasy);
+  const excludedEasyProbeIds = prioritizedEasy
     .slice(maxAllowedEasy)
     .map((p) => p.id)
     .sort((a, b) => a - b);

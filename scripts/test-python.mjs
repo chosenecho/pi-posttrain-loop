@@ -30,6 +30,7 @@ if (!interpreter) {
 
 const suites = [
   ["scripts", "test_publish_modelscope.py"],
+  ["scripts/tests", "test_*.py"],
 ];
 for (const [directory, pattern] of suites) {
   const result = spawnSync(interpreter.command, [

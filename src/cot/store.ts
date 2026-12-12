@@ -409,41 +409,45 @@ export class CotStore {
     const map = new Map<number, ToolStep[]>();
     if (attemptIds.length === 0 || !this.hasTable("attempt_tool_steps")) return map;
     const uniqueIds = [...new Set(attemptIds)];
-    const placeholders = uniqueIds.map(() => "?").join(", ");
-    const rows = this.db
-      .prepare(
-        `SELECT attempt_id, step_no, tool_name, arguments_json, tool_output, pre_call_thought
-         FROM attempt_tool_steps
-         WHERE attempt_id IN (${placeholders})
-         ORDER BY attempt_id, step_no`,
-      )
-      .all(...uniqueIds) as Array<{
-      attempt_id: number;
-      step_no: number;
-      tool_name: string;
-      arguments_json: string;
-      tool_output: string;
-      pre_call_thought: string | null;
-    }>;
+    const chunkSize = 500;
+    for (let offset = 0; offset < uniqueIds.length; offset += chunkSize) {
+      const chunk = uniqueIds.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT attempt_id, step_no, tool_name, arguments_json, tool_output, pre_call_thought
+           FROM attempt_tool_steps
+           WHERE attempt_id IN (${placeholders})
+           ORDER BY attempt_id, step_no`,
+        )
+        .all(...chunk) as Array<{
+        attempt_id: number;
+        step_no: number;
+        tool_name: string;
+        arguments_json: string;
+        tool_output: string;
+        pre_call_thought: string | null;
+      }>;
 
-    for (const row of rows) {
-      const attemptId = Number(row.attempt_id);
-      let args: Record<string, unknown> = {};
-      try {
-        args = JSON.parse(row.arguments_json) as Record<string, unknown>;
-      } catch {
-        args = {};
+      for (const row of rows) {
+        const attemptId = Number(row.attempt_id);
+        let args: Record<string, unknown> = {};
+        try {
+          args = JSON.parse(row.arguments_json) as Record<string, unknown>;
+        } catch {
+          args = {};
+        }
+        const step: ToolStep = {
+          stepNo: Number(row.step_no),
+          toolName: row.tool_name,
+          arguments: args,
+          toolOutput: row.tool_output,
+          ...(row.pre_call_thought ? { preCallThought: row.pre_call_thought } : {}),
+        };
+        const list = map.get(attemptId);
+        if (list) list.push(step);
+        else map.set(attemptId, [step]);
       }
-      const step: ToolStep = {
-        stepNo: Number(row.step_no),
-        toolName: row.tool_name,
-        arguments: args,
-        toolOutput: row.tool_output,
-        ...(row.pre_call_thought ? { preCallThought: row.pre_call_thought } : {}),
-      };
-      const list = map.get(attemptId);
-      if (list) list.push(step);
-      else map.set(attemptId, [step]);
     }
     return map;
   }

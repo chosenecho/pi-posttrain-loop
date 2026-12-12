@@ -5,6 +5,8 @@ import { nonEmpty } from "../shared/schema.js";
 export type ThinkingLevel = "off" | "low" | "medium" | "high" | "max";
 
 export const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "low", "medium", "high", "max"];
+export const DEFAULT_MAX_CONTINUATIONS = 2;
+export const MAX_CONTINUATIONS_LIMIT = 10;
 
 /** Global default upstream endpoint credentials and transport pacing. */
 export interface EndpointConfig {
@@ -27,6 +29,8 @@ export interface EngineConfig {
   readonly maxTokens: number;
   readonly timeoutMs: number;
   readonly thinkingLevel: ThinkingLevel;
+  /** Max automatic continuation turns when upstream stops with `stopReason === "length"` (0 disables). */
+  readonly maxContinuations?: number;
 }
 
 export interface SanitizedEndpointConfig {
@@ -41,6 +45,7 @@ export interface SanitizedEngineConfig {
   readonly maxTokens: number;
   readonly timeoutMs: number;
   readonly thinkingLevel: ThinkingLevel;
+  readonly maxContinuations?: number;
 }
 
 export function parseThinkingLevel(raw: string, label: string): ThinkingLevel {
@@ -114,6 +119,13 @@ export function readEngineConfig(env: NodeJS.ProcessEnv = process.env): EngineCo
     maxTokens,
     timeoutMs: envInteger(env, "LLM_TIMEOUT_MS", 90000, 1, 3_600_000),
     thinkingLevel,
+    maxContinuations: envInteger(
+      env,
+      "LLM_MAX_CONTINUATIONS",
+      DEFAULT_MAX_CONTINUATIONS,
+      0,
+      MAX_CONTINUATIONS_LIMIT,
+    ),
   };
 }
 
@@ -125,5 +137,6 @@ export function sanitizeEngineConfig(config: EngineConfig): SanitizedEngineConfi
     maxTokens: config.maxTokens,
     timeoutMs: config.timeoutMs,
     thinkingLevel: config.thinkingLevel,
+    ...(config.maxContinuations !== undefined ? { maxContinuations: config.maxContinuations } : {}),
   };
 }

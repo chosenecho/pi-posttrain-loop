@@ -52,19 +52,6 @@ async function readPromptFile(filePath: string, label: string): Promise<string> 
   return nonEmpty(normalizeText(raw), label);
 }
 
-async function resolveAnswerPromptPath(promptDir: string, profile?: SftProfile): Promise<string> {
-  if (profile === "search" || profile === "todo" || profile === "clarify") {
-    const dedicated = join(promptDir, `answer-${profile}.md`);
-    try {
-      await readFile(dedicated, "utf8");
-      return dedicated;
-    } catch {
-      return join(promptDir, "answer.md");
-    }
-  }
-  return join(promptDir, "answer.md");
-}
-
 export async function loadSftSkill(
   slot: SftSkillSlot,
   filePath: string,
@@ -117,7 +104,7 @@ export async function loadDialogueAssets(options: {
 }): Promise<DialogueAssets> {
   const promptDir = resolve(options.promptsDir ?? DEFAULT_PROMPTS_DIR);
   const ov = options.skillOverrides ?? {};
-  const answerPromptPath = await resolveAnswerPromptPath(promptDir, options.profile);
+  const answerPromptPath = join(promptDir, "answer.md");
 
   const answerSkillPath = ov.answerStyle
     ? resolve(ov.answerStyle)

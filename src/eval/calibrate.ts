@@ -1,6 +1,6 @@
 import type { PiClient } from "../engine/index.js";
 import { combineSignals, rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
-import { createWarmupGate, runConcurrentPool } from "../shared/concurrency.js";
+import { createWarmupGate, interleaveByKey, runConcurrentPool } from "../shared/concurrency.js";
 import { publicErrorMessage, toPublicError } from "../shared/public-error.js";
 import {
   DEFAULT_CALL_MAX_ATTEMPTS,
@@ -137,8 +137,11 @@ export async function runProbeCalibration(options: RunProbeCalibrationOptions): 
     hard: 0
   };
   const scores: number[] = [], batches: CalibrationBatchSummary[] = [];
+  const scheduledPlans = concurrency > 1
+    ? interleaveByKey(plans, (plan) => plan.probe.sourceMaterialId)
+    : plans;
   try {
-    await runConcurrentPool(plans, concurrency, async (plan, idx, workerSignal) => {
+    await runConcurrentPool(scheduledPlans, concurrency, async (plan, idx, workerSignal) => {
       const { probe, turns, state } = plan;
       const tag = `[calibrate ${idx + 1}/${probes.length} probe#${probe.id}]`;
       if (!plan.explicit && !state.pending && state.published && !options.recalibrate) {

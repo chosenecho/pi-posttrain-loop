@@ -79,8 +79,10 @@ export interface CotExportOptions {
   valRatio?: number;
   /** Randomize generic web_search tool name/parameters per sample (default true). */
   generalizeTools?: boolean;
-  /** Ratio [0, 1] of non-search samples that also carry a generic `tools` declaration without calling tools (default 0). */
+  /** Ratio [0, 1] of non-search samples that also carry a generic `tools` declaration without calling tools (default 0; only applies when alwaysDeclareSearch is false). */
   negativeToolsRatio?: number;
+  /** Declare `web_search` in every exported sample's `tools` array (default true). */
+  alwaysDeclareSearch?: boolean;
 }
 
 export interface CotExportResult {
@@ -173,6 +175,7 @@ export function buildCotExportDataset(
 
   const passedMap = store.getPassedCotMap(options.cotRunId);
   const generalizeTools = options.generalizeTools ?? true;
+  const alwaysDeclareSearch = options.alwaysDeclareSearch ?? true;
   const negativeToolsRatio = options.negativeToolsRatio ?? 0;
   if (!Number.isFinite(negativeToolsRatio) || negativeToolsRatio < 0 || negativeToolsRatio > 1) {
     throw new Error("negativeToolsRatio 必须是 [0, 1] 之间的小数");
@@ -193,7 +196,11 @@ export function buildCotExportDataset(
         continue;
       }
       const hasTools = Boolean(turn.toolSteps && turn.toolSteps.length > 0);
-      const variant = hasTools ? pickWebSearchToolVariant(toolRng, generalizeTools) : undefined;
+      const needsToolDefs = hasTools
+        || alwaysDeclareSearch
+        || turn.sourceProfile === "todo"
+        || turn.sourceProfile === "clarify";
+      const variant = needsToolDefs ? pickWebSearchToolVariant(toolRng, generalizeTools) : undefined;
       const messages: CotTrainingMessage[] = [];
       if (systemPrompt !== undefined) {
         messages.push({ role: "system", content: systemPrompt });
@@ -213,15 +220,16 @@ export function buildCotExportDataset(
       }
       messages.push(formatAssistantWithCot(turn.answer, trace.reasoning, format));
 
-      let sample: CotTrainingSampleLine = variant && turn.toolSteps
-        ? {
-            tools: buildSampleToolDefinitions({
-              steps: turn.toolSteps,
-              searchVariant: variant,
-              profile: turn.sourceProfile,
-            }),
-            messages,
-          }
+      const toolDefs = needsToolDefs
+        ? buildSampleToolDefinitions({
+            steps: turn.toolSteps ?? [],
+            searchVariant: variant,
+            profile: turn.sourceProfile,
+            alwaysIncludeSearch: alwaysDeclareSearch,
+          })
+        : [];
+      let sample: CotTrainingSampleLine = toolDefs.length > 0
+        ? { tools: toolDefs, messages }
         : { messages };
       if (!sample.tools && negativeToolsRatio > 0 && toolRng() < negativeToolsRatio) {
         sample = attachNegativeToolDeclaration(sample, toolRng, generalizeTools);
@@ -271,7 +279,12 @@ export function buildCotExportDataset(
         continue;
       }
       const hasTools = dialogue.some((t) => Boolean(t.toolSteps && t.toolSteps.length > 0));
-      const variant = hasTools ? pickWebSearchToolVariant(toolRng, generalizeTools) : undefined;
+      const firstProfile = dialogue[0]?.sourceProfile;
+      const needsToolDefs = hasTools
+        || alwaysDeclareSearch
+        || firstProfile === "todo"
+        || firstProfile === "clarify";
+      const variant = needsToolDefs ? pickWebSearchToolVariant(toolRng, generalizeTools) : undefined;
       const messages: CotTrainingMessage[] = [];
       if (systemPrompt !== undefined) {
         messages.push({ role: "system", content: systemPrompt });
@@ -291,15 +304,16 @@ export function buildCotExportDataset(
         messages.push(formatAssistantWithCot(turn.answer, trace.reasoning, format));
       }
       const allDialogueSteps = dialogue.flatMap((t) => t.toolSteps ?? []);
-      let sample: CotTrainingSampleLine = variant && allDialogueSteps.length > 0
-        ? {
-            tools: buildSampleToolDefinitions({
-              steps: allDialogueSteps,
-              searchVariant: variant,
-              profile: dialogue[0]?.sourceProfile,
-            }),
-            messages,
-          }
+      const toolDefs = needsToolDefs
+        ? buildSampleToolDefinitions({
+            steps: allDialogueSteps,
+            searchVariant: variant,
+            profile: firstProfile,
+            alwaysIncludeSearch: alwaysDeclareSearch,
+          })
+        : [];
+      let sample: CotTrainingSampleLine = toolDefs.length > 0
+        ? { tools: toolDefs, messages }
         : { messages };
       if (!sample.tools && negativeToolsRatio > 0 && toolRng() < negativeToolsRatio) {
         sample = attachNegativeToolDeclaration(sample, toolRng, generalizeTools);

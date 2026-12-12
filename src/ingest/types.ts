@@ -1,5 +1,5 @@
 export const DEFAULT_WEIMINGZI_RELEASE_REPO = "chosenecho/weimingzi_archive";
-export const DEFAULT_WEIMINGZI_RELEASE_TAG = "polished-base-2017.12.14-2026.11.26-r2";
+export const DEFAULT_WEIMINGZI_RELEASE_TAG = "polished-base-2017.12.14-2026.11.26-r4";
 
 export interface ReleaseAssetManifest {
   readonly name: string;
@@ -37,6 +37,7 @@ export interface PolishedSourceDoc {
   readonly title: string;
   readonly sourceUrl: string | null;
   readonly durationSec: number | null;
+  readonly partCount?: number;
   readonly polishedMdPath: string;
   readonly status: string;
   readonly outputChars: number;
@@ -99,6 +100,7 @@ export interface CorpusDocumentRecord {
   readonly title: string;
   readonly sourceUrl: string | null;
   readonly durationSec: number | null;
+  readonly partCount: number;
   readonly sourcePath: string;
   readonly sourceStatus: string;
   readonly outputChars: number;
@@ -132,6 +134,7 @@ export interface CorpusIngestRunRecord {
   readonly insertedDocs: number;
   readonly updatedDocs: number;
   readonly unchangedDocs: number;
+  readonly deletedDocs: number;
   readonly dedupEnabled: boolean;
   readonly startedAt: string;
   readonly finishedAt: string | null;

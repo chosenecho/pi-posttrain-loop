@@ -95,6 +95,7 @@ export interface RunWeimingziIngestResult {
   readonly insertedDocs: number;
   readonly updatedDocs: number;
   readonly unchangedDocs: number;
+  readonly deletedDocs: number;
   readonly savedEdges: number;
   readonly manifestPath?: string;
 }
@@ -194,6 +195,7 @@ function buildAuditManifest(input: {
     insertedDocs: number;
     updatedDocs: number;
     unchangedDocs: number;
+    deletedDocs: number;
     savedEdges: number;
   };
 }): Record<string, unknown> {
@@ -285,7 +287,15 @@ export async function runWeimingziIngestWorkflow(
   let insertedDocs = 0;
   let updatedDocs = 0;
   let unchangedDocs = 0;
+  let deletedDocs = 0;
   let savedEdges = 0;
+
+  const isFiltered = Boolean(
+    (options.groups && options.groups.length > 0) ||
+      (options.statuses && options.statuses.length > 0) ||
+      (options.videoIds && options.videoIds.length > 0),
+  );
+  const pruneMissing = !isFiltered && planned.fetched?.manifest.release_type !== "delta";
 
   if (!dryRun) {
     options.onProgress?.(`[ingest] 写入独立语料底库 ${corpusDbPath}（${planned.docs.length} 篇）...`);
@@ -299,6 +309,7 @@ export async function runWeimingziIngestWorkflow(
         totalClusters: planned.stats.totalClusters,
         docs: planned.docs,
         edges: planned.edges,
+        pruneMissing,
       });
       const integrity = store.checkIntegrity();
       if (!integrity.ok) {
@@ -308,6 +319,7 @@ export async function runWeimingziIngestWorkflow(
       insertedDocs = saved.insertedDocs;
       updatedDocs = saved.updatedDocs;
       unchangedDocs = saved.unchangedDocs;
+      deletedDocs = saved.deletedDocs;
       savedEdges = saved.savedEdges;
     } finally {
       store.close();
@@ -328,6 +340,7 @@ export async function runWeimingziIngestWorkflow(
                 insertedDocs,
                 updatedDocs,
                 unchangedDocs,
+                deletedDocs,
                 savedEdges,
               },
             }
@@ -360,6 +373,7 @@ export async function runWeimingziIngestWorkflow(
     insertedDocs,
     updatedDocs,
     unchangedDocs,
+    deletedDocs,
     savedEdges,
     ...(manifestPath ? { manifestPath } : {}),
   };

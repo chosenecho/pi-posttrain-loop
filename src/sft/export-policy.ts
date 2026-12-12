@@ -13,9 +13,12 @@ export interface ExportRunCandidate {
   exportPolicy: Record<string, unknown>;
 }
 
-/** Filters out incomplete, imported/demo, placeholder-rubric, or non-SFT runs. */
+/** Filters out incomplete, imported/demo, placeholder-rubric, or non-SFT runs.
+ * Interrupted runs are eligible because `results` rows are only committed atomically
+ * after a question passes every turn; unfinished items have no `results` rows.
+ */
 export function isFormalTrainingRun(run: ExportRunCandidate): boolean {
-  return run.kind === "answer_judge" && run.status === "completed"
+  return run.kind === "answer_judge" && (run.status === "completed" || run.status === "interrupted")
     && !run.importKey
     && (run.config?.mode === undefined || ["live", "sqlite-batch", "sqlite-judge", "sqlite-batch-no-skill", "sqlite-judge-no-skill"].includes(String(run.config.mode)))
     && (run.exportPolicy.training_enabled === true || run.exportPolicy.training_enabled === 1)
@@ -24,7 +27,7 @@ export function isFormalTrainingRun(run: ExportRunCandidate): boolean {
 
 export function assertFormalTrainingRun(run: ExportRunCandidate): void {
   if (!isFormalTrainingRun(run)) {
-    throw new Error(`run_id=${run.id} 不具备正式训练导出资格（要求 live、completed、training_enabled）`);
+    throw new Error(`run_id=${run.id} 不具备正式训练导出资格（要求 live、completed/interrupted、training_enabled）`);
   }
 }
 
@@ -59,7 +62,7 @@ function buildSampleLine(turns: ResultTurnRow[], toolStepsByAttempt: ReadonlyMap
   const runProfile = firstTurn?.run_profile ?? undefined;
   const questionMode = firstTurn?.question_mode ?? undefined;
   const needsToolDefs = allSteps.length > 0 || Boolean(options.alwaysDeclareSearch)
-    || runProfile === "search" || runProfile === "todo" || runProfile === "clarify"
+    || runProfile === "todo" || runProfile === "clarify"
     || questionMode === "todo_plan" || questionMode === "clarify_question";
   const variant = needsToolDefs ? pickWebSearchToolVariant(options.toolRng, options.generalizeTools) : undefined;
   const messages: TrainingMessage[] = [];
@@ -72,8 +75,16 @@ function buildSampleLine(turns: ResultTurnRow[], toolStepsByAttempt: ReadonlyMap
     }
     messages.push({ role: "assistant", content: turn.assistant_content });
   }
+  const includeNegativeTodo = Boolean(options.alwaysDeclareSearch) && options.toolRng() < 0.3;
+  const includeNegativeClarify = Boolean(options.alwaysDeclareSearch) && options.toolRng() < 0.3;
   const toolDefs = needsToolDefs ? buildSampleToolDefinitions({
-    steps: allSteps, searchVariant: variant, profile: runProfile, questionMode, alwaysIncludeSearch: options.alwaysDeclareSearch,
+    steps: allSteps,
+    searchVariant: variant,
+    profile: runProfile,
+    questionMode,
+    alwaysIncludeSearch: options.alwaysDeclareSearch,
+    includeNegativeTodo,
+    includeNegativeClarify,
   }) : [];
   return toolDefs.length > 0 ? { tools: toolDefs, messages } : { messages };
 }
@@ -81,8 +92,9 @@ function buildSampleLine(turns: ResultTurnRow[], toolStepsByAttempt: ReadonlyMap
 export function projectRunSamples(rows: readonly ResultTurnRow[], toolStepsByAttempt: ReadonlyMap<number, ToolStep[]>, options: ExportOptions): TrainingSampleLine[] {
   const systemPrompt = options.systemPrompt !== undefined ? nonEmpty(options.systemPrompt, "systemPrompt") : undefined;
   const generalizeTools = options.generalizeTools ?? true;
+  const alwaysDeclareSearch = options.alwaysDeclareSearch ?? true;
   const toolRng = createSeededRng(options.seed ?? 42);
-  return [...groupResults(rows).values()].map((turns) => buildSampleLine(turns, toolStepsByAttempt, { systemPrompt, generalizeTools, toolRng }));
+  return [...groupResults(rows).values()].map((turns) => buildSampleLine(turns, toolStepsByAttempt, { systemPrompt, generalizeTools, alwaysDeclareSearch, toolRng }));
 }
 
 /** Own selection, projection, RNG consumption, dedup and video validation splitting without a database. */
@@ -123,6 +135,7 @@ export function createMergedExportPolicy(options: MergedExportOptions): {
     },
     project({ rows, toolStepsByAttempt, materialVideoKeys }) {
       const generalizeTools = options.generalizeTools ?? true;
+      const alwaysDeclareSearch = options.alwaysDeclareSearch ?? true;
       const negativeToolsRatio = options.negativeToolsRatio ?? 0;
       if (!Number.isFinite(negativeToolsRatio) || negativeToolsRatio < 0 || negativeToolsRatio > 1) throw new Error("negativeToolsRatio 必须是 [0, 1] 之间的小数");
       const toolRng = createSeededRng((options.seed ?? 42) + 1009);
@@ -130,7 +143,7 @@ export function createMergedExportPolicy(options: MergedExportOptions): {
       // Projection precedes dedup deliberately: discarded versions still consume tool RNG values.
       for (const turns of groupResults(rows).values()) {
         const first = turns[0]!;
-        let sample = buildSampleLine(turns, toolStepsByAttempt, { systemPrompt, generalizeTools, toolRng });
+        let sample = buildSampleLine(turns, toolStepsByAttempt, { systemPrompt, generalizeTools, alwaysDeclareSearch, toolRng });
         if (!sample.tools && negativeToolsRatio > 0 && toolRng() < negativeToolsRatio) sample = attachNegativeToolDeclaration(sample, toolRng, generalizeTools);
         const record: MergedExportRecord = {
           resultId: Number(first.result_id), runId: Number(first.run_id), questionId: Number(first.question_id),

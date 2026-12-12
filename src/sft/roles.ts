@@ -56,11 +56,11 @@ export const sftQuestionRole = defineRole<SftQuestionContext, string>({
   id: "sft.question",
   prompt: { kind: "file", path: join(DEFAULT_PROMPTS_DIR, "question-generator.md"), label: "问题生成系统提示词" },
   toPayload: (ctx) => ({
+    ...(ctx.skill ? { skill: ctx.skill } : {}),
     video_id: ctx.videoId,
     part_count: ctx.partCount,
     max_questions: ctx.maxQuestions,
     transcript: ctx.transcript,
-    ...(ctx.skill ? { skill: ctx.skill } : {}),
   }),
   parse: (raw) => nonEmpty(raw, "出题回执"),
 });
@@ -73,13 +73,13 @@ export const sftAnswerRole = defineRole<SftAnswerContext, string>({
   id: "sft.answer",
   prompt: { kind: "file", path: join(DEFAULT_PROMPTS_DIR, "answer.md"), label: "回答系统提示词" },
   toPayload: (ctx) => ({
+    ...(ctx.skill ? { skill: ctx.skill } : {}),
     material: ctx.material,
     ...(ctx.history.length > 0 ? { history: [...ctx.history] } : {}),
     question: ctx.question,
     ...(ctx.previousAnswer !== undefined && ctx.feedback !== undefined
       ? { previousAnswer: ctx.previousAnswer, feedback: ctx.feedback }
       : {}),
-    ...(ctx.skill ? { skill: ctx.skill } : {}),
   }),
   parse: (raw) => nonEmpty(raw, "回答"),
 });
@@ -88,6 +88,7 @@ export const sftJudgeRole = defineRole<SftJudgeContext, Review>({
   id: "sft.judge",
   prompt: { kind: "file", path: join(DEFAULT_PROMPTS_DIR, "judge.md"), label: "质检系统提示词" },
   toPayload: (ctx) => ({
+    ...(ctx.skill ? { skill: ctx.skill } : {}),
     material: ctx.material,
     ...(ctx.history.length > 0 ? { history: [...ctx.history] } : {}),
     question: ctx.question,
@@ -105,7 +106,6 @@ export const sftJudgeRole = defineRole<SftJudgeContext, Review>({
         }
       : {}),
     answer: ctx.answer,
-    ...(ctx.skill ? { skill: ctx.skill } : {}),
   }),
   parse: (raw) => parseReview(raw),
 });
@@ -114,9 +114,9 @@ export const sftFollowupRole = defineRole<SftFollowupContext, FollowupDecision>(
   id: "sft.followup",
   prompt: { kind: "file", path: join(DEFAULT_PROMPTS_DIR, "followup.md"), label: "多轮追问系统提示词" },
   toPayload: (ctx) => ({
+    ...(ctx.skill ? { skill: ctx.skill } : {}),
     material: ctx.material,
     history: [...ctx.history],
-    ...(ctx.skill ? { skill: ctx.skill } : {}),
   }),
   parse: (raw) => parseFollowup(raw),
 });

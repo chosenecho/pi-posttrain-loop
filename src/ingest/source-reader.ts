@@ -23,6 +23,7 @@ interface RawPolishedRow {
   title: string;
   source_url: string | null;
   duration_sec: number | null;
+  part_count: number;
   polished_md_path: string;
   status: string;
   output_chars: number;
@@ -79,11 +80,18 @@ export async function readPolishedSourceDocs(
   let rows: RawPolishedRow[];
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
+    const colRows = db.prepare("PRAGMA table_info(polished_documents)").all() as Array<{ name: string }>;
+    const cols = new Set(colRows.map((c) => c.name));
+    const partCountExpr = cols.has("part_count") ? "part_count" : "1 AS part_count";
+    const auditHighExpr = cols.has("audit_high") ? "audit_high" : "0 AS audit_high";
+    const revisionFailedExpr = cols.has("revision_failed") ? "revision_failed" : "0 AS revision_failed";
+
     rows = db
       .prepare(
         `SELECT id, source_group, video_id, upload_date, title, source_url, duration_sec,
+                ${partCountExpr},
                 polished_md_path, status, output_chars, output_bytes, output_sha256,
-                audit_high, revision_failed
+                ${auditHighExpr}, ${revisionFailedExpr}
          FROM polished_documents
          ORDER BY id ASC`,
       )
@@ -137,6 +145,7 @@ export async function readPolishedSourceDocs(
       title: String(row.title),
       sourceUrl: row.source_url === null ? null : String(row.source_url),
       durationSec: row.duration_sec === null ? null : Number(row.duration_sec),
+      partCount: Math.max(1, Number(row.part_count ?? 1)),
       polishedMdPath: String(row.polished_md_path).replace(/\\/g, "/"),
       status: String(row.status),
       outputChars: Number(row.output_chars),

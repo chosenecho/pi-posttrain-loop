@@ -214,7 +214,7 @@ test("end-to-end CoT backfill enforces material isolation, decoupled skill input
 
           if (q.includes("自我感动")) {
             if (count === 1) {
-              return { text: "原稿和材料中提到自我感动很不好，按要求控制字数，所以我打算直接反驳一下。", toolSteps: [], toolAttempts: [], durationMs: 0 };
+              return { text: "<think>先把自我感动里的情绪消费拆开。</think>", toolSteps: [], toolAttempts: [], durationMs: 0 };
             }
             assert.ok(typeof req.input.feedback === "string" && req.input.feedback.length > 0);
             return { text: "他抓住了情绪消费这个现象，得先点破这种悲情叙事其实是在提前兑现道德免责。沿着这个口子拆开，先说为什么廉价奖赏会让人停在原地，再点出把受苦当勋章的隐患，最后把情绪和现实处境切开给个落点。", toolSteps: [], toolAttempts: [], durationMs: 0 };

@@ -274,8 +274,14 @@ export async function runQuestionGeneration(
     }
   }
 
+  const scheduled = materials.map((item, index) => ({ item, index }));
+  if (concurrency > 1 && scheduled.length > 1) {
+    // Longest-processing-time-first (LPT) launches long lectures early to reduce batch tail latency.
+    scheduled.sort((a, b) => b.item.content.length - a.item.content.length || a.index - b.index);
+  }
+
   try {
-    await runConcurrentPool([...materials], concurrency, async (item, index, workerSignal) => {
+    await runConcurrentPool(scheduled, concurrency, async ({ item, index }, _slot, workerSignal) => {
       const status = await processMaterial(item, index, workerSignal);
       if (status === "processed") processed++;
     }, { signal });

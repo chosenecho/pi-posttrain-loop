@@ -6,7 +6,9 @@ import test, { type TestContext } from "node:test";
 import { CotStore } from "../src/cot/store.js";
 import { runCotExportWorkflow } from "../src/cot/workflows.js";
 import { DataMakerStore } from "../src/sft/store/index.js";
+import { defaultMaxSearchCallsForProfile, resolveDefaultSftAnswerTools } from "../src/sft/tools.js";
 import { runSftDialogueWorkflow, runSftExportWorkflow } from "../src/sft/workflows.js";
+import { ALL_SFT_PROFILES } from "../src/shared/types.js";
 import { populateSftExportFixture } from "./fixtures/sft-export.js";
 
 function fixture(t: TestContext) {
@@ -39,6 +41,19 @@ test("sft export writes formal runs to JSONL without touching eval.sqlite", asyn
   assert.match(published, /正式1/);
   assert.equal("evalGuard" in manifest, false);
   assert.equal(report.exported, 4);
+  assert.equal(manifest.alwaysDeclareSearch, true);
+  const lines = published.trim().split("\n").map((line) => JSON.parse(line) as { tools?: unknown[] });
+  assert.equal(lines.length, 4);
+  for (const sample of lines) {
+    assert.ok(Array.isArray(sample.tools) && sample.tools.length >= 1, "every SFT sample should declare web_search by default");
+  }
+
+  // Opt-out via alwaysDeclareSearch: false declares tools only on the 1 sample that actually invoked web_search
+  const pureOut = join(dir, "train-no-tools.jsonl");
+  await runSftExportWorkflow({ dbPath, outPath: pureOut, alwaysDeclareSearch: false });
+  const pureLines = readFileSync(pureOut, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { tools?: unknown[] });
+  assert.equal(pureLines.filter((sample) => sample.tools !== undefined).length, 1);
+  assert.equal(pureLines.filter((sample) => sample.tools === undefined).length, 3);
 });
 
 test("cot export writes formal runs to JSONL without touching eval.sqlite", async (t) => {
@@ -52,6 +67,41 @@ test("cot export writes formal runs to JSONL without touching eval.sqlite", asyn
   assert.match(published, /<think>\\n固定思考\\n<\/think>/);
   assert.equal("evalGuard" in manifest, false);
   assert.equal(manifest.trainSamples, 6);
+  const lines = published.trim().split("\n").map((line) => JSON.parse(line) as { tools?: unknown[] });
+  assert.equal(lines.length, 6);
+  for (const sample of lines) {
+    assert.ok(Array.isArray(sample.tools) && sample.tools.length >= 1, "every CoT sample should declare web_search by default");
+  }
+
+  // Opt-out via alwaysDeclareSearch: false declares tools only on the 1 turn that actually invoked web_search
+  const pureCotOut = join(dir, "train-cot-no-tools.jsonl");
+  await runCotExportWorkflow({ dbPath, outPath: pureCotOut, alwaysDeclareSearch: false });
+  const pureCotLines = readFileSync(pureCotOut, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { tools?: unknown[] });
+  assert.equal(pureCotLines.filter((sample) => sample.tools !== undefined).length, 1);
+  assert.equal(pureCotLines.filter((sample) => sample.tools === undefined).length, 5);
+});
+
+test("all 7 SFT profiles mount web_search by default with tiered per-turn call caps", () => {
+  const dummyClient = {
+    execute: async () => ({ text: "", toolSteps: [], toolAttempts: [], durationMs: 0 }),
+  };
+  const expectedCaps: Record<string, number> = {
+    short: 1,
+    trap: 1,
+    medium: 2,
+    long: 2,
+    xlong: 2,
+    todo: 3,
+    clarify: 3,
+  };
+  for (const profile of ALL_SFT_PROFILES) {
+    assert.equal(defaultMaxSearchCallsForProfile(profile), expectedCaps[profile]);
+    const deps = resolveDefaultSftAnswerTools({ profile, simulatorClient: dummyClient });
+    assert.ok(deps, `profile ${profile} should mount default answer tools`);
+    assert.equal(deps.enableSearch, true);
+    assert.equal(deps.maxSearchCalls, expectedCaps[profile]);
+    assert.ok(typeof deps.webSearchRunner === "function");
+  }
 });
 
 test("non-SFT (DPO) runs are rejected by SFT export", async (t) => {

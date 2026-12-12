@@ -204,6 +204,7 @@ test("readEngineConfig reads global LLM_* defaults cleanly", () => {
     LLM_THINKING_LEVEL: "medium",
     LLM_TIMEOUT_MS: "15000",
     LLM_MIN_INTERVAL_MS: "100",
+    LLM_MAX_CONTINUATIONS: "3",
   });
   assert.equal(cfg.endpoint.modelId, "test-model");
   assert.equal(cfg.endpoint.contextWindow, 65536);
@@ -211,6 +212,7 @@ test("readEngineConfig reads global LLM_* defaults cleanly", () => {
   assert.equal(cfg.maxTokens, 1024);
   assert.equal(cfg.thinkingLevel, "medium");
   assert.equal(cfg.timeoutMs, 15000);
+  assert.equal(cfg.maxContinuations, 3);
 });
 
 test("prompt-loader binds pure system prompts and enforces role payload whitelist projection", async () => {

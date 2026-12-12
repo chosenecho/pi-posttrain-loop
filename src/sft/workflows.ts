@@ -45,7 +45,7 @@ import {
   type SftQuestionMaterial,
 } from "./question-gen.js";
 import { DataMakerStore, formatSamplesJsonl, type DedupPolicy } from "./store/index.js";
-import { resolveDefaultSftAnswerTools, type SftAnswerToolDeps } from "./tools.js";
+import { defaultMaxSearchCallsForProfile, resolveDefaultSftAnswerTools, type SftAnswerToolDeps } from "./tools.js";
 
 export const DEFAULT_SFT_MAX_TURNS = 3;
 export const DEFAULT_SFT_MAX_ATTEMPTS = 4;
@@ -150,7 +150,7 @@ export async function runSftQuestionWorkflow(
   const concurrency = validateConcurrency(options.concurrency ?? 10);
   const callMaxAttempts = validateCallMaxAttempts(options.callMaxAttempts ?? DEFAULT_CALL_MAX_ATTEMPTS);
   const callRetryDelayMs = validateCallRetryDelayMs(options.callRetryDelayMs ?? DEFAULT_CALL_RETRY_DELAY_MS);
-  const defaultMaxQ = profile === "trap" || profile === "search" || profile === "todo" || profile === "clarify"
+  const defaultMaxQ = profile === "trap" || profile === "todo" || profile === "clarify"
     ? 2
     : undefined;
   const maxQuestionsPerVideo = options.maxQuestionsPerVideo ?? defaultMaxQ;
@@ -359,6 +359,10 @@ export async function runSftDialogueWorkflow(
         model: sanitizedModel,
         promptDirectory: assets.promptDir,
         inputSchemaVersion: "v3-decoupled-skill-input",
+        searchEnabled: Boolean(answerTools?.enableSearch && answerTools.webSearchRunner),
+        ...(answerTools?.enableSearch && answerTools.webSearchRunner
+          ? { maxSearchCalls: answerTools.maxSearchCalls ?? defaultMaxSearchCallsForProfile(profile) }
+          : {}),
       },
       exportPolicy: {
         format: "messages_jsonl",
@@ -399,6 +403,8 @@ export interface SftExportWorkflowOptions {
   readonly systemPrompt?: string;
   readonly generalizeTools?: boolean;
   readonly negativeToolsRatio?: number;
+  /** Declare `web_search` in every exported sample's `tools` array (default true). */
+  readonly alwaysDeclareSearch?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -449,6 +455,7 @@ export async function runSftExportWorkflow(
       systemPrompt: options.systemPrompt,
       generalizeTools: options.generalizeTools,
       negativeToolsRatio: options.negativeToolsRatio,
+      alwaysDeclareSearch: options.alwaysDeclareSearch,
     });
 
     const trainJsonl = formatSamplesJsonl(merged.train.map((r) => r.sample));
@@ -472,6 +479,7 @@ export async function runSftExportWorkflow(
       trainSamples: merged.train.length,
       valSamples: merged.val.length,
       hasSystemPrompt: options.systemPrompt !== undefined,
+      alwaysDeclareSearch: options.alwaysDeclareSearch ?? true,
       shuffled: Boolean(options.shuffle),
       ...(options.seed !== undefined ? { seed: options.seed } : {}),
       out: outPath,
