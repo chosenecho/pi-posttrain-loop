@@ -386,6 +386,41 @@ def record_mix_export_run(
         conn.close()
 
 
+def _collect_replay(spec: ReplaySourceSpec, texts: Iterator[str], index: ThirteenGramIndex,
+                    min_chars: int, train: list, val: list, train_budget: int, val_budget: int) -> dict[str, int]:
+    """Allocate whole documents to validation first, then training, per source."""
+    stats = dict(train_records=0, train_tokens=0, val_records=0, val_tokens=0,
+                 decontaminated=0, short_skipped=0)
+    for text in texts:
+        if stats["train_tokens"] >= train_budget and stats["val_tokens"] >= val_budget:
+            break
+        if len(text) < min_chars:
+            stats["short_skipped"] += 1
+            continue
+        if index.is_contaminated(text):
+            stats["decontaminated"] += 1
+            continue
+        tokens = estimate_tokens(text)
+        split, target = ("val", val) if stats["val_tokens"] < val_budget else ("train", train)
+        target.append({
+            "text": text, "source": spec.name, "view": "replay", "cluster_id": None,
+            "est_tokens": tokens, "val_group": spec.val_group,
+        })
+        stats[f"{split}_tokens"] += tokens
+        stats[f"{split}_records"] += 1
+    return stats
+
+
+def _write_split(path: Path, rows: list[dict[str, Any]]) -> tuple[int, int]:
+    chars = tokens = 0
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        for row in rows:
+            chars += len(row["text"])
+            tokens += row["est_tokens"]
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return chars, tokens
+
+
 def mix_replay_corpus(
     *,
     domain_jsonl: Path,
@@ -409,8 +444,8 @@ def mix_replay_corpus(
     if not replay_specs:
         raise ValueError("At least one replay source must be configured")
 
-    domain_records = load_domain_records(domain_jsonl, tier_a_upsample=tier_a_upsample, seed=seed)
-    domain_tokens = sum(r["est_tokens"] for r in domain_records)
+    all_train = load_domain_records(domain_jsonl, tier_a_upsample=tier_a_upsample, seed=seed)
+    domain_tokens = sum(r["est_tokens"] for r in all_train)
     if domain_tokens <= 0:
         raise ValueError(f"No valid domain records found in {domain_jsonl}")
 
@@ -432,62 +467,20 @@ def mix_replay_corpus(
         decontam_sources.append({"path": str(df.resolve()), "docs": docs})
 
     total_weight = sum(s.weight for s in replay_specs)
-    replay_train: list[dict[str, Any]] = []
+    domain_count = len(all_train)
     replay_val: list[dict[str, Any]] = []
     source_stats: dict[str, dict[str, int]] = {}
     total_decontaminated = 0
 
     for spec in replay_specs:
         share = spec.weight / total_weight
-        train_budget = int(round(target_replay_tokens * share))
-        val_budget = int(round(effective_val_tokens * share))
+        stats = _collect_replay(
+            spec, iter_replay_records(spec, hf_token=hf_token), decontam, min_doc_chars,
+            all_train, replay_val, round(target_replay_tokens * share), round(effective_val_tokens * share),
+        )
+        source_stats[spec.name] = stats
+        total_decontaminated += stats["decontaminated"]
 
-        collected_train_tokens = 0
-        collected_val_tokens = 0
-        kept_train = 0
-        kept_val = 0
-        decontam_hits = 0
-        short_skipped = 0
-
-        for text in iter_replay_records(spec, hf_token=hf_token):
-            if collected_train_tokens >= train_budget and collected_val_tokens >= val_budget:
-                break
-            if len(text) < min_doc_chars:
-                short_skipped += 1
-                continue
-            if decontam.is_contaminated(text):
-                decontam_hits += 1
-                total_decontaminated += 1
-                continue
-
-            est = estimate_tokens(text)
-            record = {
-                "text": text,
-                "source": spec.name,
-                "view": "replay",
-                "cluster_id": None,
-                "est_tokens": est,
-                "val_group": spec.val_group,
-            }
-            if collected_val_tokens < val_budget:
-                replay_val.append(record)
-                collected_val_tokens += est
-                kept_val += 1
-            elif collected_train_tokens < train_budget:
-                replay_train.append(record)
-                collected_train_tokens += est
-                kept_train += 1
-
-        source_stats[spec.name] = {
-            "train_records": kept_train,
-            "train_tokens": collected_train_tokens,
-            "val_records": kept_val,
-            "val_tokens": collected_val_tokens,
-            "decontaminated": decontam_hits,
-            "short_skipped": short_skipped,
-        }
-
-    all_train = list(domain_records) + replay_train
     rng = random.Random(seed)
     rng.shuffle(all_train)
     rng.shuffle(replay_val)
@@ -496,21 +489,8 @@ def mix_replay_corpus(
     out_general_val.parent.mkdir(parents=True, exist_ok=True)
     out_manifest.parent.mkdir(parents=True, exist_ok=True)
 
-    train_chars = 0
-    train_tokens = 0
-    with out_train.open("w", encoding="utf-8", newline="\n") as f:
-        for row in all_train:
-            train_chars += len(row["text"])
-            train_tokens += row["est_tokens"]
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-
-    val_chars = 0
-    val_tokens_actual = 0
-    with out_general_val.open("w", encoding="utf-8", newline="\n") as f:
-        for row in replay_val:
-            val_chars += len(row["text"])
-            val_tokens_actual += row["est_tokens"]
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    train_chars, train_tokens = _write_split(out_train, all_train)
+    val_chars, val_tokens_actual = _write_split(out_general_val, replay_val)
 
     actual_domain_ratio = round(domain_tokens / train_tokens, 4) if train_tokens > 0 else 0.0
     train_sha = sha256_file(out_train)
@@ -531,9 +511,9 @@ def mix_replay_corpus(
         "train_records": len(all_train),
         "train_chars": train_chars,
         "train_est_tokens": train_tokens,
-        "domain_records": len(domain_records),
+        "domain_records": domain_count,
         "domain_est_tokens": domain_tokens,
-        "replay_train_records": len(replay_train),
+        "replay_train_records": len(all_train) - domain_count,
         "replay_train_est_tokens": train_tokens - domain_tokens,
         "actual_domain_ratio": actual_domain_ratio,
         "general_val_records": len(replay_val),

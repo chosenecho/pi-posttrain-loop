@@ -5,17 +5,20 @@ import { asObject, nonEmpty, parseJson } from "../shared/schema.js";
 import type { SftProfile } from "../shared/types.js";
 import type { DpoHistoryTurn, DpoPairWinner } from "./store/index.js";
 
-export interface DpoScreenContext {
+interface JudgeContext {
   readonly sourceProfile: SftProfile;
   readonly history: readonly DpoHistoryTurn[];
   readonly question: string;
   readonly materialExcerpt: string;
   readonly goldAnswer: string;
+  /** Decoupled skill injected via user JSON input. */
+  readonly skill?: string;
+}
+
+export interface DpoScreenContext extends JudgeContext {
   /** Stripped final answer ONLY (never include `<think>`). */
   readonly candidateAnswer: string;
   readonly ruleIssues: readonly string[];
-  /** Decoupled skill injected via user JSON input. */
-  readonly skill?: string;
 }
 
 export interface DpoScreenDecision {
@@ -27,18 +30,11 @@ export interface DpoScreenDecision {
   readonly reason: string;
 }
 
-export interface DpoPairwiseContext {
-  readonly sourceProfile: SftProfile;
-  readonly history: readonly DpoHistoryTurn[];
-  readonly question: string;
-  readonly materialExcerpt: string;
-  readonly goldAnswer: string;
+export interface DpoPairwiseContext extends JudgeContext {
   /** Stripped final answer A ONLY (never include `<think>`). */
   readonly answerA: string;
   /** Stripped final answer B ONLY (never include `<think>`). */
   readonly answerB: string;
-  /** Decoupled skill injected via user JSON input. */
-  readonly skill?: string;
 }
 
 export type DpoPairwiseMargin = "clear_win" | "slight_win" | "tie";
@@ -101,16 +97,22 @@ export function parseDpoPairwiseDecision(raw: string): DpoPairwiseDecision {
   };
 }
 
-export const dpoScreenRole = defineRole<DpoScreenContext, DpoScreenDecision>({
-  id: "dpo.screen",
-  prompt: { kind: "file", path: join(DEFAULT_DPO_PROMPTS_DIR, "screen.md"), label: "dpo.screen 系统提示词" },
-  toPayload: (ctx) => ({
+function judgePayload(ctx: JudgeContext) {
+  return {
     ...(ctx.skill ? { skill: ctx.skill } : {}),
     sourceProfile: ctx.sourceProfile,
     ...(ctx.history.length > 0 ? { history: ctx.history } : {}),
     question: ctx.question,
     ...(ctx.materialExcerpt ? { materialExcerpt: ctx.materialExcerpt } : {}),
     ...(ctx.goldAnswer ? { referenceAnchor: ctx.goldAnswer } : {}),
+  };
+}
+
+export const dpoScreenRole = defineRole<DpoScreenContext, DpoScreenDecision>({
+  id: "dpo.screen",
+  prompt: { kind: "file", path: join(DEFAULT_DPO_PROMPTS_DIR, "screen.md"), label: "dpo.screen 系统提示词" },
+  toPayload: (ctx) => ({
+    ...judgePayload(ctx),
     candidateAnswer: ctx.candidateAnswer,
     ruleIssues: ctx.ruleIssues,
   }),
@@ -121,12 +123,7 @@ export const dpoPairwiseRole = defineRole<DpoPairwiseContext, DpoPairwiseDecisio
   id: "dpo.pairwise",
   prompt: { kind: "file", path: join(DEFAULT_DPO_PROMPTS_DIR, "pairwise.md"), label: "dpo.pairwise 系统提示词" },
   toPayload: (ctx) => ({
-    ...(ctx.skill ? { skill: ctx.skill } : {}),
-    sourceProfile: ctx.sourceProfile,
-    ...(ctx.history.length > 0 ? { history: ctx.history } : {}),
-    question: ctx.question,
-    ...(ctx.materialExcerpt ? { materialExcerpt: ctx.materialExcerpt } : {}),
-    ...(ctx.goldAnswer ? { referenceAnchor: ctx.goldAnswer } : {}),
+    ...judgePayload(ctx),
     answerA: ctx.answerA,
     answerB: ctx.answerB,
   }),

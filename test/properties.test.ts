@@ -11,6 +11,7 @@ import { isFormalTrainingRun } from "../src/sft/export-policy.js";
 import { getSftStatus } from "../src/sft/workflows.js";
 import { ALL_SFT_PROFILES } from "../src/shared/types.js";
 import { clusterAndDedupDocs } from "../src/ingest/cluster.js";
+import { decidePair, selectPairCandidates, type ScreenedCandidate } from "../src/dpo/pairing.js";
 import { splitThinkAndAnswer } from "../src/dpo/rules.js";
 import { sha256Hex } from "../src/shared/utils.js";
 import { populateSftExportFixture } from "./fixtures/sft-export.js";
@@ -204,4 +205,39 @@ test("status counts material rows by SHA and profile without fetching any text",
   } finally {
     db.close();
   }
+});
+
+test("DPO selects the first best eligible answer and only accepts a consistent eligible winner", () => {
+  const screen = fc.record({
+    eligibleChosen: fc.boolean(), score: fc.integer({ min: 0, max: 100 }), aiTone: fc.constantFrom(0 as const, 1 as const, 2 as const),
+    hedging: fc.boolean(), stanceOk: fc.boolean(), hallucinated: fc.boolean(), reason: fc.constant("fixture"),
+  });
+  const vote = fc.record({
+    winner: fc.constantFrom("A" as const, "B" as const, "tie" as const), margin: fc.constantFrom("clear_win" as const, "slight_win" as const, "tie" as const),
+    reason: fc.constant("fixture"),
+  });
+  fc.assert(fc.property(fc.array(screen, { minLength: 2, maxLength: 16 }), vote, vote, fc.boolean(),
+    (screens, forward, reverse, allowSlight) => {
+      const pool: ScreenedCandidate[] = screens.map((screen, id) => ({ sample: { id, answerText: "" }, screen }));
+      const pair = selectPairCandidates(pool, 15);
+      const hi = pool.filter(c => c.screen.eligibleChosen).sort((a, b) => b.screen.score - a.screen.score)[0];
+      if (!hi) return assert.equal(pair, null);
+
+      const others = pool.filter(c => c !== hi);
+      const penalty = ({ screen: s }: ScreenedCandidate) =>
+        2 * Number(s.hedging) + 2 * Number(s.aiTone === 2) + Number(!s.stanceOk);
+      const bad = others.filter(c => !c.screen.eligibleChosen || c.screen.hallucinated || penalty(c) > 0);
+      const lowest = (a: ScreenedCandidate, b: ScreenedCandidate) => a.screen.score - b.screen.score;
+      const lo = bad.sort((a, b) => penalty(b) - penalty(a) || lowest(a, b))[0] ?? others.sort(lowest)[0]!;
+      if (!bad.length && hi.screen.score - lo.screen.score < 15) return assert.equal(pair, null);
+      assert.deepEqual(pair, { hi, lo });
+
+      const result = decidePair(hi, lo, forward, reverse, allowSlight);
+      const winner = forward.winner === "A" ? hi : lo;
+      const votesAgree = forward.winner !== "tie" && reverse.winner !== "tie" && forward.winner !== reverse.winner;
+      const clear = [forward, reverse].filter(v => v.margin === "clear_win").length;
+      assert.equal(result.consistent, votesAgree && winner.screen.eligibleChosen);
+      assert.equal(result.decision === "accept", result.consistent && clear >= (allowSlight ? 1 : 2));
+      if (result.consistent) assert.equal(result.chosenSampleId, winner.sample.id);
+    }));
 });

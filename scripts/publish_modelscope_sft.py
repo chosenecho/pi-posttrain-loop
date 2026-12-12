@@ -22,12 +22,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-# Reuse security & validation primitives from scripts/publish_modelscope.py
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-import publish_modelscope as base  # noqa: E402
+import modelscope_release as base  # noqa: E402
 
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_RELEASE_DIR = REPO_ROOT / "output" / "modelscope-sft-release"
@@ -73,9 +72,6 @@ def _est_tokens(text: str) -> int:
 
 
 def validate_sft_jsonl(path: Path, label: str) -> dict[str, Any]:
-    if not path.is_file():
-        base.fail(label, "missing_file")
-
     lines = 0
     total_turns = 0
     turn_dist: dict[str, int] = {}
@@ -96,94 +92,82 @@ def validate_sft_jsonl(path: Path, label: str) -> dict[str, Any]:
     est_tokens_list: list[int] = []
     total_chars = 0
 
-    with path.open("r", encoding="utf-8") as fh:
-        for line_no, raw_line in enumerate(fh, start=1):
-            stripped = raw_line.strip()
-            if not stripped:
-                base.fail(label, "empty_line", line_no)
-            obj = base.parse_json(stripped, label, line_no)
-            if not isinstance(obj, dict):
-                base.fail(label, "non_object_row", line_no)
+    for line_no, stripped, obj in base.dataset_rows(path, label, {"messages"}, ALLOWED_TOP_KEYS):
+        messages = obj["messages"]
+        if not isinstance(messages, list) or len(messages) < 2:
+            base.fail(label, "invalid_messages", line_no)
 
-            keys = set(obj.keys())
-            if "messages" not in keys or not keys.issubset(ALLOWED_TOP_KEYS):
-                base.fail(label, "unexpected_schema_keys", line_no)
+        declared_fams: set[str] = set()
+        if "tools" in obj:
+            tools = obj["tools"]
+            if not isinstance(tools, list) or len(tools) == 0:
+                base.fail(label, "invalid_tools", line_no)
+            samples_with_tools += 1
+            for td in tools:
+                fn = td.get("function") if isinstance(td, dict) else None
+                fn_name = fn.get("name") if isinstance(fn, dict) else None
+                if isinstance(fn_name, str) and fn_name:
+                    declared_fams.add(_tool_family(fn_name))
+        for fam in declared_fams:
+            tool_family_declared[fam] = tool_family_declared.get(fam, 0) + 1
 
-            messages = obj["messages"]
-            if not isinstance(messages, list) or len(messages) < 2:
-                base.fail(label, "invalid_messages", line_no)
+        user_turns = 0
+        sample_has_tool_call = False
+        called_fams: set[str] = set()
+        sample_assistant_chars = 0
+        sample_total_chars = 0
 
-            declared_fams: set[str] = set()
-            if "tools" in obj:
-                tools = obj["tools"]
-                if not isinstance(tools, list) or len(tools) == 0:
-                    base.fail(label, "invalid_tools", line_no)
-                samples_with_tools += 1
-                for td in tools:
-                    fn = td.get("function") if isinstance(td, dict) else None
-                    fn_name = fn.get("name") if isinstance(fn, dict) else None
-                    if isinstance(fn_name, str) and fn_name:
-                        declared_fams.add(_tool_family(fn_name))
-            for fam in declared_fams:
-                tool_family_declared[fam] = tool_family_declared.get(fam, 0) + 1
+        for msg in messages:
+            if not isinstance(msg, dict):
+                base.fail(label, "invalid_message_item", line_no)
+            role = msg.get("role")
+            if role not in ALLOWED_ROLES:
+                base.fail(label, "invalid_role", line_no)
+            content = msg.get("content")
+            if content is not None:
+                if not isinstance(content, str):
+                    base.fail(label, "invalid_content_type", line_no)
+                sample_total_chars += len(content)
+            if role == "user":
+                user_turns += 1
+            elif role == "assistant":
+                tcalls = msg.get("tool_calls")
+                if isinstance(tcalls, list) and len(tcalls) > 0:
+                    sample_has_tool_call = True
+                    tool_call_count += len(tcalls)
+                    for tc in tcalls:
+                        fn = tc.get("function") if isinstance(tc, dict) else None
+                        fn_name = fn.get("name") if isinstance(fn, dict) else None
+                        if isinstance(fn_name, str) and fn_name:
+                            tool_name_counts[fn_name] = tool_name_counts.get(fn_name, 0) + 1
+                            called_fams.add(_tool_family(fn_name))
+                elif isinstance(content, str):
+                    sample_assistant_chars += len(content)
 
-            user_turns = 0
-            sample_has_tool_call = False
-            called_fams: set[str] = set()
-            sample_assistant_chars = 0
-            sample_total_chars = 0
+        if user_turns < 1:
+            base.fail(label, "missing_user_turn", line_no)
 
-            for msg in messages:
-                if not isinstance(msg, dict):
-                    base.fail(label, "invalid_message_item", line_no)
-                role = msg.get("role")
-                if role not in ALLOWED_ROLES:
-                    base.fail(label, "invalid_role", line_no)
-                content = msg.get("content")
-                if content is not None:
-                    if not isinstance(content, str):
-                        base.fail(label, "invalid_content_type", line_no)
-                    sample_total_chars += len(content)
-                if role == "user":
-                    user_turns += 1
-                elif role == "assistant":
-                    tcalls = msg.get("tool_calls")
-                    if isinstance(tcalls, list) and len(tcalls) > 0:
-                        sample_has_tool_call = True
-                        tool_call_count += len(tcalls)
-                        for tc in tcalls:
-                            fn = tc.get("function") if isinstance(tc, dict) else None
-                            fn_name = fn.get("name") if isinstance(fn, dict) else None
-                            if isinstance(fn_name, str) and fn_name:
-                                tool_name_counts[fn_name] = tool_name_counts.get(fn_name, 0) + 1
-                                called_fams.add(_tool_family(fn_name))
-                    elif isinstance(content, str):
-                        sample_assistant_chars += len(content)
+        for fam in called_fams:
+            tool_family_called[fam] = tool_family_called.get(fam, 0) + 1
 
-            if user_turns < 1:
-                base.fail(label, "missing_user_turn", line_no)
-
-            for fam in called_fams:
-                tool_family_called[fam] = tool_family_called.get(fam, 0) + 1
-
-            lines += 1
-            total_turns += user_turns
-            tkey = str(user_turns)
-            turn_dist[tkey] = turn_dist.get(tkey, 0) + 1
-            if sample_has_tool_call:
-                samples_with_tool_calls += 1
-            assistant_chars_list.append(sample_assistant_chars)
-            assistant_chars_total += sample_assistant_chars
-            if sample_assistant_chars < 600:
-                assistant_char_buckets["short_lt600"] += sample_assistant_chars
-            elif sample_assistant_chars < 1800:
-                assistant_char_buckets["med_600_1800"] += sample_assistant_chars
-            elif sample_assistant_chars < 3500:
-                assistant_char_buckets["long_1800_3500"] += sample_assistant_chars
-            else:
-                assistant_char_buckets["xlong_ge3500"] += sample_assistant_chars
-            est_tokens_list.append(_est_tokens(stripped))
-            total_chars += sample_total_chars
+        lines += 1
+        total_turns += user_turns
+        tkey = str(user_turns)
+        turn_dist[tkey] = turn_dist.get(tkey, 0) + 1
+        if sample_has_tool_call:
+            samples_with_tool_calls += 1
+        assistant_chars_list.append(sample_assistant_chars)
+        assistant_chars_total += sample_assistant_chars
+        if sample_assistant_chars < 600:
+            assistant_char_buckets["short_lt600"] += sample_assistant_chars
+        elif sample_assistant_chars < 1800:
+            assistant_char_buckets["med_600_1800"] += sample_assistant_chars
+        elif sample_assistant_chars < 3500:
+            assistant_char_buckets["long_1800_3500"] += sample_assistant_chars
+        else:
+            assistant_char_buckets["xlong_ge3500"] += sample_assistant_chars
+        est_tokens_list.append(_est_tokens(stripped))
+        total_chars += sample_total_chars
 
     if lines == 0:
         base.fail(label, "empty_dataset")
@@ -792,49 +776,15 @@ def scan_release_sft(
         release_dir / "data/sft/self-cognition.jsonl", "data/sft/self-cognition.jsonl"
     )
 
-    # Verify SHA256SUMS.txt matches actual packaged files
-    sha_text = (release_dir / "manifests/SHA256SUMS.txt").read_text(encoding="utf-8").strip().splitlines()
-    expected_sha = {
-        rel: sha256_file(release_dir / rel) for rel in CHECKSUM_FILES
-    }
-    parsed_sha: dict[str, str] = {}
-    for line in sha_text:
-        parts = line.split("  ", 1)
-        if len(parts) != 2:
-            base.fail("manifests/SHA256SUMS.txt", "invalid_checksum_line")
-        parsed_sha[parts[1]] = parts[0]
-    if parsed_sha != expected_sha:
-        base.fail("manifests/SHA256SUMS.txt", "checksum_mismatch")
-
-    pii_hits: list[dict[str, Any]] = []
-    for path in files:
-        label = path.relative_to(release_dir).as_posix()
-        if label.endswith(".jsonl"):
-            with path.open("r", encoding="utf-8") as fh:
-                for line_no, raw_line in enumerate(fh, start=1):
-                    obj = base.parse_json(raw_line.strip(), label, line_no)
-                    try:
-                        base.scan_value(obj, label, line_no, "$", reviews, secrets, paths=True)
-                    except base.ReleaseValidationError as exc:
-                        msg = str(exc)
-                        if allow_pii_in_corpus and any(
-                            f"type={cat}" in msg for cat in ("email", "cn_mobile", "cn_id")
-                        ):
-                            pii_hits.append({"label": label, "line": line_no, "detail": msg})
-                        else:
-                            raise
-        elif label.endswith(".json"):
-            obj = base.parse_json(path.read_text(encoding="utf-8"), label, 1)
-            base.scan_value(obj, label, 1, "$", reviews, secrets, paths=True)
-        else:
-            for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-                base.scan_string(raw_line, label, line_no, "$", reviews, secrets, paths=True)
-
+    base.verify_dataset_checksums(release_dir, CHECKSUM_FILES, allow_blank_lines=False)
+    hits, examples = base.scan_dataset_files(
+        release_dir, files, reviews, secrets, allow_pii_in_corpus=allow_pii_in_corpus, object_manifests=False,
+    )
     return {
         "train": train_stats,
         "self_cognition": sc_stats,
-        "pii_hits_ignored": len(pii_hits),
-        "pii_hit_samples": pii_hits[:10],
+        "pii_hits_ignored": hits,
+        "pii_hit_samples": examples,
     }
 
 
@@ -871,14 +821,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     )
 
     print(f"[4/6] Assembling manifests & README at {release_dir} ...")
-    (release_dir / "manifests/sft-manifest.json").write_text(
-        json.dumps(clean_manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    (release_dir / "manifests/db-state-summary.json").write_text(
-        json.dumps(db_summary, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    base.write_manifest(release_dir / "manifests/sft-manifest.json", clean_manifest)
+    base.write_manifest(release_dir / "manifests/db-state-summary.json", db_summary)
 
     readme_path = release_dir / "README.md"
     if not (args.keep_readme and readme_path.exists()):
@@ -892,10 +836,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         readme_path.write_text(readme_text, encoding="utf-8")
 
     print("[5/6] Writing manifests/SHA256SUMS.txt ...")
-    sum_lines = [f"{sha256_file(release_dir / rel)}  {rel}" for rel in CHECKSUM_FILES]
-    (release_dir / "manifests/SHA256SUMS.txt").write_text(
-        "\n".join(sum_lines) + "\n", encoding="utf-8"
-    )
+    base.write_checksums(release_dir, CHECKSUM_FILES)
 
     print("[6/6] Running final strict release verification & security scan...")
     summary = scan_release_sft(
@@ -974,56 +915,20 @@ def cmd_upload(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Prepare and publish standalone Weimingzi SFT dataset to ModelScope."
+    return base.release_parser(
+        title="standalone Weimingzi SFT dataset", kind="SFT",
+        release_dir=DEFAULT_RELEASE_DIR, sources=DEFAULT_SOURCES,
+        prepare=cmd_prepare, upload=cmd_upload,
+        repo_id="chosenecho/weimingzi-sft",
+        allow_corpus_review=True,
+        chinese_name="pi-posttrain-loop 未明子多轮监督微调（SFT）数据集",
+        description="Multi-turn Chinese philosophy/social-theory SFT dataset across 7 profiles (25,681 dialogues with generalized tool declarations), formatted for ms-swift.",
+        commit_message="Upload Weimingzi 7-profile SFT dataset (train.jsonl + manifests + db-state-summary)",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    p_prep = subparsers.add_parser("prepare", help="Validate and assemble local ModelScope SFT release folder")
-    p_prep.add_argument("--release-dir", default=str(DEFAULT_RELEASE_DIR))
-    p_prep.add_argument("--repo-id", default="chosenecho/weimingzi-sft", help="Target namespace/dataset-name for README")
-    p_prep.add_argument("--keep-readme", action="store_true", help="Do not overwrite an existing README.md")
-    p_prep.add_argument("--privacy-review", help="External JSON v1 approvals for reviewable PII hits")
-    p_prep.add_argument("--allow-pii-in-corpus", action="store_true", help="Allow public-transcript PII hits after review")
-    p_prep.add_argument("--train", default=str(DEFAULT_SOURCES["train"]))
-    p_prep.add_argument("--self-cognition", default=str(DEFAULT_SOURCES["self_cognition"]))
-    p_prep.add_argument("--manifest", default=str(DEFAULT_SOURCES["manifest"]))
-    p_prep.add_argument("--db", default=str(DEFAULT_SOURCES["db"]))
-    p_prep.set_defaults(func=cmd_prepare)
-
-    p_up = subparsers.add_parser("upload", help="Create (optional) and upload SFT release folder to ModelScope")
-    p_up.add_argument("--repo-id", required=True, help="Target dataset ID: <namespace>/<dataset-name>")
-    p_up.add_argument("--release-dir", default=str(DEFAULT_RELEASE_DIR))
-    p_up.add_argument("--visibility", choices=["public", "private"], default="public")
-    p_up.add_argument("--license", default="Other", help="ModelScope license identifier (default: Other)")
-    p_up.add_argument("--chinese-name", default="pi-posttrain-loop 未明子多轮监督微调（SFT）数据集")
-    p_up.add_argument(
-        "--description",
-        default="Multi-turn Chinese philosophy/social-theory SFT dataset across 7 profiles (25,681 dialogues with generalized tool declarations), formatted for ms-swift.",
-    )
-    p_up.add_argument("--create", action="store_true", help="Create the ModelScope dataset repo if it does not exist")
-    p_up.add_argument("--revision", default="master")
-    p_up.add_argument("--commit-message", default="Upload Weimingzi 7-profile SFT dataset (train.jsonl + manifests + db-state-summary)")
-    p_up.add_argument("--token", default=None, help="ModelScope Access Token (prefer MODELSCOPE_API_TOKEN env var)")
-    p_up.add_argument("--dry-run", action="store_true", help="Verify package and print upload plan without network calls")
-    p_up.add_argument("--privacy-review", help="External JSON v1 approvals for reviewable PII hits")
-    p_up.add_argument("--allow-pii-in-corpus", action="store_true", help="Allow public-transcript PII hits after review")
-    p_up.set_defaults(func=cmd_upload)
-
-    return parser
 
 
 def main() -> int:
-    parser = build_parser()
-    args = parser.parse_args()
-    try:
-        return args.func(args)
-    except base.ReleaseValidationError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    except Exception as exc:
-        print(f"publish_sft: error={type(exc).__name__}: {exc}", file=sys.stderr)
-        return 1
+    return base.standalone_main(build_parser(), "sft")
 
 
 if __name__ == "__main__":

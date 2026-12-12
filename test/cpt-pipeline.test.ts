@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -693,4 +694,45 @@ test("v3_synthesis workflow clusters Tier-A v2_notes, excludes heldout upfront, 
   assert.equal(synthRes.errors, 0);
   assert.equal(sawRevise, true);
   assert.match(await readFile(reviewMd, "utf8"), /CPT 跨篇主题综述盲审稿/);
+});
+
+test("CPT retries parse errors independently of the revision budget and records every attempt", async t => {
+  const dbPath = join(await tempDir(t, "cpt-retry-"), "test.sqlite");
+  const store = new CptStore(dbPath);
+  try {
+    store.insertMaterials([{
+      videoId: "fixture", videoKey: "fixture", clusterId: "fixture", sourceGroup: "mock",
+      title: "社会实践", uploadDate: "2024-01-01", content: "劳动与社会实践。".repeat(100),
+    }]);
+  } finally {
+    store.close();
+  }
+  const revise = JSON.stringify({ decision: "revise", issues: ["短"], feedback: "补充论据" });
+  const tierA = JSON.stringify({ tier: "A", topics: ["社会"], reason: "fixture" });
+  const replies = ["bad json", tierA, "短", revise, "第二稿", revise];
+  const calls: Record<string, unknown>[] = [];
+  const options = {
+    dbPath, callMaxAttempts: 2, callRetryDelayMs: 0,
+    client: {
+      async execute({ input }: { input: Record<string, unknown> }) {
+        calls.push(input);
+        return { text: replies.shift()!, toolSteps: [], toolAttempts: [], durationMs: 1 };
+      },
+    },
+  };
+  const tier = await runCptTierWorkflow(options);
+  assert.equal(tier.llmTiered, 1);
+  const rewrite = await runCptRewriteWorkflow({ ...options, view: "v1_essay", maxRevisions: 1, useLlmJudge: true });
+  assert.deepEqual([rewrite.dropped, rewrite.errors, rewrite.totalWindowsProcessed], [1, 0, 2]);
+  assert.deepEqual(calls[0], calls[1]);
+  assert.equal(calls[4]?.previousOutput, "短");
+  assert.equal(calls[4]?.feedback, "补充论据");
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const statuses = (sql: string) => db.prepare(sql).all().map(row => row.status);
+    assert.deepEqual(statuses("SELECT status FROM model_calls ORDER BY id"), ["error", ...Array(5).fill("completed")]);
+    assert.deepEqual(statuses("SELECT status FROM rewrites ORDER BY id"), ["revise", "revise"]);
+  } finally {
+    db.close();
+  }
 });

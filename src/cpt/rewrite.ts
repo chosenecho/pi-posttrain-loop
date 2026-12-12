@@ -1,19 +1,14 @@
 import { resolve } from "node:path";
-import { callRole, type PiClient } from "../engine/index.js";
-import { combineSignals, isOperationAborted, rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
+import type { PiClient } from "../engine/index.js";
+import { combineSignals, isOperationAborted, throwIfAborted } from "../shared/cancellation.js";
 import { writeOutputFile } from "../shared/cli-helpers.js";
 import { runConcurrentPool } from "../shared/concurrency.js";
 import { protectedDatabaseFiles, resolveAndValidateOutputPlan } from "../shared/output-plan.js";
 import { DEFAULT_CPT_DB } from "../shared/paths.js";
 import { bindRolePrompt } from "../shared/prompt-loader.js";
 import { publicErrorMessage, toPublicError } from "../shared/public-error.js";
-import {
-  DEFAULT_CALL_MAX_ATTEMPTS,
-  DEFAULT_CALL_RETRY_DELAY_MS,
-  runWithRetry,
-  validateCallMaxAttempts,
-  validateCallRetryDelayMs,
-} from "../shared/retry.js";
+import { resolveCallRetry } from "../shared/retry.js";
+import { createCptCaller, runRevisions } from "./generation.js";
 import { nonEmpty, validateConcurrency } from "../shared/schema.js";
 import { createCptClient, loadCptRewriteAssets, readCptEngineConfigs } from "./assets.js";
 import { formatCptReviewMarkdown } from "./review.js";
@@ -94,8 +89,7 @@ export async function runCptRewriteWorkflow(
     options.tiers && options.tiers.length > 0 ? [...options.tiers] : defaultTiersForView(view);
   const maxRevisions = validateMaxRevisions(options.maxRevisions ?? 2);
   const concurrency = validateConcurrency(options.concurrency ?? 6);
-  const callMaxAttempts = validateCallMaxAttempts(options.callMaxAttempts ?? DEFAULT_CALL_MAX_ATTEMPTS);
-  const callRetryDelayMs = validateCallRetryDelayMs(options.callRetryDelayMs ?? DEFAULT_CALL_RETRY_DELAY_MS);
+  const retry = resolveCallRetry(options);
   const longThreshold = options.longThreshold ?? DEFAULT_LONG_DOC_THRESHOLD;
   const windowChars = options.windowChars ?? DEFAULT_WINDOW_TARGET_CHARS;
   const useLlmJudge = options.useLlmJudge ?? true;
@@ -187,10 +181,7 @@ export async function runCptRewriteWorkflow(
       ],
     });
 
-    let passed = 0;
-    let dropped = 0;
-    let draftOnly = 0;
-    let errors = 0;
+    const counts = { passed: 0, dropped: 0, draftOnly: 0, errors: 0 };
     let totalWindowsProcessed = 0;
 
     if (!isLlmView) {
@@ -214,10 +205,11 @@ export async function runCptRewriteWorkflow(
           ruleChecks: { ...ruleResult.metrics, issues: ruleResult.issues, passed: ruleResult.passed },
         });
         totalWindowsProcessed += 1;
-        if (ruleResult.passed) passed++;
-        else dropped++;
+        if (ruleResult.passed) counts.passed++;
+        else counts.dropped++;
       }
     } else {
+      const call = createCptCaller(store, runId, client!, retry);
       await runConcurrentPool(
         selected,
         concurrency,
@@ -231,218 +223,72 @@ export async function runCptRewriteWorkflow(
           const sourceBodyChars = stripLeadingTitleLine(material.content).length;
           const judgeSource = buildJudgeSourceText(material.content);
 
-          let previousOutput: string | undefined;
-          let feedback: string | undefined;
-
-          try {
-            for (let rev = 0; rev <= maxRevisions; rev++) {
+          await runRevisions(counts, maxRevisions, workerSignal, async (rev, previous) => {
+            // Short revisions can be rewritten in one pass even if the source was split.
+            const previousLength = previous?.previousOutput.length ?? 0;
+            const combine = windows.length > 1 && previousLength > 0 && previousLength <= 28_000;
+            const parts = combine ? [{ index: 1, total: 1, text: judgeSource }] : windows;
+            const outputs: string[] = [];
+            for (const win of parts) {
               throwIfAborted(workerSignal);
-              let draft = "";
-
-              if (windows.length === 1 || (rev > 0 && previousOutput && previousOutput.length <= 28_000)) {
-                const sourceText = windows.length === 1 ? windows[0]!.text : judgeSource;
-                draft = await runWithRetry({
-                  usageRef: [runId, material.id],
-                  maxAttempts: callMaxAttempts,
-                  delayMs: callRetryDelayMs,
-                  signal: workerSignal,
-                  run: async (_attempt, attemptSignal) => {
-                    const callId = store.startModelCall({
-                      runId,
-                      role: "rewrite",
-                      materialId: material.id,
-                      inputRefs: {
-                        view,
-                        rev,
-                        windowIndex: 1,
-                        totalWindows: 1,
-                        videoId: material.video_id,
-                      },
-                    });
-                    try {
-                      const ctx = {
-                        view,
-                        title: material.title,
-                        series,
-                        uploadDate: material.upload_date,
-                        windowIndex: 1,
-                        totalWindows: 1,
-                        sourceText,
-                        ...(previousOutput !== undefined && feedback !== undefined
-                          ? { previousOutput, feedback }
-                          : {}),
-                        skill: assets!.skills.rewrite.body,
-                      };
-                      const res = await callRole(client!, boundRewriteRole!, ctx, { signal: attemptSignal });
-                      const parsed = boundRewriteRole!.parse(res.text, ctx);
-                      store.finishModelCall(callId, "completed", res.text);
-                      return parsed;
-                    } catch (err) {
-                      const status = isOperationAborted(err) || attemptSignal?.aborted ? "interrupted" : "error";
-                      store.finishModelCall(callId, status, null, publicErrorMessage(toPublicError(err)));
-                      throw err;
-                    }
-                  },
-                });
-                totalWindowsProcessed += 1;
-              } else {
-                const windowOutputs: string[] = [];
-                for (const win of windows) {
-                  throwIfAborted(workerSignal);
-                  const prevCtx =
-                    windowOutputs.length > 0
-                      ? extractContinuationContext(windowOutputs[windowOutputs.length - 1]!)
-                      : undefined;
-                  const winText = await runWithRetry({
-                    usageRef: [runId, material.id],
-                    maxAttempts: callMaxAttempts,
-                    delayMs: callRetryDelayMs,
-                    signal: workerSignal,
-                    run: async (_attempt, attemptSignal) => {
-                      const callId = store.startModelCall({
-                        runId,
-                        role: "rewrite",
-                        materialId: material.id,
-                        inputRefs: {
-                          view,
-                          rev,
-                          windowIndex: win.index,
-                          totalWindows: win.total,
-                          videoId: material.video_id,
-                        },
-                      });
-                      try {
-                        const ctx = {
-                          view,
-                          title: material.title,
-                          series,
-                          uploadDate: material.upload_date,
-                          windowIndex: win.index,
-                          totalWindows: win.total,
-                          ...(prevCtx ? { previousContext: prevCtx } : {}),
-                          sourceText: win.text,
-                          ...(feedback !== undefined ? { previousOutput: "", feedback } : {}),
-                          skill: assets!.skills.rewrite.body,
-                        };
-                        const res = await callRole(client!, boundRewriteRole!, ctx, { signal: attemptSignal });
-                        const parsed = boundRewriteRole!.parse(res.text, ctx);
-                        store.finishModelCall(callId, "completed", res.text);
-                        return parsed;
-                      } catch (err) {
-                        const status = isOperationAborted(err) || attemptSignal?.aborted ? "interrupted" : "error";
-                        store.finishModelCall(callId, status, null, publicErrorMessage(toPublicError(err)));
-                        throw err;
-                      }
-                    },
-                  });
-                  windowOutputs.push(winText);
-                  totalWindowsProcessed += 1;
-                }
-                draft = windowOutputs.join("\n\n");
-              }
-
-              const ruleResult = checkRewriteRules({
+              const context = outputs.length ? extractContinuationContext(outputs.at(-1)!) : undefined;
+              const position = { windowIndex: win.index, totalWindows: win.total };
+              const text = await call(boundRewriteRole!, {
                 view,
-                sourceChars: sourceBodyChars,
-                outputText: draft,
-                windowCount: windows.length,
-              });
-              const attemptNo = store.getNextRewriteAttemptNo(material.id, view);
-
-              if (!ruleResult.passed) {
-                const isLast = rev >= maxRevisions;
-                const ruleFeedback = `以下硬性规则未通过，请修复后输出完整新版：\n${ruleResult.issues.map((i) => `- ${i}`).join("\n")}`;
-                store.createRewrite({
-                  materialId: material.id,
-                  runId,
-                  view,
-                  attemptNo,
-                  status: isLast ? "drop" : "revise",
-                  content: draft,
-                  ruleChecks: { ...ruleResult.metrics, issues: ruleResult.issues, passed: false },
-                  judgeFeedback: ruleFeedback,
-                });
-                if (isLast) {
-                  dropped++;
-                  return;
-                }
-                previousOutput = draft;
-                feedback = ruleFeedback;
-                continue;
-              }
-
-              const rewriteId = store.createRewrite({
+                title: material.title,
+                series,
+                uploadDate: material.upload_date,
+                ...position,
+                ...(context ? { previousContext: context } : {}),
+                sourceText: win.text,
+                ...(previous && { previousOutput: parts.length === 1 ? previous.previousOutput : "", feedback: previous.feedback }),
+                skill: assets!.skills.rewrite.body,
+              }, {
+                role: "rewrite",
                 materialId: material.id,
-                runId,
-                view,
-                attemptNo,
-                status: "draft",
-                content: draft,
-                ruleChecks: { ...ruleResult.metrics, issues: [], passed: true },
-              });
-
-              if (!useLlmJudge || !boundJudgeRole) {
-                draftOnly++;
-                return;
-              }
-
-              const review = await runWithRetry({
-                usageRef: [runId, material.id],
-                maxAttempts: callMaxAttempts,
-                delayMs: callRetryDelayMs,
-                signal: workerSignal,
-                run: async (_attempt, attemptSignal) => {
-                  const callId = store.startModelCall({
-                    runId,
-                    role: "judge",
-                    materialId: material.id,
-                    rewriteId,
-                    inputRefs: { view, rev, videoId: material.video_id },
-                  });
-                  try {
-                    const ctx = {
-                      view,
-                      title: material.title,
-                      sourceText: judgeSource,
-                      candidateText: draft,
-                      ruleMetrics: ruleResult.metrics,
-                      skill: assets!.skills.judge?.body,
-                    };
-                    const res = await callRole(client!, boundJudgeRole, ctx, { signal: attemptSignal });
-                    const parsed = boundJudgeRole.parse(res.text, ctx);
-                    store.finishModelCall(callId, "completed", res.text);
-                    return parsed;
-                  } catch (err) {
-                    const status = isOperationAborted(err) || attemptSignal?.aborted ? "interrupted" : "error";
-                    store.finishModelCall(callId, status, null, publicErrorMessage(toPublicError(err)));
-                    throw err;
-                  }
-                },
-              });
-
-              store.recordRewriteJudge({
-                rewriteId,
-                verdict: review.decision,
-                issues: review.issues,
-                feedback: review.feedback,
-              });
-
-              if (review.decision === "pass") {
-                passed++;
-                return;
-              }
-              if (review.decision === "drop" || rev >= maxRevisions) {
-                dropped++;
-                return;
-              }
-
-              previousOutput = draft;
-              feedback = review.feedback;
+                inputRefs: { view, rev, ...position, videoId: material.video_id },
+              }, workerSignal);
+              outputs.push(text);
+              totalWindowsProcessed++;
             }
-          } catch (err) {
-            rethrowIfAborted(err, workerSignal);
-            errors++;
-          }
+
+            const draft = outputs.join("\n\n");
+            const { passed, issues, metrics } = checkRewriteRules({
+              view, sourceChars: sourceBodyChars, outputText: draft, windowCount: windows.length,
+            });
+            const ruleFeedback = passed ? undefined :
+              `以下硬性规则未通过，请修复后输出完整新版：\n${issues.map((i) => `- ${i}`).join("\n")}`;
+            const rewriteId = store.createRewrite({
+              materialId: material.id,
+              runId,
+              view,
+              attemptNo: store.getNextRewriteAttemptNo(material.id, view),
+              status: passed ? "draft" : rev >= maxRevisions ? "drop" : "revise",
+              content: draft,
+              ruleChecks: { ...metrics, issues, passed },
+              judgeFeedback: ruleFeedback,
+            });
+            if (ruleFeedback) return { previousOutput: draft, feedback: ruleFeedback };
+            if (!useLlmJudge || !boundJudgeRole) return "draft";
+
+            const review = await call(boundJudgeRole, {
+              view,
+              title: material.title,
+              sourceText: judgeSource,
+              candidateText: draft,
+              ruleMetrics: metrics,
+              skill: assets!.skills.judge?.body,
+            }, {
+              role: "judge",
+              materialId: material.id,
+              rewriteId,
+              inputRefs: { view, rev, videoId: material.video_id },
+            }, workerSignal);
+            store.recordRewriteJudge({
+              rewriteId, verdict: review.decision, issues: review.issues, feedback: review.feedback,
+            });
+            return review.decision === "revise" ? { previousOutput: draft, feedback: review.feedback } : review.decision;
+          });
         },
         { signal },
       );
@@ -455,7 +301,7 @@ export async function runCptRewriteWorkflow(
       const rows = store.listRewritesForReview({
         views: [view],
         runId,
-        statuses: passed > 0 ? ["pass"] : undefined,
+        statuses: counts.passed > 0 ? ["pass"] : undefined,
         limit: Math.max(20, selected.length),
       });
       reviewMd = await writeOutputFile(
@@ -470,10 +316,7 @@ export async function runCptRewriteWorkflow(
       view,
       tiers,
       selectedMaterials: selected.length,
-      passed,
-      dropped,
-      draftOnly,
-      errors,
+      ...counts,
       totalWindowsProcessed,
       ...(reviewMd ? { reviewMd } : {}),
     };

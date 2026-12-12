@@ -1,19 +1,14 @@
 import { resolve } from "node:path";
-import { callRole, type PiClient } from "../engine/index.js";
-import { combineSignals, isOperationAborted, rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
+import type { PiClient } from "../engine/index.js";
+import { combineSignals, isOperationAborted, throwIfAborted } from "../shared/cancellation.js";
 import { writeOutputFile } from "../shared/cli-helpers.js";
 import { runConcurrentPool } from "../shared/concurrency.js";
 import { protectedDatabaseFiles, resolveAndValidateOutputPlan } from "../shared/output-plan.js";
 import { DEFAULT_CPT_DB } from "../shared/paths.js";
 import { bindRolePrompt } from "../shared/prompt-loader.js";
 import { publicErrorMessage, toPublicError } from "../shared/public-error.js";
-import {
-  DEFAULT_CALL_MAX_ATTEMPTS,
-  DEFAULT_CALL_RETRY_DELAY_MS,
-  runWithRetry,
-  validateCallMaxAttempts,
-  validateCallRetryDelayMs,
-} from "../shared/retry.js";
+import { resolveCallRetry } from "../shared/retry.js";
+import { createCptCaller, runRevisions } from "./generation.js";
 import { nonEmpty, validateConcurrency } from "../shared/schema.js";
 import { createCptClient, loadCptSynthesizeAssets, readCptEngineConfigs } from "./assets.js";
 import { DEFAULT_HELDOUT_RATIO, DEFAULT_HELDOUT_SALT, isClusterHeldout, validateHoldoutRatio } from "./holdout.js";
@@ -204,8 +199,7 @@ export async function runCptSynthesizeWorkflow(
   const useLlmJudge = options.useLlmJudge ?? true;
   const maxRevisions = validateMaxRevisions(options.maxRevisions ?? 2);
   const concurrency = validateConcurrency(options.concurrency ?? 4);
-  const callMaxAttempts = validateCallMaxAttempts(options.callMaxAttempts ?? DEFAULT_CALL_MAX_ATTEMPTS);
-  const callRetryDelayMs = validateCallRetryDelayMs(options.callRetryDelayMs ?? DEFAULT_CALL_RETRY_DELAY_MS);
+  const retry = resolveCallRetry(options);
   const excludeHeldout = options.excludeHeldout ?? true;
   const heldoutRatio = validateHoldoutRatio(options.heldoutRatio ?? DEFAULT_HELDOUT_RATIO);
   const heldoutSalt = options.heldoutSalt ?? DEFAULT_HELDOUT_SALT;
@@ -322,11 +316,9 @@ export async function runCptSynthesizeWorkflow(
       skills: [assets.skills.synthesize.sha256, ...(assets.skills.judge ? [assets.skills.judge.sha256] : [])],
     });
 
-    let passed = 0;
-    let dropped = 0;
-    let draftOnly = 0;
-    let errors = 0;
+    const counts = { passed: 0, dropped: 0, draftOnly: 0, errors: 0 };
 
+    const call = createCptCaller(store, runId, client, retry);
     await runConcurrentPool(
       selected,
       concurrency,
@@ -337,151 +329,57 @@ export async function runCptSynthesizeWorkflow(
         const sourceBundle = buildSynthesisSourceBundle(plan);
         const judgeSource = buildJudgeSourceText(sourceBundle);
 
-        let previousOutput: string | undefined;
-        let feedback: string | undefined;
+        const { topicKey, topicTitle } = plan;
+        const sources = plan.sources.map(({ material, series, topics, rewrite }) => ({
+          title: material.title, series, uploadDate: material.upload_date, topics, notes: rewrite.content,
+        }));
 
-        try {
-          for (let rev = 0; rev <= maxRevisions; rev++) {
-            throwIfAborted(workerSignal);
-            const draft = await runWithRetry({
-              usageRef: [runId, ...sourceMaterialIds],
-              maxAttempts: callMaxAttempts,
-              delayMs: callRetryDelayMs,
-              signal: workerSignal,
-              run: async (_attempt, attemptSignal) => {
-                const callId = store.startModelCall({
-                  runId,
-                  role: "synthesize",
-                  inputRefs: {
-                    topicKey: plan.topicKey,
-                    rev,
-                    sourceMaterialIds,
-                  },
-                });
-                try {
-                  const ctx = {
-                    topicKey: plan.topicKey,
-                    topicTitle: plan.topicTitle,
-                    sources: plan.sources.map((s) => ({
-                      title: s.material.title,
-                      series: s.series,
-                      uploadDate: s.material.upload_date,
-                      topics: s.topics,
-                      notes: s.rewrite.content,
-                    })),
-                    ...(previousOutput !== undefined && feedback !== undefined
-                      ? { previousOutput, feedback }
-                      : {}),
-                    skill: assets.skills.synthesize.body,
-                  };
-                  const res = await callRole(client, boundSynthRole, ctx, { signal: attemptSignal });
-                  const parsed = boundSynthRole.parse(res.text, ctx);
-                  store.finishModelCall(callId, "completed", res.text);
-                  return parsed;
-                } catch (err) {
-                  const status = isOperationAborted(err) || attemptSignal?.aborted ? "interrupted" : "error";
-                  store.finishModelCall(callId, status, null, publicErrorMessage(toPublicError(err)));
-                  throw err;
-                }
-              },
-            });
+        await runRevisions(counts, maxRevisions, workerSignal, async (rev, previous) => {
+          const draft = await call(boundSynthRole, {
+            topicKey, topicTitle, sources, ...previous, skill: assets.skills.synthesize.body,
+          }, {
+            role: "synthesize", sourceMaterialIds, inputRefs: { topicKey, rev, sourceMaterialIds },
+          }, workerSignal);
 
-            const ruleResult = checkRewriteRules({
-              view: "v2_notes",
-              sourceChars: plan.totalNotesChars,
-              outputText: draft,
-              windowCount: plan.sources.length,
-            });
-            const attemptNo = store.getNextSynthesisAttemptNo(plan.topicKey);
-            const synthesisId = store.createSynthesis({
-              runId,
-              topicKey: plan.topicKey,
-              topicTitle: plan.topicTitle,
-              attemptNo,
-              status: "draft",
-              content: draft,
-              sourceMaterialIds,
-              ruleChecks: { ...ruleResult.metrics, sourceCount: plan.sources.length },
-            });
+          // Synthesis uses note rules for diagnostics only. The judge decides the verdict.
+          const { metrics } = checkRewriteRules({
+            view: "v2_notes",
+            sourceChars: plan.totalNotesChars,
+            outputText: draft,
+            windowCount: sources.length,
+          });
+          const synthesisId = store.createSynthesis({
+            runId, topicKey, topicTitle,
+            attemptNo: store.getNextSynthesisAttemptNo(topicKey),
+            status: "draft",
+            content: draft,
+            sourceMaterialIds,
+            ruleChecks: { ...metrics, sourceCount: sources.length },
+          });
 
-            if (!useLlmJudge || !boundJudgeRole) {
-              draftOnly++;
-              reviewEntries.push({
-                synthesisId,
-                topicKey: plan.topicKey,
-                topicTitle: plan.topicTitle,
-                status: "draft",
-                sourceTitles,
-                content: draft,
-                judgeVerdict: null,
-              });
-              return;
-            }
-
-            const review = await runWithRetry({
-              usageRef: [runId, ...sourceMaterialIds],
-              maxAttempts: callMaxAttempts,
-              delayMs: callRetryDelayMs,
-              signal: workerSignal,
-              run: async (_attempt, attemptSignal) => {
-                const callId = store.startModelCall({
-                  runId,
-                  role: "judge",
-                  synthesisId,
-                  inputRefs: { view: "v3_synthesis", topicKey: plan.topicKey, rev },
-                });
-                try {
-                  const ctx = {
-                    view: "v3_synthesis" as const,
-                    title: plan.topicTitle,
-                    sourceText: judgeSource,
-                    candidateText: draft,
-                    ruleMetrics: ruleResult.metrics,
-                    skill: assets.skills.judge?.body,
-                  };
-                  const res = await callRole(client, boundJudgeRole, ctx, { signal: attemptSignal });
-                  const parsed = boundJudgeRole.parse(res.text, ctx);
-                  store.finishModelCall(callId, "completed", res.text);
-                  return parsed;
-                } catch (err) {
-                  const status = isOperationAborted(err) || attemptSignal?.aborted ? "interrupted" : "error";
-                  store.finishModelCall(callId, status, null, publicErrorMessage(toPublicError(err)));
-                  throw err;
-                }
-              },
-            });
-
-            store.recordSynthesisJudge({
-              synthesisId,
-              verdict: review.decision,
-              issues: review.issues,
-              feedback: review.feedback,
-            });
-
-            if (review.decision === "pass") {
-              passed++;
-              reviewEntries.push({
-                synthesisId,
-                topicKey: plan.topicKey,
-                topicTitle: plan.topicTitle,
-                status: "pass",
-                sourceTitles,
-                content: draft,
-                judgeVerdict: "pass",
-              });
-              return;
-            }
-            if (review.decision === "drop" || rev >= maxRevisions) {
-              dropped++;
-              return;
-            }
-            previousOutput = draft;
-            feedback = review.feedback;
+          const entry = { synthesisId, topicKey, topicTitle, sourceTitles, content: draft };
+          if (!useLlmJudge || !boundJudgeRole) {
+            reviewEntries.push({ ...entry, status: "draft", judgeVerdict: null });
+            return "draft";
           }
-        } catch (err) {
-          rethrowIfAborted(err, workerSignal);
-          errors++;
-        }
+          const review = await call(boundJudgeRole, {
+            view: "v3_synthesis",
+            title: topicTitle,
+            sourceText: judgeSource,
+            candidateText: draft,
+            ruleMetrics: metrics,
+            skill: assets.skills.judge?.body,
+          }, {
+            role: "judge", synthesisId, sourceMaterialIds, inputRefs: { view: "v3_synthesis", topicKey, rev },
+          }, workerSignal);
+          store.recordSynthesisJudge({
+            synthesisId, verdict: review.decision, issues: review.issues, feedback: review.feedback,
+          });
+          if (review.decision === "pass") {
+            reviewEntries.push({ ...entry, status: "pass", judgeVerdict: "pass" });
+          }
+          return review.decision === "revise" ? { previousOutput: draft, feedback: review.feedback } : review.decision;
+        });
       },
       { signal },
     );
@@ -504,10 +402,7 @@ export async function runCptSynthesizeWorkflow(
       runId,
       candidateTopics: allPlans.length,
       selectedTopics: selected.length,
-      passed,
-      dropped,
-      draftOnly,
-      errors,
+      ...counts,
       plans: planSummaries,
       ...(reviewMd ? { reviewMd } : {}),
     };

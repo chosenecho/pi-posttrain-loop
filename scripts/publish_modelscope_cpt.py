@@ -20,12 +20,11 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable
 
-# Reuse security & validation primitives from scripts/publish_modelscope.py
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-import publish_modelscope as base  # noqa: E402
+import modelscope_release as base  # noqa: E402
 
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_RELEASE_DIR = REPO_ROOT / "output" / "modelscope-cpt-release"
@@ -58,9 +57,6 @@ percentile = base.percentile
 
 
 def validate_cpt_jsonl(path: Path, label: str) -> dict[str, Any]:
-    if not path.is_file():
-        base.fail(label, "missing_file")
-
     lines = 0
     chars_list: list[int] = []
     tokens_total = 0
@@ -68,51 +64,39 @@ def validate_cpt_jsonl(path: Path, label: str) -> dict[str, Any]:
     clusters: set[str] = set()
     text_hashes: set[str] = set()
 
-    with path.open("r", encoding="utf-8") as fh:
-        for line_no, raw_line in enumerate(fh, start=1):
-            stripped = raw_line.strip()
-            if not stripped:
-                base.fail(label, "empty_line", line_no)
-            obj = base.parse_json(stripped, label, line_no)
-            if not isinstance(obj, dict):
-                base.fail(label, "non_object_row", line_no)
+    for line_no, _, obj in base.dataset_rows(path, label, REQUIRED_CPT_KEYS, ALLOWED_CPT_KEYS):
+        text = obj["text"]
+        if not isinstance(text, str) or not text.strip():
+            base.fail(label, "empty_text", line_no)
+        view = obj["view"]
+        if view not in ALLOWED_VIEWS:
+            base.fail(label, "invalid_view", line_no)
+        cluster_id = obj["cluster_id"]
+        if view == "v3_synthesis":
+            if cluster_id is not None and (not isinstance(cluster_id, str) or not cluster_id.strip()):
+                base.fail(label, "invalid_cluster_id", line_no)
+        else:
+            if not isinstance(cluster_id, str) or not cluster_id.strip():
+                base.fail(label, "invalid_cluster_id", line_no)
+        est_tokens = obj["est_tokens"]
+        if not isinstance(est_tokens, int) or isinstance(est_tokens, bool) or est_tokens <= 0:
+            base.fail(label, "invalid_est_tokens", line_no)
 
-            keys = set(obj.keys())
-            if not REQUIRED_CPT_KEYS.issubset(keys) or not keys.issubset(ALLOWED_CPT_KEYS):
-                base.fail(label, "unexpected_schema_keys", line_no)
+        th = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if th in text_hashes:
+            base.fail(label, "duplicate_text", line_no)
+        text_hashes.add(th)
 
-            text = obj["text"]
-            if not isinstance(text, str) or not text.strip():
-                base.fail(label, "empty_text", line_no)
-            view = obj["view"]
-            if view not in ALLOWED_VIEWS:
-                base.fail(label, "invalid_view", line_no)
-            cluster_id = obj["cluster_id"]
-            if view == "v3_synthesis":
-                if cluster_id is not None and (not isinstance(cluster_id, str) or not cluster_id.strip()):
-                    base.fail(label, "invalid_cluster_id", line_no)
-            else:
-                if not isinstance(cluster_id, str) or not cluster_id.strip():
-                    base.fail(label, "invalid_cluster_id", line_no)
-            est_tokens = obj["est_tokens"]
-            if not isinstance(est_tokens, int) or isinstance(est_tokens, bool) or est_tokens <= 0:
-                base.fail(label, "invalid_est_tokens", line_no)
-
-            th = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            if th in text_hashes:
-                base.fail(label, "duplicate_text", line_no)
-            text_hashes.add(th)
-
-            lines += 1
-            c_len = len(text)
-            chars_list.append(c_len)
-            tokens_total += est_tokens
-            if cluster_id is not None:
-                clusters.add(cluster_id)
-            slot = by_view.setdefault(view, {"records": 0, "chars": 0, "estTokens": 0})
-            slot["records"] += 1
-            slot["chars"] += c_len
-            slot["estTokens"] += est_tokens
+        lines += 1
+        c_len = len(text)
+        chars_list.append(c_len)
+        tokens_total += est_tokens
+        if cluster_id is not None:
+            clusters.add(cluster_id)
+        slot = by_view.setdefault(view, {"records": 0, "chars": 0, "estTokens": 0})
+        slot["records"] += 1
+        slot["chars"] += c_len
+        slot["estTokens"] += est_tokens
 
     if lines == 0:
         base.fail(label, "empty_dataset")
@@ -369,51 +353,14 @@ def scan_release_cpt(
     if train_stats["clusters"] & heldout_stats["clusters"]:
         base.fail("data/cpt/heldout.jsonl", "cluster_overlap_leakage")
 
-    # Verify SHA256SUMS.txt
-    sums_path = root / "manifests/SHA256SUMS.txt"
-    expected_sums = {
-        rel: sha256_file(root / rel) for rel in CHECKSUM_FILES
-    }
-    recorded: dict[str, str] = {}
-    for line_no, raw in enumerate(sums_path.read_text(encoding="utf-8").splitlines(), start=1):
-        if not raw.strip():
-            continue
-        parts = raw.split("  ", 1)
-        if len(parts) != 2:
-            base.fail("manifests/SHA256SUMS.txt", "invalid_checksum_line", line_no)
-        digest, rel = parts
-        recorded[rel] = digest
-    if recorded != expected_sums:
-        base.fail("manifests/SHA256SUMS.txt", "checksum_mismatch")
-
-    # Security / path / secret scan
-    pii_hits: list[dict[str, Any]] = []
-    for path in files:
-        label = path.relative_to(root).as_posix()
-        if path.suffix == ".json":
-            base.scan_value(base.read_json(path, label), label, 1, "$", reviews, secrets)
-        elif path.suffix == ".jsonl":
-            with path.open("r", encoding="utf-8") as fh:
-                for line_no, raw_line in enumerate(fh, start=1):
-                    obj = base.parse_json(raw_line, label, line_no)
-                    try:
-                        base.scan_value(obj, label, line_no, "$", reviews, secrets, paths=True)
-                    except base.ReleaseValidationError as exc:
-                        msg = str(exc)
-                        if allow_pii_in_corpus and any(
-                            f"type={cat}" in msg for cat in ("email", "cn_mobile", "cn_id")
-                        ):
-                            pii_hits.append({"label": label, "line": line_no, "detail": msg})
-                        else:
-                            raise
-        else:
-            for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-                base.scan_string(raw_line, label, line_no, "$", reviews, secrets, paths=True)
-
+    base.verify_dataset_checksums(root, CHECKSUM_FILES, allow_blank_lines=True)
+    hits, _ = base.scan_dataset_files(
+        root, files, reviews, secrets, allow_pii_in_corpus=allow_pii_in_corpus, object_manifests=True,
+    )
     return {
         "train": train_stats,
         "heldout": heldout_stats,
-        "pii_hits_ignored": len(pii_hits),
+        "pii_hits_ignored": hits,
     }
 
 
@@ -442,10 +389,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
     shutil.copy2(train_src, release_dir / "data/cpt/train.jsonl")
     shutil.copy2(heldout_src, release_dir / "data/cpt/heldout.jsonl")
-    (release_dir / "manifests/cpt-manifest.json").write_text(
-        json.dumps(clean_manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    base.write_manifest(release_dir / "manifests/cpt-manifest.json", clean_manifest)
 
     readme_path = release_dir / "README.md"
     if not (args.keep_readme and readme_path.exists()):
@@ -458,12 +402,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         readme_path.write_text(readme_text, encoding="utf-8")
 
     print("[4/5] Writing manifests/SHA256SUMS.txt ...")
-    sum_lines = [
-        f"{sha256_file(release_dir / rel)}  {rel}" for rel in CHECKSUM_FILES
-    ]
-    (release_dir / "manifests/SHA256SUMS.txt").write_text(
-        "\n".join(sum_lines) + "\n", encoding="utf-8"
-    )
+    base.write_checksums(release_dir, CHECKSUM_FILES)
 
     print("[5/5] Running final release verification & security scan...")
     summary = scan_release_cpt(
@@ -542,55 +481,19 @@ def cmd_upload(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Prepare and publish standalone CPT dataset to ModelScope."
+    return base.release_parser(
+        title="standalone CPT dataset", kind="CPT",
+        release_dir=DEFAULT_RELEASE_DIR, sources=DEFAULT_SOURCES,
+        prepare=cmd_prepare, upload=cmd_upload,
+        allow_corpus_review=True,
+        chinese_name="pi-posttrain-loop 未明子持续预训练（CPT）语料集",
+        description="Four-view Chinese philosophy/social-theory continual pretraining (CPT) corpus (~28.2M tokens train + 0.6M tokens zero-leakage heldout), formatted for ms-swift.",
+        commit_message="Upload standalone Weimingzi CPT dataset (train + heldout + manifest)",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    p_prep = subparsers.add_parser("prepare", help="Validate and assemble local ModelScope CPT release folder")
-    p_prep.add_argument("--release-dir", default=str(DEFAULT_RELEASE_DIR))
-    p_prep.add_argument("--repo-id", default="", help="Optional namespace/dataset-name to embed in README examples")
-    p_prep.add_argument("--keep-readme", action="store_true", help="Do not overwrite an existing README.md")
-    p_prep.add_argument("--privacy-review", help="External JSON v1 approvals for reviewable PII hits")
-    p_prep.add_argument("--allow-pii-in-corpus", action="store_true", help="Allow public-transcript PII hits after review")
-    p_prep.add_argument("--train", default=str(DEFAULT_SOURCES["train"]))
-    p_prep.add_argument("--heldout", default=str(DEFAULT_SOURCES["heldout"]))
-    p_prep.add_argument("--manifest", default=str(DEFAULT_SOURCES["manifest"]))
-    p_prep.set_defaults(func=cmd_prepare)
-
-    p_up = subparsers.add_parser("upload", help="Create (optional) and upload CPT release folder to ModelScope")
-    p_up.add_argument("--repo-id", required=True, help="Target dataset ID: <namespace>/<dataset-name>")
-    p_up.add_argument("--release-dir", default=str(DEFAULT_RELEASE_DIR))
-    p_up.add_argument("--visibility", choices=["public", "private"], default="public")
-    p_up.add_argument("--license", default="Other", help="ModelScope license identifier (default: Other)")
-    p_up.add_argument("--chinese-name", default="pi-posttrain-loop 未明子持续预训练（CPT）语料集")
-    p_up.add_argument(
-        "--description",
-        default="Four-view Chinese philosophy/social-theory continual pretraining (CPT) corpus (~28.2M tokens train + 0.6M tokens zero-leakage heldout), formatted for ms-swift.",
-    )
-    p_up.add_argument("--create", action="store_true", help="Create the ModelScope dataset repo if it does not exist")
-    p_up.add_argument("--revision", default="master")
-    p_up.add_argument("--commit-message", default="Upload standalone Weimingzi CPT dataset (train + heldout + manifest)")
-    p_up.add_argument("--token", default=None, help="ModelScope Access Token (prefer MODELSCOPE_API_TOKEN env var)")
-    p_up.add_argument("--dry-run", action="store_true", help="Verify package and print upload plan without network calls")
-    p_up.add_argument("--privacy-review", help="External JSON v1 approvals for reviewable PII hits")
-    p_up.add_argument("--allow-pii-in-corpus", action="store_true", help="Allow public-transcript PII hits after review")
-    p_up.set_defaults(func=cmd_upload)
-
-    return parser
 
 
 def main() -> int:
-    parser = build_parser()
-    args = parser.parse_args()
-    try:
-        return args.func(args)
-    except base.ReleaseValidationError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    except Exception as exc:
-        print(f"publish_cpt: error={type(exc).__name__}: {exc}", file=sys.stderr)
-        return 1
+    return base.standalone_main(build_parser(), "cpt")
 
 
 if __name__ == "__main__":

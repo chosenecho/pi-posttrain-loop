@@ -58,10 +58,8 @@ export interface UpsertMaterialTierInput {
   ruleFlags?: Record<string, unknown>;
 }
 
-export interface CreateRewriteInput {
-  materialId: number;
+interface DraftInput {
   runId: number;
-  view: CptRewriteView;
   attemptNo?: number;
   status?: CptArtifactStatus;
   content: string;
@@ -71,32 +69,29 @@ export interface CreateRewriteInput {
   judgeFeedback?: string | null;
 }
 
-export interface RecordRewriteJudgeInput {
-  rewriteId: number;
-  verdict: CptJudgeVerdict;
-  issues: readonly string[];
-  feedback?: string | null;
+export interface CreateRewriteInput extends DraftInput {
+  materialId: number;
+  view: CptRewriteView;
 }
 
-export interface CreateSynthesisInput {
-  runId: number;
+export interface CreateSynthesisInput extends DraftInput {
   topicKey: string;
   topicTitle: string;
   sourceMaterialIds: readonly number[];
-  attemptNo?: number;
-  status?: CptArtifactStatus;
-  content: string;
-  ruleChecks?: Record<string, unknown>;
-  judgeVerdict?: CptJudgeVerdict | null;
-  judgeIssues?: readonly string[] | null;
-  judgeFeedback?: string | null;
 }
 
-export interface RecordSynthesisJudgeInput {
-  synthesisId: number;
+interface JudgeInput {
   verdict: CptJudgeVerdict;
   issues: readonly string[];
   feedback?: string | null;
+}
+
+export interface RecordRewriteJudgeInput extends JudgeInput {
+  rewriteId: number;
+}
+
+export interface RecordSynthesisJudgeInput extends JudgeInput {
+  synthesisId: number;
 }
 
 export interface StartCptModelCallInput {
@@ -692,27 +687,18 @@ export class CptStore {
     });
   }
 
-  recordRewriteJudge(input: RecordRewriteJudgeInput): void {
+  private recordJudge(table: "rewrites" | "syntheses", id: number, input: JudgeInput): void {
     this.transaction(() => {
-      this.db
-        .prepare(`
-          UPDATE rewrites
-          SET status = ?,
-              judge_verdict = ?,
-              judge_issues_json = ?,
-              judge_feedback = ?,
-              updated_at = ?
-          WHERE id = ?
-        `)
-        .run(
-          input.verdict,
-          input.verdict,
-          JSON.stringify(input.issues),
-          input.feedback ?? null,
-          nowIso(),
-          input.rewriteId,
-        );
+      this.db.prepare(`
+        UPDATE ${table}
+        SET status = ?, judge_verdict = ?, judge_issues_json = ?, judge_feedback = ?, updated_at = ?
+        WHERE id = ?
+      `).run(input.verdict, input.verdict, JSON.stringify(input.issues), input.feedback ?? null, nowIso(), id);
     });
+  }
+
+  recordRewriteJudge(input: RecordRewriteJudgeInput): void {
+    this.recordJudge("rewrites", input.rewriteId, input);
   }
 
   createSynthesis(input: CreateSynthesisInput): number {
@@ -756,26 +742,7 @@ export class CptStore {
   }
 
   recordSynthesisJudge(input: RecordSynthesisJudgeInput): void {
-    this.transaction(() => {
-      this.db
-        .prepare(`
-          UPDATE syntheses
-          SET status = ?,
-              judge_verdict = ?,
-              judge_issues_json = ?,
-              judge_feedback = ?,
-              updated_at = ?
-          WHERE id = ?
-        `)
-        .run(
-          input.verdict,
-          input.verdict,
-          JSON.stringify(input.issues),
-          input.feedback ?? null,
-          nowIso(),
-          input.synthesisId,
-        );
-    });
+    this.recordJudge("syntheses", input.synthesisId, input);
   }
 
   startModelCall(input: StartCptModelCallInput): number {

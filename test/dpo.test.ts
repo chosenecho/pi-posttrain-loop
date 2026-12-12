@@ -278,3 +278,47 @@ test("DPO end-to-end workflow: outcome-only judging preserves full <think> + ans
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("DPO resume retries only failed ordinals with the original sampling settings", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-resume-"));
+  const dbPath = join(dir, "resume.sqlite");
+  try {
+    const store = new DpoStore(dbPath);
+    try {
+      store.insertPrompts([{
+        sourceAttemptId: 1, sourceResultId: 1, sourceRunId: 1, sourceProfile: "medium",
+        videoId: "fixture", videoKey: "fixture", turnNo: 1, turnCount: 1, history: [],
+        question: "one", materialExcerpt: "", goldAnswer: "",
+      }]);
+    } finally {
+      store.close();
+    }
+    let calls = 0;
+    const first = await runDpoSampleWorkflow({
+      dbPath, modelId: "fixture", samplesPerPrompt: 3, concurrency: 1, callMaxAttempts: 1,
+      temperature: 0.4, topP: 0.6, maxTokens: 321, systemPrompt: "original",
+      sampler: async () => {
+        if (++calls === 2) throw new Error("synthetic");
+        return { rawContent: calls === 1 ? "" : "answer", separateReasoning: null };
+      },
+    });
+    assert.deepEqual([first.brokenSamples, first.errorSamples, first.okSamples], [1, 1, 1]);
+    const resumed = await runDpoSampleWorkflow({
+      dbPath, sampleRunId: first.sampleRunId, systemPrompt: "different", samplesPerPrompt: 7, callMaxAttempts: 1,
+      sampler: async ({ temperature, topP, maxTokens, messages }) => {
+        assert.deepEqual([temperature, topP, maxTokens, messages[0]?.content], [0.4, 0.6, 321, "original"]);
+        return { rawContent: "recovered", separateReasoning: null };
+      },
+    });
+    assert.deepEqual([resumed.attemptedSamples, resumed.skippedExisting, resumed.okSamples], [1, 2, 1]);
+    const result = new DpoStore(dbPath, { readOnly: true });
+    try {
+      const rows = result.listSamplesForRun(first.sampleRunId);
+      assert.deepEqual(rows.map(r => r.rawText), ["", "recovered", "answer"]);
+    } finally {
+      result.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

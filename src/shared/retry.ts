@@ -21,6 +21,13 @@ export function validateCallRetryDelayMs(value: number): number {
   return value;
 }
 
+export function resolveCallRetry(options: { callMaxAttempts?: number; callRetryDelayMs?: number }) {
+  return {
+    maxAttempts: validateCallMaxAttempts(options.callMaxAttempts ?? DEFAULT_CALL_MAX_ATTEMPTS),
+    delayMs: validateCallRetryDelayMs(options.callRetryDelayMs ?? DEFAULT_CALL_RETRY_DELAY_MS),
+  };
+}
+
 export function computeRetryDelayMs(
   baseDelayMs: number,
   attempt: number,

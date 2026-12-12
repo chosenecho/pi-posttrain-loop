@@ -80,6 +80,8 @@ export interface DpoSampleRecord {
   readonly createdAt: string;
 }
 
+export type JudgeSample = Pick<DpoSampleRecord, "id" | "promptId" | "status" | "answerText" | "rules">;
+
 export interface DpoJudgeRunRecord {
   readonly id: number;
   readonly sampleRunId: number;
@@ -438,6 +440,30 @@ export class DpoStore {
         nowIso(),
       );
     return Number(res.lastInsertRowid);
+  }
+
+  completedSampleKeys(sampleRunId: number): Set<string> {
+    const keys = new Set<string>();
+    const rows = this.db.prepare(`
+      SELECT prompt_id, sample_index FROM dpo_samples
+      WHERE sample_run_id = ? AND status IN ('ok', 'broken')
+    `).iterate(sampleRunId);
+    for (const row of rows) keys.add(`${row.prompt_id}:${row.sample_index}`);
+    return keys;
+  }
+
+  // Keep raw responses and private reasoning outside the judge workflow.
+  listJudgeSamples(sampleRunId: number): JudgeSample[] {
+    return this.db.prepare(`
+      SELECT id, prompt_id, status, answer_text, rule_json FROM dpo_samples
+      WHERE sample_run_id = ? ORDER BY prompt_id, sample_index
+    `).all(sampleRunId).map(row => ({
+      id: Number(row.id),
+      promptId: Number(row.prompt_id),
+      status: String(row.status) as DpoSampleStatus,
+      answerText: String(row.answer_text ?? ""),
+      rules: JSON.parse(String(row.rule_json)) as DpoSampleRuleResult,
+    }));
   }
 
   listSamplesForRun(sampleRunId: number, promptId?: number): DpoSampleRecord[] {

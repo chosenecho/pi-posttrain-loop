@@ -2,27 +2,18 @@ import { sha256Hex } from "../shared/utils.js";
 import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import type { RoleSpec } from "../shared/prompt-loader.js";
 import type { PiClient } from "../engine/index.js";
 import { rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
 import { runConcurrentPool } from "../shared/concurrency.js";
 import { DEFAULT_DPO_DB } from "../shared/paths.js";
 import { publicErrorMessage } from "../shared/public-error.js";
-import {
-  DEFAULT_CALL_MAX_ATTEMPTS,
-  DEFAULT_CALL_RETRY_DELAY_MS,
-  runWithRetry,
-  validateCallMaxAttempts,
-  validateCallRetryDelayMs,
-} from "../shared/retry.js";
+import { resolveCallRetry, runWithRetry } from "../shared/retry.js";
 import { nonEmpty, validateConcurrency } from "../shared/schema.js";
 import { createDpoJudgeClient, loadDpoJudgeAssets, type DpoJudgeAssets } from "./assets.js";
 import { buildDpoExportDataset, formatDpoJsonl, formatDpoReviewMarkdown } from "./export.js";
-import {
-  dpoPairwiseRole,
-  dpoScreenRole,
-  parseDpoPairwiseDecision,
-  parseDpoScreenDecision,
-} from "./roles.js";
+import { dpoPairwiseRole, dpoScreenRole } from "./roles.js";
+import { decidePair, selectPairCandidates, type Screening, type ScreenedCandidate } from "./pairing.js";
 import { evaluateDpoSampleRules, type DpoRuleConfig } from "./rules.js";
 import {
   createOpenAiDpoSampler,
@@ -32,10 +23,8 @@ import {
 } from "./sampler.js";
 import {
   DpoStore,
-  type DpoPairMargin,
   type DpoPromptRecord,
-  type DpoSampleRecord,
-  type DpoScreeningRecord,
+  type JudgeSample,
   type DpoStatusSummary,
 } from "./store/index.js";
 
@@ -105,104 +94,48 @@ export async function runDpoSampleWorkflow(
   if (!Number.isSafeInteger(samplesPerPrompt) || samplesPerPrompt < 2 || samplesPerPrompt > 16) {
     throw new Error("--n / samplesPerPrompt 必须是 2–16 之间的整数");
   }
-  const temperature = options.temperature ?? 0.9;
-  const topP = options.topP ?? 0.95;
-  const maxTokens = options.maxTokens ?? 4096;
   const concurrency = validateConcurrency(options.concurrency ?? 4);
-  const callMaxAttempts = validateCallMaxAttempts(options.callMaxAttempts ?? DEFAULT_CALL_MAX_ATTEMPTS);
-  const callRetryDelayMs = validateCallRetryDelayMs(options.callRetryDelayMs ?? DEFAULT_CALL_RETRY_DELAY_MS);
+  const retry = resolveCallRetry(options);
 
   const store = new DpoStore(dbPath);
   let sampleRunId = options.sampleRunId;
   let createdNewRun = false;
 
   try {
-    let candidateName: string;
-    let modelId: string;
-    let endpointUrl: string;
-    let systemPrompt: string | null;
-    let effectiveN: number;
-    let effectiveTemp: number;
-    let effectiveTopP: number | undefined;
-    let effectiveMaxTokens: number;
-    let sampler: DpoSampler;
-
-    if (sampleRunId !== undefined) {
-      const existing = store.getSampleRun(sampleRunId);
-      if (!existing) throw new Error(`未找到 sample_run_id=${sampleRunId}`);
-      candidateName = existing.candidateName;
-      modelId = existing.modelId;
-      endpointUrl = existing.endpoint;
-      systemPrompt = existing.systemPrompt;
-      effectiveN = existing.samplesPerPrompt;
-      effectiveTemp = existing.temperature;
-      effectiveTopP = existing.topP ?? undefined;
-      effectiveMaxTokens = existing.maxTokens;
-      if (options.sampler) {
-        sampler = options.sampler;
-      } else {
-        const resolved = resolveDpoSamplerEndpoint({ baseUrl: options.baseUrl ?? existing.endpoint, apiKey: options.apiKey });
-        sampler = createOpenAiDpoSampler({
-          baseUrl: resolved.baseUrl,
-          apiKey: resolved.apiKey,
-          modelId,
-          timeoutMs: options.timeoutMs,
-          minIntervalMs: options.minIntervalMs,
-        });
-      }
-    } else {
-      modelId = nonEmpty(
-        options.modelId ?? process.env.DPO_CANDIDATE_MODEL ?? process.env.CANDIDATE_LLM_MODEL ?? process.env.LLM_MODEL,
-        "基准采样模型 (--model)",
-      );
-      candidateName = (options.candidateName ?? modelId).trim();
-      systemPrompt = options.systemPrompt?.trim() ? options.systemPrompt.trim() : null;
-      effectiveN = samplesPerPrompt;
-      effectiveTemp = temperature;
-      effectiveTopP = topP;
-      effectiveMaxTokens = maxTokens;
-
-      if (options.sampler) {
-        endpointUrl = options.baseUrl ?? "custom://sampler";
-        sampler = options.sampler;
-      } else {
-        const resolved = resolveDpoSamplerEndpoint({ baseUrl: options.baseUrl, apiKey: options.apiKey });
-        endpointUrl = resolved.baseUrl;
-        sampler = createOpenAiDpoSampler({
-          baseUrl: resolved.baseUrl,
-          apiKey: resolved.apiKey,
-          modelId,
-          timeoutMs: options.timeoutMs,
-          minIntervalMs: options.minIntervalMs,
-        });
-      }
-
-      sampleRunId = store.createSampleRun({
-        candidateName,
-        modelId,
-        endpoint: endpointUrl,
-        systemPrompt,
-        temperature: effectiveTemp,
-        topP: effectiveTopP ?? null,
-        maxTokens: effectiveMaxTokens,
-        samplesPerPrompt: effectiveN,
-      });
-      createdNewRun = true;
-    }
-
-    const prompts = store.listPrompts({ profile: options.profile, limit: options.limit });
-    const existingSamples = store.listSamplesForRun(sampleRunId);
-    const doneKeys = new Set(
-      existingSamples
-        .filter((s) => s.status === "ok" || s.status === "broken")
-        .map((s) => `${s.promptId}:${s.sampleIndex}`),
+    const existing = sampleRunId === undefined ? null : store.getSampleRun(sampleRunId);
+    if (sampleRunId !== undefined && !existing) throw new Error(`未找到 sample_run_id=${sampleRunId}`);
+    const modelId = existing?.modelId ?? nonEmpty(
+      options.modelId ?? process.env.DPO_CANDIDATE_MODEL ?? process.env.CANDIDATE_LLM_MODEL ?? process.env.LLM_MODEL,
+      "基准采样模型 (--model)",
     );
+    const endpoint = options.sampler
+      ? { baseUrl: options.baseUrl ?? "custom://sampler", apiKey: "" }
+      : resolveDpoSamplerEndpoint({ baseUrl: options.baseUrl ?? existing?.endpoint, apiKey: options.apiKey });
+    const sampler = options.sampler ?? createOpenAiDpoSampler({
+      ...endpoint, modelId, timeoutMs: options.timeoutMs, minIntervalMs: options.minIntervalMs,
+    });
+    // A resume uses the stored generation settings, including null topP and systemPrompt.
+    const config = existing ?? {
+      candidateName: (options.candidateName ?? modelId).trim(),
+      modelId,
+      endpoint: endpoint.baseUrl,
+      systemPrompt: options.systemPrompt?.trim() || null,
+      temperature: options.temperature ?? 0.9,
+      topP: options.topP ?? 0.95,
+      maxTokens: options.maxTokens ?? 4096,
+      samplesPerPrompt,
+    };
+    sampleRunId = existing?.id ?? store.createSampleRun(config);
+    createdNewRun = !existing;
+    const { candidateName, systemPrompt, temperature, topP, maxTokens } = config;
+    const prompts = store.listPrompts({ profile: options.profile, limit: options.limit });
+    const doneKeys = existing && store.completedSampleKeys(existing.id);
 
     const tasks: Array<{ prompt: DpoPromptRecord; sampleIndex: number }> = [];
     let skippedExisting = 0;
     for (const prompt of prompts) {
-      for (let i = 0; i < effectiveN; i++) {
-        if (doneKeys.has(`${prompt.id}:${i}`)) {
+      for (let i = 0; i < config.samplesPerPrompt; i++) {
+        if (doneKeys?.has(`${prompt.id}:${i}`)) {
           skippedExisting++;
         } else {
           tasks.push({ prompt, sampleIndex: i });
@@ -227,63 +160,46 @@ export async function runDpoSampleWorkflow(
         }
         messages.push({ role: "user", content: task.prompt.question });
 
-        try {
-          const response = await runWithRetry({
-            usageRef: [sampleRunId!, task.prompt.id, task.sampleIndex],
-            maxAttempts: callMaxAttempts,
-            delayMs: callRetryDelayMs,
-            signal: options.signal,
-            run: () =>
-              sampler({
-                messages,
-                temperature: effectiveTemp,
-                topP: effectiveTopP,
-                maxTokens: effectiveMaxTokens,
-                signal: options.signal,
-              }),
-          });
-
+        const save = (rawContent: string, separateReasoning?: string | null, error?: string) => {
           const { split, rules } = evaluateDpoSampleRules({
-            rawContent: response.rawContent,
-            separateReasoning: response.separateReasoning,
-            sourceProfile: task.prompt.sourceProfile,
-            config: options.ruleConfig,
+            rawContent, separateReasoning, sourceProfile: task.prompt.sourceProfile, config: options.ruleConfig,
           });
-          const status = rules.broken ? "broken" : "ok";
+          const status = error !== undefined ? "error" : rules.broken ? "broken" : "ok";
           store.upsertSample({
             sampleRunId: sampleRunId!,
             promptId: task.prompt.id,
             sampleIndex: task.sampleIndex,
             status,
-            rawText: response.rawContent,
+            rawText: rawContent,
             inlineText: split.inlineText,
             thinkingText: split.thinking,
             answerText: split.answer,
             rules,
+            error,
           });
           if (status === "ok") okSamples++;
-          else brokenSamples++;
+          else if (status === "broken") brokenSamples++;
+          else errorSamples++;
+        };
+        try {
+          const response = await runWithRetry({
+            usageRef: [sampleRunId!, task.prompt.id, task.sampleIndex],
+            ...retry,
+            signal: options.signal,
+            run: () =>
+              sampler({
+                messages,
+                temperature,
+                topP: topP ?? undefined,
+                maxTokens,
+                signal: options.signal,
+              }),
+          });
+
+          save(response.rawContent, response.separateReasoning);
         } catch (err) {
           rethrowIfAborted(err, options.signal);
-          const msg = publicErrorMessage(err);
-          const { rules } = evaluateDpoSampleRules({
-            rawContent: "",
-            sourceProfile: task.prompt.sourceProfile,
-            config: options.ruleConfig,
-          });
-          store.upsertSample({
-            sampleRunId: sampleRunId!,
-            promptId: task.prompt.id,
-            sampleIndex: task.sampleIndex,
-            status: "error",
-            rawText: "",
-            inlineText: "",
-            thinkingText: null,
-            answerText: "",
-            rules,
-            error: msg,
-          });
-          errorSamples++;
+          save("", undefined, publicErrorMessage(err));
         }
 
         completed++;
@@ -361,53 +277,6 @@ export interface DpoJudgeWorkflowResult {
   readonly skippedPrompts: number;
 }
 
-interface ScreenedCandidate {
-  readonly sample: DpoSampleRecord;
-  readonly screen: DpoScreeningRecord;
-}
-
-function selectPairCandidates(
-  candidates: readonly ScreenedCandidate[],
-  minScoreGap: number,
-): { hi: ScreenedCandidate; lo: ScreenedCandidate } | null {
-  const chosenPool = candidates
-    .filter((c) => c.screen.eligibleChosen)
-    .sort((a, b) => b.screen.score - a.screen.score);
-  if (chosenPool.length === 0) return null;
-
-  const hi = chosenPool[0]!;
-  const others = candidates.filter((c) => c.sample.id !== hi.sample.id);
-  if (others.length === 0) return null;
-
-  // Prefer clear bad samples (hedging / heavy AI tone / stance fail / hallucination / rule violation),
-  // otherwise pick the lowest-scoring candidate that meets the score gap threshold.
-  const badSamples = others
-    .filter(
-      (c) =>
-        !c.screen.eligibleChosen ||
-        c.screen.hedging ||
-        c.screen.aiTone === 2 ||
-        !c.screen.stanceOk ||
-        c.screen.hallucinated,
-    )
-    .sort((a, b) => {
-      const aPenalty = (a.screen.hedging ? 2 : 0) + (a.screen.aiTone === 2 ? 2 : 0) + (!a.screen.stanceOk ? 1 : 0);
-      const bPenalty = (b.screen.hedging ? 2 : 0) + (b.screen.aiTone === 2 ? 2 : 0) + (!b.screen.stanceOk ? 1 : 0);
-      if (bPenalty !== aPenalty) return bPenalty - aPenalty;
-      return a.screen.score - b.screen.score;
-    });
-
-  if (badSamples.length > 0) {
-    return { hi, lo: badSamples[0]! };
-  }
-
-  const lowest = [...others].sort((a, b) => a.screen.score - b.screen.score)[0]!;
-  if (hi.screen.score - lowest.screen.score >= minScoreGap) {
-    return { hi, lo: lowest };
-  }
-  return null;
-}
-
 export async function runDpoJudgeWorkflow(
   options: DpoJudgeWorkflowOptions = {},
 ): Promise<DpoJudgeWorkflowResult> {
@@ -416,8 +285,7 @@ export async function runDpoJudgeWorkflow(
   const minScoreGap = options.minScoreGap ?? 15;
   const allowSlightWin = Boolean(options.allowSlightWin);
   const concurrency = validateConcurrency(options.concurrency ?? 4);
-  const callMaxAttempts = validateCallMaxAttempts(options.callMaxAttempts ?? DEFAULT_CALL_MAX_ATTEMPTS);
-  const callRetryDelayMs = validateCallRetryDelayMs(options.callRetryDelayMs ?? DEFAULT_CALL_RETRY_DELAY_MS);
+  const retry = resolveCallRetry(options);
 
   const assets =
     options.assets ??
@@ -460,7 +328,7 @@ export async function runDpoJudgeWorkflow(
     if (!store.getSampleRun(sampleRunId)) throw new Error(`未找到 sample_run_id=${sampleRunId}`);
 
     const prompts = store.listPrompts({ profile: options.profile, limit: options.limit });
-    const allSamples = store.listSamplesForRun(sampleRunId);
+    const allSamples = store.listJudgeSamples(sampleRunId);
     // Resume only a matching screening snapshot. A changed threshold also invalidates eligibility.
     const screeningKey = () => sha256Hex(JSON.stringify([
       identity, assets.prompts.screen, assets.skills.screen.body, minChosenScore,
@@ -488,7 +356,20 @@ export async function runDpoJudgeWorkflow(
       createdNewRun = true;
     }
 
-    const samplesByPrompt = new Map<number, DpoSampleRecord[]>();
+    const judge = <I, O>(role: RoleSpec<I, O>, systemPrompt: string, input: I, refs: number[]) =>
+      runWithRetry({
+        ...retry,
+        usageRef: [judgeRunId!, ...refs],
+        signal: options.signal,
+        run: async () => {
+          const { text } = await judgeClient.execute({
+            roleId: role.id, systemPrompt, input: role.toPayload(input), signal: options.signal,
+          });
+          return { value: role.parse(text, input), raw: text };
+        },
+      });
+
+    const samplesByPrompt = new Map<number, JudgeSample[]>();
     for (const s of allSamples) {
       if (s.status !== "ok") continue;
       const list = samplesByPrompt.get(s.promptId);
@@ -496,18 +377,18 @@ export async function runDpoJudgeWorkflow(
       else samplesByPrompt.set(s.promptId, [s]);
     }
 
-    const existingScreenings = new Map<number, DpoScreeningRecord>();
-    for (const sc of store.listScreeningsForRun(judgeRunId)) {
-      existingScreenings.set(sc.sampleId, sc);
+    const screenings = new Map<number, Screening>();
+    if (existing) {
+      for (const sc of store.listScreeningsForRun(judgeRunId)) screenings.set(sc.sampleId, sc);
     }
 
     // Stage 1: Single-sample outcome screening (answerText ONLY, never `<think>`).
-    const toScreen: Array<{ prompt: DpoPromptRecord; sample: DpoSampleRecord }> = [];
+    const toScreen: Array<{ prompt: DpoPromptRecord; sample: JudgeSample }> = [];
     for (const prompt of prompts) {
       const samples = samplesByPrompt.get(prompt.id) ?? [];
       if (samples.length < 2) continue;
       for (const sample of samples) {
-        if (!existingScreenings.has(sample.id)) {
+        if (!screenings.has(sample.id)) {
           toScreen.push({ prompt, sample });
         }
       }
@@ -519,53 +400,30 @@ export async function runDpoJudgeWorkflow(
       concurrency,
       async ({ prompt, sample }) => {
         throwIfAborted(options.signal);
-        const callResult = await runWithRetry({
-          usageRef: [judgeRunId!, prompt.id, sample.id],
-          maxAttempts: callMaxAttempts,
-          delayMs: callRetryDelayMs,
-          signal: options.signal,
-          run: async () => {
-            const res = await judgeClient.execute({
-              roleId: dpoScreenRole.id,
-              systemPrompt: assets.prompts.screen,
-              input: dpoScreenRole.toPayload({
-                sourceProfile: prompt.sourceProfile,
-                history: prompt.history,
-                question: prompt.question,
-                materialExcerpt: prompt.materialExcerpt,
-                goldAnswer: prompt.goldAnswer,
-                candidateAnswer: sample.answerText,
-                ruleIssues: sample.rules.ruleIssues,
-                skill: assets.skills.screen.body,
-              }),
-              signal: options.signal,
-            });
-            return { value: parseDpoScreenDecision(res.text), raw: res.text };
-          },
-        });
+        const { value: screen, raw } = await judge(dpoScreenRole, assets.prompts.screen, {
+          ...prompt,
+          candidateAnswer: sample.answerText,
+          ruleIssues: sample.rules.ruleIssues,
+          skill: assets.skills.screen.body,
+        }, [prompt.id, sample.id]);
 
-        const d = callResult.value;
         const eligibleChosen =
           sample.rules.eligibleChosenByRules &&
-          !d.hedging &&
-          d.aiTone <= 1 &&
-          d.stanceOk &&
-          !d.hallucinated &&
-          d.score >= minChosenScore;
+          !screen.hedging &&
+          screen.aiTone <= 1 &&
+          screen.stanceOk &&
+          !screen.hallucinated &&
+          screen.score >= minChosenScore;
 
         store.upsertScreening({
           judgeRunId: judgeRunId!,
           sampleId: sample.id,
           promptId: prompt.id,
-          hedging: d.hedging,
-          aiTone: d.aiTone,
-          stanceOk: d.stanceOk,
-          hallucinated: d.hallucinated,
-          score: d.score,
+          ...screen,
           eligibleChosen,
-          reason: d.reason,
-          rawOutput: callResult.raw,
+          rawOutput: raw,
         });
+        screenings.set(sample.id, { ...screen, eligibleChosen });
         screenedCount++;
         if (options.onProgress && (screenedCount % 10 === 0 || screenedCount === toScreen.length)) {
           options.onProgress(`[screen #${judgeRunId}] ${screenedCount}/${toScreen.length}`);
@@ -573,12 +431,6 @@ export async function runDpoJudgeWorkflow(
       },
       { signal: options.signal },
     );
-
-    // Reload screenings map for Stage 2.
-    const screeningsBySample = new Map<number, DpoScreeningRecord>();
-    for (const sc of store.listScreeningsForRun(judgeRunId)) {
-      screeningsBySample.set(sc.sampleId, sc);
-    }
 
     const previous = options.reusePairs ? store.completedPairs(judgeRunId) : undefined;
     // Stage 2: Position-swapped Pairwise verification on stripped final answers.
@@ -595,7 +447,7 @@ export async function runDpoJudgeWorkflow(
         const samples = samplesByPrompt.get(prompt.id) ?? [];
         const screened: ScreenedCandidate[] = [];
         for (const s of samples) {
-          const sc = screeningsBySample.get(s.id);
+          const sc = screenings.get(s.id);
           if (sc) screened.push({ sample: s, screen: sc });
         }
 
@@ -634,73 +486,32 @@ export async function runDpoJudgeWorkflow(
           else rejectedPairs++;
           return;
         }
-        const judgeOrder = (a: ScreenedCandidate, b: ScreenedCandidate) => runWithRetry({
-          usageRef: [judgeRunId!, prompt.id, a.sample.id, b.sample.id],
-          maxAttempts: callMaxAttempts,
-          delayMs: callRetryDelayMs,
-          signal: options.signal,
-          run: async () => {
-            const res = await judgeClient.execute({
-              roleId: dpoPairwiseRole.id,
-              systemPrompt: assets.prompts.pairwise,
-              input: dpoPairwiseRole.toPayload({
-                sourceProfile: prompt.sourceProfile,
-                history: prompt.history,
-                question: prompt.question,
-                materialExcerpt: prompt.materialExcerpt,
-                goldAnswer: prompt.goldAnswer,
-                answerA: a.sample.answerText,
-                answerB: b.sample.answerText,
-                skill: assets.skills.pairwise.body,
-              }),
-              signal: options.signal,
-            });
-            return parseDpoPairwiseDecision(res.text);
-          },
-        });
+        const judgeOrder = async (a: ScreenedCandidate, b: ScreenedCandidate) => {
+          const result = await judge(dpoPairwiseRole, assets.prompts.pairwise, {
+            ...prompt,
+            answerA: a.sample.answerText,
+            answerB: b.sample.answerText,
+            skill: assets.skills.pairwise.body,
+          }, [prompt.id, a.sample.id, b.sample.id]);
+          return result.value;
+        };
         const pair = [judgeOrder(hi, lo), judgeOrder(lo, hi)] as const;
         const [fwd, rev] = await Promise.all(pair).catch(async error => {
           await Promise.allSettled(pair);
           throw error;
         });
-        const hiWonBoth = fwd.winner === "A" && rev.winner === "B";
-        const loWonBoth = fwd.winner === "B" && rev.winner === "A";
-        const consistent = hiWonBoth || (loWonBoth && lo.screen.eligibleChosen);
-
-        let chosenId: number | null = hi.sample.id;
-        let rejectedId: number | null = lo.sample.id;
-        let finalMargin: DpoPairMargin;
-        let decision: "accept" | "reject";
-
-        if (!consistent) {
-          finalMargin = fwd.winner === "tie" && rev.winner === "tie" ? "tie" : "inconsistent";
-          decision = "reject";
-        } else {
-          if (loWonBoth) {
-            chosenId = lo.sample.id;
-            rejectedId = hi.sample.id;
-          }
-          const bothClear = fwd.margin === "clear_win" && rev.margin === "clear_win";
-          const anyClear = fwd.margin === "clear_win" || rev.margin === "clear_win";
-          finalMargin = bothClear ? "clear_win" : "slight_win";
-          decision = bothClear || (allowSlightWin && anyClear) ? "accept" : "reject";
-        }
-
+        const verdict = decidePair(hi, lo, fwd, rev, allowSlightWin);
         store.upsertPair({
           judgeRunId: judgeRunId!,
           promptId: prompt.id,
-          chosenSampleId: chosenId,
-          rejectedSampleId: rejectedId,
+          ...verdict,
           forwardWinner: fwd.winner,
           reverseWinner: rev.winner,
-          consistent,
-          margin: finalMargin,
-          decision,
           reason: `正序: ${fwd.reason} | 反序: ${rev.reason}`,
           rawJson: JSON.stringify({ forward: fwd, reverse: rev, inputHash }),
         });
 
-        if (decision === "accept") acceptedPairs++;
+        if (verdict.decision === "accept") acceptedPairs++;
         else rejectedPairs++;
       },
       { signal: options.signal },
@@ -824,38 +635,19 @@ export async function runDpoExportWorkflow(options: {
     }
 
     const manifestPath = `${outPath}.manifest.json`;
-    await writeFile(
-      manifestPath,
-      JSON.stringify(
-        {
-          judgeRunId,
-          dbPath,
-          outPath,
-          valOutPath,
-          trainCount: dataset.train.length,
-          valCount: dataset.val.length,
-          trainVideoCount: dataset.trainVideoCount,
-          valVideoCount: dataset.valVideoCount,
-          profileDistribution: dataset.profileDistribution,
-        },
-        null,
-        2,
-      ) + "\n",
-      "utf8",
-    );
-
-    return {
-      dbPath,
+    const manifest = {
       judgeRunId,
+      dbPath,
       outPath,
       valOutPath,
-      manifestPath,
       trainCount: dataset.train.length,
       valCount: dataset.val.length,
       trainVideoCount: dataset.trainVideoCount,
       valVideoCount: dataset.valVideoCount,
       profileDistribution: dataset.profileDistribution,
     };
+    await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+    return { ...manifest, manifestPath };
   } finally {
     store.close();
   }

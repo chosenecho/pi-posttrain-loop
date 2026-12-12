@@ -1,18 +1,13 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { callRole, type PiClient } from "../engine/index.js";
+import type { PiClient } from "../engine/index.js";
 import { combineSignals, isOperationAborted, rethrowIfAborted, throwIfAborted } from "../shared/cancellation.js";
 import { runConcurrentPool } from "../shared/concurrency.js";
 import { DEFAULT_CPT_DB } from "../shared/paths.js";
 import { bindRolePrompt } from "../shared/prompt-loader.js";
 import { publicErrorMessage, toPublicError } from "../shared/public-error.js";
-import {
-  DEFAULT_CALL_MAX_ATTEMPTS,
-  DEFAULT_CALL_RETRY_DELAY_MS,
-  runWithRetry,
-  validateCallMaxAttempts,
-  validateCallRetryDelayMs,
-} from "../shared/retry.js";
+import { resolveCallRetry } from "../shared/retry.js";
+import { createCptCaller } from "./generation.js";
 import { validateConcurrency } from "../shared/schema.js";
 import { createCptClient, loadCptTierAssets, readCptEngineConfigs } from "./assets.js";
 import { cptTierRole } from "./roles.js";
@@ -74,8 +69,7 @@ export async function runCptTierWorkflow(
   ensureDbExists(dbPath);
 
   const concurrency = validateConcurrency(options.concurrency ?? 10);
-  const callMaxAttempts = validateCallMaxAttempts(options.callMaxAttempts ?? DEFAULT_CALL_MAX_ATTEMPTS);
-  const callRetryDelayMs = validateCallRetryDelayMs(options.callRetryDelayMs ?? DEFAULT_CALL_RETRY_DELAY_MS);
+  const retry = resolveCallRetry(options);
   const rulesOnly = Boolean(options.rulesOnly);
   const onlyUntiered = options.onlyUntiered ?? true;
   const seed = options.seed ?? 42;
@@ -159,58 +153,27 @@ export async function runCptTierWorkflow(
     }
 
     if (!rulesOnly && llmQueue.length > 0) {
+      const call = createCptCaller(store, runId, client!, retry);
       await runConcurrentPool(
         llmQueue,
         concurrency,
         async ({ material, ruleEval }, _idx, workerSignal) => {
           throwIfAborted(workerSignal);
           try {
-            const decision = await runWithRetry({
-              usageRef: [runId, material.id],
-              maxAttempts: callMaxAttempts,
-              delayMs: callRetryDelayMs,
-              signal: workerSignal,
-              run: async (_attempt, attemptSignal) => {
-                const callId = store.startModelCall({
-                  runId,
-                  role: "tier",
-                  materialId: material.id,
-                  inputRefs: { videoId: material.video_id, charCount: material.char_count },
-                });
-                try {
-                  const res = await callRole(
-                    client!,
-                    boundTierRole!,
-                    {
-                      title: material.title,
-                      uploadDate: material.upload_date,
-                      charCount: material.char_count,
-                      partCount: material.part_count,
-                      seriesHint: ruleEval.seriesHint,
-                      headings: extractHeadings(material.content),
-                      contentExcerpt: buildTierExcerpt(material.content),
-                      skill: assets!.skill.body,
-                    },
-                    { signal: attemptSignal },
-                  );
-                  const parsed = boundTierRole!.parse(res.text, {
-                    title: material.title,
-                    uploadDate: material.upload_date,
-                    charCount: material.char_count,
-                    partCount: material.part_count,
-                    seriesHint: ruleEval.seriesHint,
-                    headings: [],
-                    contentExcerpt: "",
-                  });
-                  store.finishModelCall(callId, "completed", res.text);
-                  return parsed;
-                } catch (err) {
-                  const status = isOperationAborted(err) || attemptSignal?.aborted ? "interrupted" : "error";
-                  store.finishModelCall(callId, status, null, publicErrorMessage(toPublicError(err)));
-                  throw err;
-                }
-              },
-            });
+            const decision = await call(boundTierRole!, {
+              title: material.title,
+              uploadDate: material.upload_date,
+              charCount: material.char_count,
+              partCount: material.part_count,
+              seriesHint: ruleEval.seriesHint,
+              headings: extractHeadings(material.content),
+              contentExcerpt: buildTierExcerpt(material.content),
+              skill: assets!.skill.body,
+            }, {
+              role: "tier",
+              materialId: material.id,
+              inputRefs: { videoId: material.video_id, charCount: material.char_count },
+            }, workerSignal);
 
             store.upsertMaterialTier({
               materialId: material.id,
