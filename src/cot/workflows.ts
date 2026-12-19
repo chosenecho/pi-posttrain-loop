@@ -1,3 +1,4 @@
+import { sha256Hex } from "../shared/utils.js";
 import { resolve } from "node:path";
 import type { PiClient } from "../engine/index.js";
 import { combineSignals, throwIfAborted } from "../shared/cancellation.js";
@@ -331,7 +332,12 @@ export async function runCotBackfillWorkflow(
   try {
     throwIfAborted(taskSignal);
     const recovered = store.recoverInterruptedRuns();
+    const combo = sha256Hex(JSON.stringify([
+      assets.prompts, assets.skills.writer.sha256, assets.skills.judge?.sha256, checkConfig,
+    ]));
+    const useCombo = store.production || options.writerSkillPath || options.judgeSkillPath || options.promptsDir;
     const allCandidates = store.queryCandidateTurns({
+      missingAgainstCombo: useCombo ? combo : undefined,
       ...queryOptions,
       onlyMissing: Boolean(options.onlyMissing),
     });
@@ -368,6 +374,7 @@ export async function runCotBackfillWorkflow(
       callMaxAttempts,
       callRetryDelayMs,
       configSnapshot: {
+        combo,
         writerBaseUrl: engineConfigs.writer.endpoint.baseUrl,
         writerThinkingLevel: engineConfigs.writer.thinkingLevel,
         ...(useLlmJudge

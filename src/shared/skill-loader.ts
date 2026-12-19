@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import type { Skill } from "./types.js";
 import { normalizeText, sha256Hex } from "./utils.js";
 
@@ -16,4 +17,20 @@ export async function readSkillFile(path: string, label: string): Promise<Skill>
     throw new Error(`${label} 仍含 TODO 或占位输出段，请先填写规则再启用 ready`);
   }
   return { status, body, sha256: sha256Hex(text) };
+}
+
+/** Combine ordered rules for roles with a single input.skill field. */
+export async function readSkillCombination(paths: string, label: string) {
+  const files = paths.split(",").map(p => p.trim());
+  if (files.some(p => !p)) throw Error(label + " Skill 路径为空");
+  const absolute = files.map(p => resolve(p));
+  const items = await Promise.all(absolute.map(p => readSkillFile(p, label)));
+  if (items.length === 1) return { path: absolute[0], ...items[0] };
+  if (items.some(s => s.status !== "ready")) throw Error(label + " 组合含未就绪规则");
+  return {
+    path: absolute.join(","),
+    status: "ready" as const,
+    body: items.map(s => s.body).join("\n\n"),
+    sha256: sha256Hex(JSON.stringify(items.map(s => s.sha256))),
+  };
 }

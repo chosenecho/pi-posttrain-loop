@@ -70,3 +70,10 @@
 - 同一材料用不同出题规则生成相同题干，两个组合各自有进度且切回时不重复请求。见[组合与来源测试](../test/sft-production.test.ts#L107)。
 - 审核时中断，续跑沿用已完成的回答。见[续跑测试](../test/sft-production.test.ts#L144)。
 - 上游未报告缓存信息与明确报告零命中必须区分。见[分片响应与加权统计](../test/sft-production.test.ts#L206)。
+
+## 数据集制作流程回归
+
+- [非流式计量](../test/usage.test.ts) 对三种缓存字段和缺失情况使用同一个生成值，核对命中、未命中、覆盖率与缺失价格处理。
+- [SFT 与下游](../test/sft-production.test.ts) 检查通过两次但只交付一次的成本、仅复审、返工后的历史、CoT 多轮导出、DPO 预览不建表和重复导入。
+- [CPT](../test/cpt-pipeline.test.ts) 用两套分层、改写与综合规则验证独立进度和原组合恢复。
+- [Eval](../test/eval-store-and-make.test.ts) 核对替换规则和离线重导的字节一致性，禁止输出路径覆盖工作库。

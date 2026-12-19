@@ -12,7 +12,7 @@ import { resolveApiEndpoint } from "../shared/api-config.js";
 import { MAX_REQUEST_MIN_INTERVAL_MS } from "../shared/concurrency.js";
 import { DEFAULT_CPT_PROMPTS_DIR, DEFAULT_SKILLS_DIR } from "../shared/paths.js";
 import { nonEmpty } from "../shared/schema.js";
-import { readSkillFile } from "../shared/skill-loader.js";
+import { readSkillCombination } from "../shared/skill-loader.js";
 import type { SkillSnapshot } from "../shared/types.js";
 import { normalizeText } from "../shared/utils.js";
 
@@ -58,11 +58,10 @@ async function readPromptFile(filePath: string, label: string): Promise<string> 
 }
 
 export async function loadCptSkill(name: string, filePath: string): Promise<SkillSnapshot> {
-  const absPath = resolve(filePath);
-  const loaded = await readSkillFile(absPath, name);
+  const loaded = await readSkillCombination(filePath, name);
   return {
     name,
-    path: absPath,
+    path: loaded.path,
     status: loaded.status,
     body: loaded.body,
     sha256: loaded.sha256,
@@ -75,10 +74,8 @@ export async function loadCptTierAssets(options: {
   tierSkillPath?: string;
 } = {}): Promise<CptTierAssets> {
   const promptDir = resolve(options.promptsDir ?? DEFAULT_CPT_PROMPTS_DIR);
-  const skillPath = resolve(
-    options.tierSkillPath ??
-      (options.skillsDir ? join(options.skillsDir, "cpt-tier", "SKILL.md") : DEFAULT_CPT_TIER_SKILL),
-  );
+  const skillPath = options.tierSkillPath ??
+      (options.skillsDir ? join(options.skillsDir, "cpt-tier", "SKILL.md") : DEFAULT_CPT_TIER_SKILL);
   const [prompt, skill] = await Promise.all([
     readPromptFile(join(promptDir, "tier.md"), "cpt.tier 系统提示词"),
     loadCptSkill("cpt-tier", skillPath),
@@ -98,14 +95,10 @@ export async function loadCptRewriteAssets(options: {
   const useLlmJudge = options.useLlmJudge ?? true;
   const skillFolder = options.view === "v1_essay" ? "cpt-rewrite-essay" : "cpt-rewrite-notes";
   const defaultRewriteSkill = options.view === "v1_essay" ? DEFAULT_CPT_ESSAY_SKILL : DEFAULT_CPT_NOTES_SKILL;
-  const rewriteSkillPath = resolve(
-    options.rewriteSkillPath ??
-      (options.skillsDir ? join(options.skillsDir, skillFolder, "SKILL.md") : defaultRewriteSkill),
-  );
-  const judgeSkillPath = resolve(
-    options.judgeSkillPath ??
-      (options.skillsDir ? join(options.skillsDir, "cpt-judge", "SKILL.md") : DEFAULT_CPT_JUDGE_SKILL),
-  );
+  const rewriteSkillPath = options.rewriteSkillPath ??
+      (options.skillsDir ? join(options.skillsDir, skillFolder, "SKILL.md") : defaultRewriteSkill);
+  const judgeSkillPath = options.judgeSkillPath ??
+      (options.skillsDir ? join(options.skillsDir, "cpt-judge", "SKILL.md") : DEFAULT_CPT_JUDGE_SKILL);
 
   const [rewritePrompt, rewriteSkill, judgePrompt, judgeSkill] = await Promise.all([
     readPromptFile(join(promptDir, "rewrite.md"), "cpt.rewrite 系统提示词"),
@@ -138,14 +131,10 @@ export async function loadCptSynthesizeAssets(options: {
 } = {}): Promise<CptSynthesizeAssets> {
   const promptDir = resolve(options.promptsDir ?? DEFAULT_CPT_PROMPTS_DIR);
   const useLlmJudge = options.useLlmJudge ?? true;
-  const synthesizeSkillPath = resolve(
-    options.synthesizeSkillPath ??
-      (options.skillsDir ? join(options.skillsDir, "cpt-synthesize", "SKILL.md") : DEFAULT_CPT_SYNTHESIZE_SKILL),
-  );
-  const judgeSkillPath = resolve(
-    options.judgeSkillPath ??
-      (options.skillsDir ? join(options.skillsDir, "cpt-judge", "SKILL.md") : DEFAULT_CPT_JUDGE_SKILL),
-  );
+  const synthesizeSkillPath = options.synthesizeSkillPath ??
+      (options.skillsDir ? join(options.skillsDir, "cpt-synthesize", "SKILL.md") : DEFAULT_CPT_SYNTHESIZE_SKILL);
+  const judgeSkillPath = options.judgeSkillPath ??
+      (options.skillsDir ? join(options.skillsDir, "cpt-judge", "SKILL.md") : DEFAULT_CPT_JUDGE_SKILL);
 
   const [synthesizePrompt, synthesizeSkill, judgePrompt, judgeSkill] = await Promise.all([
     readPromptFile(join(promptDir, "synthesize.md"), "cpt.synthesize 系统提示词"),

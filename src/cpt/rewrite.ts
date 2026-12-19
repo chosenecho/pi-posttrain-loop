@@ -1,3 +1,4 @@
+import { cptCombo } from "./workflow-helpers.js";
 import { resolve } from "node:path";
 import type { PiClient } from "../engine/index.js";
 import { combineSignals, isOperationAborted, throwIfAborted } from "../shared/cancellation.js";
@@ -60,6 +61,7 @@ export interface CptRewriteWorkflowOptions {
 export interface CptRewriteWorkflowResult {
   readonly db: string;
   readonly runId: number;
+  readonly combo: string;
   readonly view: CptRewriteView;
   readonly tiers: CptTier[];
   readonly selectedMaterials: number;
@@ -128,6 +130,7 @@ export async function runCptRewriteWorkflow(
         )
       : undefined;
 
+  const combo = cptCombo(view, assets?.prompts ?? {}, assets?.skills ?? {});
   const store = new CptStore(dbPath);
   let runId = 0;
   try {
@@ -137,7 +140,7 @@ export async function runCptRewriteWorkflow(
 
     const rawPending = options.force
       ? store.listTieredMaterials({ tiers })
-      : store.listMaterialsPendingRewrite({ view, tiers });
+      : store.listMaterialsPendingRewrite({ view, tiers, combo: isLlmView ? combo : undefined });
     const materialIdSet =
       options.materialIds && options.materialIds.length > 0
         ? new Set(options.materialIds)
@@ -158,6 +161,7 @@ export async function runCptRewriteWorkflow(
     runId = store.createRun({
       kind: "rewrite",
       config: {
+        combo,
         view,
         tiers,
         limit: options.limit ?? null,
@@ -313,6 +317,7 @@ export async function runCptRewriteWorkflow(
     return {
       db: dbPath,
       runId,
+      combo,
       view,
       tiers,
       selectedMaterials: selected.length,

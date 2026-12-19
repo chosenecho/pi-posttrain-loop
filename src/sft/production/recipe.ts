@@ -71,4 +71,11 @@ export async function recipe(
   );
   return { steps, questions, dialogue, requirements, limit, turns, attempts };
 }
-export type Recipe = Awaited<ReturnType<typeof recipe>>;
+export type Recipe = Awaited<ReturnType<typeof recipe>> & { rejudgePlan?: string };
+
+export function rejudge(current: Recipe, prior: Recipe): Recipe {
+  const fixed = (r: Recipe) =>
+    id(r.questions, r.steps.answer, r.steps.followup, r.turns, r.attempts, r.requirements);
+  if (fixed(current) !== fixed(prior)) throw Error("复审只允许改变审核规则，其他参数须与原方案一致");
+  return { ...current, rejudgePlan: prior.dialogue, dialogue: id("rejudge-v1", prior.dialogue, current.dialogue) };
+}

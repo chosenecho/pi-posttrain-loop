@@ -21,11 +21,25 @@ npm run sft -- produce export --input test/fixtures/sft-materials.jsonl --plan d
 - 状态、检查和导出使用与生产相同的输入、规则、轮次、题量和尝试上限。来源与正文共同标识材料。更换出题规则、顺序、提示词或出题上限会独立出题。仅换作答或审核规则会重新制作对话，沿用题目。切回已完成组合不会再次调用模型。
 - Ctrl+C 后重复原命令恢复。生成有效空题单也算已处理。调用失败或格式异常可重试，已完成步骤从库中读取。审核淘汰或耗尽修改次数的记录不会自动重试。任务执行中避免同时启动第二个写入进程。
 
+### 只复审合格对话
+
+记下原运行输出里的 `run.batch`。用 `--rejudge-from` 选择该批次的方案，在本次输入范围内复审该方案已通过的对话。下例假设原批次为 1，使用普通题、两轮和其他默认参数。
+
+```sh
+npm run sft -- produce run --input test/fixtures/sft-materials.jsonl --turns 2 --rejudge-from 1 --judge relevance,grounding
+```
+
+复审沿用原方案的出题、作答、追问和轮次参数。逐轮通过时只调用审核。要求修改时，从该轮开始返工，重新生成受影响的后续对话。原结果保留。查询、续跑和导出复审结果时带相同的复审参数。
+
 ### 交付和计量
 
 `status` 统计当前材料与方案的进度。`inspect` 导出含来源、规则版本和模型输出的私有审计记录。`export` 只写合格对话的 `messages`，按完整消息去重。已有目标文件不会被覆盖。存在失败或未完成项时，导出只覆盖已通过部分。
 
 `run` 统计本次新增结果与实际请求。工作库中的 `batches` 保存方案和汇总，`usage` 保存请求计量。按角色和整批报告命中、明确零命中、未知请求数与覆盖率。命中率按已知输入 Token 加权。可用 `--rates` 指定 JSON 价格文件，提供 `currency` 与每百万 Token 的 `input`、`output`、`cacheRead`、`cacheWrite` 单价。缺价格或统计不全时不估算整批成本。
+
+`accepted` 是本次通过的对话数，`delivered` 是相同输入和方案下去重后新增的可交付数。两项单价分别是 `costPerAccepted` 和 `costPerDelivered`，只包含本批请求。没有新增交付时后一项为空。复审费用不含原批次的出题和作答费用。若 `usageWriteFailed` 为真，工作库的请求明细不全。
+
+合格对话可直接供 [CoT](cot.md) 和 [DPO](dpo.md) 按轮读取。它们可以按实际写入结果的批次编号筛选，多个批次续跑同一方案时应一并选择。
 
 ## 既有 weimingzi 工作库
 

@@ -1,12 +1,13 @@
 import { ALL_SFT_PROFILES, DEFAULT_SFT_PROFILE, type SftProfile } from "../shared/types.js";
 
 export type ThinkTier = "short" | "medium" | "long";
-export type SourceProfile = SftProfile;
+export const SOURCE_PROFILES = [...ALL_SFT_PROFILES, "production"] as const;
+export type SourceProfile = SftProfile | "production";
 export type ProfileFilter = "all" | SourceProfile;
 
 export function normalizeSourceProfile(raw: string | null | undefined): SourceProfile {
   const normalized = (raw ?? DEFAULT_SFT_PROFILE).trim().toLowerCase();
-  if ((ALL_SFT_PROFILES as readonly string[]).includes(normalized)) {
+  if ((SOURCE_PROFILES as readonly string[]).includes(normalized)) {
     return normalized as SourceProfile;
   }
   return DEFAULT_SFT_PROFILE;
@@ -14,10 +15,10 @@ export function normalizeSourceProfile(raw: string | null | undefined): SourcePr
 
 export function parseProfileFilter(raw: string | undefined, label = "--profile"): ProfileFilter {
   const normalized = (raw ?? "all").trim().toLowerCase();
-  if (normalized === "all" || (ALL_SFT_PROFILES as readonly string[]).includes(normalized)) {
+  if (normalized === "all" || (SOURCE_PROFILES as readonly string[]).includes(normalized)) {
     return normalized as ProfileFilter;
   }
-  throw new Error(`${label} 仅支持 all、${ALL_SFT_PROFILES.join("、")}，当前值：${raw}`);
+  throw new Error(`${label} 仅支持 all、${SOURCE_PROFILES.join("、")}，当前值：${raw}`);
 }
 
 export function parseTierFilter(raw: string | undefined, label = "--tier"): ThinkTier[] | undefined {

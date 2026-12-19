@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { DEFAULT_EVAL_PROMPTS_DIR, DEFAULT_EVAL_SKILLS_DIR } from "../shared/paths.js";
 import { nonEmpty } from "../shared/schema.js";
-import { readSkillFile } from "../shared/skill-loader.js";
+import { readSkillCombination } from "../shared/skill-loader.js";
 import type { SkillSnapshot } from "../shared/types.js";
 import { normalizeText } from "../shared/utils.js";
 
@@ -97,11 +97,10 @@ async function readPromptFile(filePath: string, label: string): Promise<string> 
 }
 
 async function loadEvalSkill(name: string, filePath: string): Promise<EvalSkillSnapshot> {
-  const absPath = resolve(filePath);
-  const loaded = await readSkillFile(absPath, name);
+  const loaded = await readSkillCombination(filePath, name);
   return {
     name,
-    path: absPath,
+    path: loaded.path,
     status: loaded.status,
     body: loaded.body,
     sha256: loaded.sha256,
@@ -144,10 +143,13 @@ export async function loadEvalBuildAssets(options: {
   promptsDir?: string;
   skillsDir?: string;
   answerStylePath?: string;
+  designSkillPath?: string;
+  criticSkillPath?: string;
+  verifierSkillPath?: string;
 } = {}): Promise<EvalBuildAssets> {
   const promptsDir = resolve(options.promptsDir ?? DEFAULT_EVAL_PROMPTS_DIR);
   const skillsDir = resolve(options.skillsDir ?? DEFAULT_EVAL_SKILLS_DIR);
-  const answerStylePath = resolve(options.answerStylePath ?? DEFAULT_ANSWER_STYLE_SKILL_PATH);
+  const answerStylePath = options.answerStylePath ?? DEFAULT_ANSWER_STYLE_SKILL_PATH;
 
   const [
     probeWriter,
@@ -167,11 +169,11 @@ export async function loadEvalBuildAssets(options: {
     readPromptFile(join(promptsDir, "reference.md"), "reference 系统提示词"),
     readPromptFile(join(promptsDir, "verifier.md"), "verifier 系统提示词"),
     readPromptFile(join(promptsDir, "adversary.md"), "adversary 系统提示词"),
-    loadEvalSkill("probe-design", join(skillsDir, "probe-design", "SKILL.md")),
-    loadEvalSkill("probe-critic", join(skillsDir, "probe-critic", "SKILL.md")),
+    loadEvalSkill("probe-design", options.designSkillPath ?? join(skillsDir, "probe-design", "SKILL.md")),
+    loadEvalSkill("probe-critic", options.criticSkillPath ?? join(skillsDir, "probe-critic", "SKILL.md")),
     loadEvalSkill("answer-style", answerStylePath),
     loadEvalSkill("probe-answer", join(skillsDir, "probe-answer", "SKILL.md")),
-    loadEvalSkill("reference-verifier", join(skillsDir, "reference-verifier", "SKILL.md")),
+    loadEvalSkill("reference-verifier", options.verifierSkillPath ?? join(skillsDir, "reference-verifier", "SKILL.md")),
     loadEvalSkill("adversary-tactics", join(skillsDir, "adversary-tactics", "SKILL.md")),
   ]);
 

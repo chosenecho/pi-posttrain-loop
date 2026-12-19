@@ -76,6 +76,8 @@ export function beginRequest(
     if (done) return;
     done = true;
     const tokens = normalizeTokens(usage);
+    if (cacheReported === undefined && usage && typeof usage === "object" && !("input" in usage))
+      cacheReported = Number.isSafeInteger(rawCacheRead(usage as Record<string, unknown>));
     try {
       ctx.emit({
         request,
@@ -100,14 +102,18 @@ export function beginRequest(
   };
 }
 
+export function rawCacheRead(u: Record<string, unknown>) {
+  const details = u.prompt_tokens_details as { cached_tokens?: number } | undefined;
+  return details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? u.cached_tokens;
+}
+
 /** Pi reports exclusive input, OpenAI includes cached reads in prompt_tokens.
  * Reasoning tokens already belong to completion_tokens. Unknown is never zero. */
 export function normalizeTokens(raw: unknown): Tokens | undefined {
   if (!raw || typeof raw !== "object") return;
   const u = raw as Record<string, unknown>;
-  const details = u.prompt_tokens_details as { cached_tokens?: number } | undefined;
   const pi = "input" in u;
-  const cacheRead = (pi ? u.cacheRead : details?.cached_tokens) ?? 0;
+  const cacheRead = (pi ? u.cacheRead : rawCacheRead(u)) ?? 0;
   const cacheWrite = u.cacheWrite ?? 0;
   const input = pi ? u.input : u.prompt_tokens;
   const output = pi ? u.output : u.completion_tokens;
@@ -123,11 +129,29 @@ export function normalizeTokens(raw: unknown): Tokens | undefined {
   return tokens;
 }
 
+export function cacheSummary(rows: readonly RequestUsage[]) {
+  let read = 0, input = 0, hits = 0, known = 0;
+  for (const row of rows) {
+    const t = row.tokens;
+    if (!t || (!row.cacheReported && !t.cacheRead)) continue;
+    known++;
+    read += t.cacheRead;
+    input += t.input + t.cacheRead + t.cacheWrite;
+    if (t.cacheRead > 0) hits++;
+  }
+  return {
+    hits, zero: known - hits, unknown: rows.length - known,
+    coverage: rows.length ? known / rows.length : null,
+    hitRate: input ? read / input : null,
+  };
+}
+
 export function usageSummary(
   rows: RequestUsage[],
   accepted: number,
   elapsedMs: number,
   pricing?: { currency: string; version: string; perMillion: Record<string, Tokens> },
+  delivered?: number,
 ) {
   const seen = new Set<number>();
   let estimated = 0,
@@ -146,9 +170,11 @@ export function usageSummary(
     priced++;
     for (const key of keys) estimated += row.tokens[key] * rate[key];
   }
-  const cost = rows.length && priced === rows.length ? estimated / 1e6 : null;
+  const cache = cacheSummary(rows);
+  const cost = rows.length && !cache.unknown && priced === rows.length ? estimated / 1e6 : null;
   return {
     requests: rows.length,
+    cache,
     known,
     priced,
     total,
@@ -157,6 +183,7 @@ export function usageSummary(
     currency: pricing?.currency,
     version: pricing?.version,
     estimatedCost: cost,
+    ...(delivered === undefined ? {} : { delivered, costPerDelivered: delivered && cost !== null ? cost / delivered : null }),
     costPerAccepted: accepted > 0 && cost !== null ? cost / accepted : null,
     acceptedPerHour: elapsedMs > 0 ? (3600000 * accepted) / elapsedMs : null,
   };

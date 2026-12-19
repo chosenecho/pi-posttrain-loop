@@ -1,5 +1,15 @@
 # CoT 推理样本制作
 
+新版 SFT 使用 `--db data/sft-production.sqlite`，可加 `--runs 1,2` 限定来源批次。保留同一问题的多个版本时默认选最新通过的对话。旧工作库的默认位置不变。
+
+```sh
+npm run cot -- weimingzi status --db data/sft-production.sqlite
+npm run cot -- weimingzi pilot --db data/sft-production.sqlite --limit 4
+npm run cot -- weimingzi export --db data/sft-production.sqlite --out output/cot-train.jsonl
+```
+
+`--writer-skill` 和 `--judge-skill` 分别选择补写与审核规则。新版工作库按所选规则、提示词和检查参数跳过已完成轮次。可通过 `--cot-run` 选择某次补写结果。生产库已有的 SFT 任务应先结束再启动写入。
+
 输入来自 SFT 工作库中可用的问答轮次。[生成与审核角色](../../src/cot/roles.ts)都不接收原始转录材料。`cot-writer` 依据问答补写推理，`cot-judge` 核验推理与答案。遇到问题缺少必要条件时，回查输入样本，保持两个角色的来源盲化。
 
 ```sh

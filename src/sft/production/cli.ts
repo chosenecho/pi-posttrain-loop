@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DEFAULT_PRODUCTION_DB } from "../../shared/paths.js";
 import { readEngineConfig, createPiClient } from "../../engine/index.js";
-import { ordinary, distinction, recipe, roles } from "./recipe.js";
+import { ordinary, distinction, recipe, rejudge, roles } from "./recipe.js";
 import { openStore, job } from "./store.js";
 import { produce } from "./workflow.js";
 import type { Rates } from "./meter.js";
@@ -28,13 +28,14 @@ export async function productionCli(args: string[]) {
       limit: { type: "string", default: "2" },
       attempts: { type: "string", default: "3" },
       concurrency: { type: "string", default: "3" },
+      "rejudge-from": { type: "string" },
       rates: { type: "string" },
       help: { type: "boolean" },
     },
   });
   if (v.help || !action) {
     console.log(
-      "npm run sft -- produce <run|status|export|inspect> --input PATH [--plan ordinary|distinction] [--db PATH] [--out NEW_FILE] [--turns N] [--limit N] [--attempts N] [--concurrency N] [--question a,b] [--answer a,b] [--judge a,b] [--followup a,b] [--rates PATH]",
+      "npm run sft -- produce <run|status|export|inspect> --input PATH [--plan ordinary|distinction] [--db PATH] [--out NEW_FILE] [--turns N] [--limit N] [--attempts N] [--concurrency N] [--question a,b] [--answer a,b] [--judge a,b] [--followup a,b] [--rates PATH] [--rejudge-from BATCH]",
     );
     return;
   }
@@ -51,7 +52,7 @@ export async function productionCli(args: string[]) {
       const names = v[role]!.split(",").map((n) => n.trim());
       selected[role] = names;
     }
-  const r = await recipe(
+  let r = await recipe(
     selected,
     Number(v.limit),
     Number(v.turns),
@@ -87,6 +88,11 @@ export async function productionCli(args: string[]) {
   const cancel = () => controller.abort();
   process.once("SIGINT", cancel);
   try {
+    if (v["rejudge-from"] !== undefined) {
+      const prior = store.db.prepare("SELECT recipe FROM batches WHERE id=?").get(v["rejudge-from"]);
+      if (!prior) throw Error("找不到复审来源批次");
+      r = rejudge(r, JSON.parse(String(prior.recipe)));
+    }
     let run;
     if (action === "run") {
       const config = readEngineConfig();

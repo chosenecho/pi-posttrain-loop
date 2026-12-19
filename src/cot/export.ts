@@ -6,13 +6,13 @@ import {
   pickWebSearchToolVariant,
 } from "../shared/tool-schema.js";
 import {
-  ALL_SFT_PROFILES,
   type DedupPolicy,
   type ToolDefinition,
   type TrainingMessage,
 } from "../shared/types.js";
 import { createSeededRng, sha256Hex, shuffleInPlace } from "../shared/utils.js";
 import {
+  SOURCE_PROFILES,
   computeBatchStats,
   countContentChars,
   inferThinkTier,
@@ -364,7 +364,7 @@ export function buildCotExportDataset(
   const sourceRunSet = new Set<number>();
   const cotRunSet = new Set<number>();
   const profileDistribution = Object.fromEntries(
-    ALL_SFT_PROFILES.map((p) => [p, 0]),
+    SOURCE_PROFILES.map((p) => [p, 0]),
   ) as Record<SourceProfile, number>;
   const turnNoDistribution: Record<number, number> = {};
   const tierDistribution: Record<ThinkTier, number> = { short: 0, medium: 0, long: 0 };

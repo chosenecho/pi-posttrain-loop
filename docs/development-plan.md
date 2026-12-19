@@ -51,6 +51,8 @@
 
 ### 具体改动与验收（调查版本 `525fd37`）
 
+执行结果见[验收记录](workflow-acceptance.md)。
+
 允许数据集共用语料。Test 和 Evaluation 使用同一条 Eval 制作流程。
 
 | 流程 | 调查结果 | 拟改动与验收 |

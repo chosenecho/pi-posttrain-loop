@@ -13,7 +13,7 @@ const ROOT_HELP = `pi-posttrain-loop 命令行入口（<流程> <语料集> <动
   npm run sft -- <weimingzi|textbook> <动作>     SFT 数据制作
   npm run cot -- <weimingzi|textbook> <动作>     CoT 脱稿思考链制作
   npm run dpo -- <weimingzi|textbook> <动作>     DPO 偏好数据采样、裁判与导出
-  npm run eval -- <weimingzi|textbook> <动作>    Eval 造卷、盲测与对比
+  npm run eval -- <weimingzi|textbook> <动作>    Test / Eval 制题、标定、冻结和导出
 
 全局只读总览：
   npm run status                                 一键查看全部语料与 SQLite 进度
@@ -33,7 +33,7 @@ const ROOT_HELP = `pi-posttrain-loop 命令行入口（<流程> <语料集> <动
   npm run cot -- weimingzi pilot
   npm run cot -- weimingzi export
   npm run eval -- weimingzi build --limit 10
-  npm run eval -- weimingzi evaluate --suite eval-v1 --candidate sft-v1 --out output/eval/sft-v1.md
+  npm run eval -- weimingzi export --suite eval-v1 --out output/eval/eval-v1.jsonl
 
 使用 npm run <ingest|cpt|sft|cot|eval> -- --help 查看各流程详细动作。
 `;

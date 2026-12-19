@@ -255,6 +255,8 @@ export interface DpoJudgeWorkflowOptions {
   readonly judgeThinkingLevel?: string;
   readonly promptsDir?: string;
   readonly skillsDir?: string;
+  readonly screenSkillPath?: string;
+  readonly pairwiseSkillPath?: string;
   readonly concurrency?: number;
   readonly callMaxAttempts?: number;
   readonly callRetryDelayMs?: number;
@@ -292,6 +294,8 @@ export async function runDpoJudgeWorkflow(
     (await loadDpoJudgeAssets({
       promptsDir: options.promptsDir,
       skillsDir: options.skillsDir,
+      screenSkillPath: options.screenSkillPath,
+      pairwiseSkillPath: options.pairwiseSkillPath,
     }));
 
   if (options.reusePairs && options.judgeRunId === undefined) throw new Error("--reuse-pairs 需要指定 --judge-run");

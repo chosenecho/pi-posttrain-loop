@@ -11,6 +11,19 @@
 
 [改写](../../src/cpt/rewrite.ts)与[综合](../../src/cpt/synthesize.ts)可使用 `cpt-judge` 审核。抽检时将结论、限制条件和例子与来源对照，尤其检查综述是否混淆不同材料的主张。
 
+## 更换组合与续跑
+
+`tier`、`rewrite`、`synthesize` 返回 `combo`。更换分层、改写、综合或对应审核规则后，同一材料可重新进入相应步骤。切回原组合时复用已有成果。分层会恢复该组合已记录的判断。原文视图不调用模型。
+
+```sh
+npm run cpt -- weimingzi status
+npm run cpt -- weimingzi rewrite --view v1_essay --rewrite-skill skills/cpt-rewrite-essay/SKILL.md,skills/production/style/SKILL.md --limit 1
+npm run cpt -- weimingzi review --combo HASH --out output/cpt/review.md
+npm run cpt -- weimingzi export --combo HASH --out output/cpt/essay.jsonl --heldout-out output/cpt/essay-heldout.jsonl
+```
+
+将 `HASH` 换成对应组合的完整标识。`status` 列出已记录的组合和完成量。`review` 用于改写稿，`export` 可选改写或综合组合。省略组合时沿用同一材料同一形式或同一主题取最新合格版本的规则。`synthesize --notes-combo HASH` 指定使用哪组笔记。旧记录没有组合标识，仍可按原方式导出。首次使用新组合可能重做，先用小批量核对。
+
 ## 示例
 
 ```sh

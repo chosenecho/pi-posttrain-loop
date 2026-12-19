@@ -12,7 +12,7 @@ import { resolveApiEndpoint } from "../shared/api-config.js";
 import { MAX_REQUEST_MIN_INTERVAL_MS } from "../shared/concurrency.js";
 import { DEFAULT_PROMPTS_DIR, DEFAULT_SKILLS_DIR } from "../shared/paths.js";
 import { nonEmpty } from "../shared/schema.js";
-import { readSkillFile } from "../shared/skill-loader.js";
+import { readSkillCombination } from "../shared/skill-loader.js";
 import type { SkillSnapshot } from "../shared/types.js";
 import { normalizeText } from "../shared/utils.js";
 
@@ -40,11 +40,10 @@ async function readPromptFile(filePath: string, label: string): Promise<string> 
 }
 
 export async function loadCotSkill(name: "cot-writer" | "cot-judge", filePath: string): Promise<SkillSnapshot> {
-  const absPath = resolve(filePath);
-  const loaded = await readSkillFile(absPath, name);
+  const loaded = await readSkillCombination(filePath, name);
   return {
     name,
-    path: absPath,
+    path: loaded.path,
     status: loaded.status,
     body: loaded.body,
     sha256: loaded.sha256,
@@ -60,8 +59,8 @@ export async function loadCotAssets(options: {
 } = {}): Promise<CotAssets> {
   const promptDir = resolve(options.promptsDir ?? DEFAULT_COT_PROMPTS_DIR);
   const useLlmJudge = options.useLlmJudge ?? true;
-  const writerSkillPath = resolve(options.writerSkillPath ?? DEFAULT_COT_WRITER_SKILL);
-  const judgeSkillPath = resolve(options.judgeSkillPath ?? DEFAULT_COT_JUDGE_SKILL);
+  const writerSkillPath = options.writerSkillPath ?? DEFAULT_COT_WRITER_SKILL;
+  const judgeSkillPath = options.judgeSkillPath ?? DEFAULT_COT_JUDGE_SKILL;
 
   const [writerPrompt, writerSkill, judgePrompt, judgeSkill] = await Promise.all([
     readPromptFile(join(promptDir, "cot-writer.md"), "cot-writer 系统提示词"),

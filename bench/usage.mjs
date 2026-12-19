@@ -4,9 +4,12 @@ import { usageSummary } from "../src/shared/usage.ts";
 
 const { positionals, values } = parseArgs({
   allowPositionals: true,
-  options: { accepted: { type: "string" }, "elapsed-ms": { type: "string" }, pricing: { type: "string" } },
+  options: { delivered: { type: "string" }, accepted: { type: "string" }, "elapsed-ms": { type: "string" }, pricing: { type: "string" } },
 });
 const accepted = Number(values.accepted);
+const delivered = values.delivered === undefined ? undefined : Number(values.delivered);
+if (delivered !== undefined && (!Number.isSafeInteger(delivered) || delivered < 0 || delivered > accepted))
+  throw Error("--delivered must be a non-negative integer no greater than --accepted");
 const elapsed = Number(values["elapsed-ms"]);
 if (
   !positionals.length ||
@@ -15,7 +18,7 @@ if (
   !Number.isFinite(elapsed) ||
   elapsed <= 0
 ) {
-  throw Error("Expected <log.jsonl> ... --accepted <unique outputs> --elapsed-ms <wall time> [--pricing <file.json>]");
+  throw Error("Expected <log.jsonl> ... --accepted <accepted> [--delivered <unique outputs>] --elapsed-ms <wall time> [--pricing <file.json>]");
 }
 const pricing = values.pricing ? JSON.parse(readFileSync(values.pricing, "utf8")) : undefined;
 if (pricing && (!pricing.currency || !pricing.version || !pricing.perMillion)) throw Error("Incomplete price table");
@@ -38,7 +41,7 @@ for (const path of positionals) {
   }
 }
 
-const summarize = (rows) => usageSummary(rows, accepted, elapsed, pricing);
+const summarize = (rows) => usageSummary(rows, accepted, elapsed, pricing, delivered);
 const byRole = Object.entries(Object.groupBy(entries, (row) => row.role)).map(([role, rows]) => {
   const failed = rows.filter((r) => !(r.status >= 200 && r.status < 300));
   const total = summarize(rows);
@@ -47,6 +50,7 @@ const byRole = Object.entries(Object.groupBy(entries, (row) => row.role)).map(([
     requests: rows.length,
     unknown: rows.length - total.known,
     tokens: total.total,
+    cache: total.cache,
     estimatedCost: total.estimatedCost,
     failedRequests: failed.length,
     failedCost: failed.length ? summarize(failed).estimatedCost : 0,

@@ -1,5 +1,6 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { protectedDatabaseFiles, resolveAndValidateOutputPlan } from "../shared/output-plan.js";
+import { publishOutputFiles } from "../shared/output-publication.js";
+import { DEFAULT_EVAL_DB } from "../shared/paths.js";
 import { combineSignals, throwIfAborted } from "../shared/cancellation.js";
 import { nonEmpty } from "../shared/schema.js";
 import { nowIso, sha256Hex } from "../shared/utils.js";
@@ -117,6 +118,8 @@ function selectWithEasyCap(
 export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<FreezeSuiteReport> {
   const { evalStore } = options;
   const suiteName = nonEmpty(options.name, "--suite");
+  resolveAndValidateOutputPlan({ data: options.exportPath, manifest: options.manifestOutPath },
+    protectedDatabaseFiles(evalStore.path));
   const maxEasyRatio = options.maxEasyRatio ?? DEFAULT_MAX_EASY_RATIO;
   if (!Number.isFinite(maxEasyRatio) || maxEasyRatio < 0 || maxEasyRatio > 1) {
     throw new Error("--max-easy-ratio 必须在 [0, 1] 范围内");
@@ -321,6 +324,7 @@ export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<Free
 
     const manifest: Record<string, unknown> = {
       suiteName,
+      personas: Object.fromEntries(exportedLines.map(line => [line.itemKey, line.persona])),
       runIds: sortedRunIds,
       executionRunIds,
       buildPlanIds,
@@ -380,14 +384,45 @@ export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<Free
   });
 
   const { suite, jsonl } = frozen;
-  if (options.exportPath) {
-    await mkdir(dirname(options.exportPath), { recursive: true });
-    await writeFile(options.exportPath, jsonl, "utf8");
-  }
-  if (options.manifestOutPath) {
-    await mkdir(dirname(options.manifestOutPath), { recursive: true });
-    await writeFile(options.manifestOutPath, JSON.stringify(suite.manifest, null, 2) + "\n", "utf8");
-  }
-
+  await writeSuite(options, suite.manifest, jsonl);
   return frozen.report;
+}
+
+type SuiteOutput = Pick<FreezeSuiteOptions, "evalStore" | "exportPath" | "manifestOutPath" | "signal">;
+
+async function writeSuite(options: SuiteOutput, manifest: Record<string, unknown>, jsonl: string) {
+  const files: Array<{path: string; content: string}> = [];
+  if (options.exportPath) files.push({path: options.exportPath, content: jsonl});
+  if (options.manifestOutPath) files.push({path: options.manifestOutPath, content: JSON.stringify(manifest, null, 2) + "\n"});
+  if (!files.length) return;
+  resolveAndValidateOutputPlan({ data: options.exportPath, manifest: options.manifestOutPath },
+    protectedDatabaseFiles(options.evalStore.path));
+  await publishOutputFiles({ files, manifest: { content: {} }, signal: options.signal });
+}
+
+/** Older suites lack persona snapshots. Check the entire file against its
+ * frozen digest before publishing any reconstructed records. */
+export async function exportEvalSuite(options: {
+  evalDbPath?: string; suiteName: string; exportPath: string; manifestOutPath?: string;
+}) {
+  const exportPath = nonEmpty(options.exportPath, "--out");
+  const store = new EvalStore(options.evalDbPath ?? DEFAULT_EVAL_DB, { readOnly: true });
+  try {
+    const suite = store.getSuite(nonEmpty(options.suiteName, "--suite"));
+    if (!suite) throw Error("没有找到冻结版本");
+    const personas = suite.manifest.personas as Record<string, string> | undefined;
+    const lines = store.listSuiteItems(suite.id).map(item => {
+      const { itemKey, videoKey, probeType, difficulty, messages, rubrics } = item;
+      const persona = personas ? personas[itemKey] : store.getProbe(Number(itemKey.replace(/^probe:/, "")))?.persona;
+      if (typeof persona !== "string") throw Error("冻结题缺少 persona");
+      return JSON.stringify({itemKey, videoKey, probeType, difficulty, persona, messages, rubrics});
+    });
+    const jsonl = lines.join("\n") + "\n";
+    if (lines.length !== suite.itemCount || sha256Hex(jsonl) !== suite.sha256)
+      throw Error("冻结题集数量或摘要不匹配，未写入文件");
+    await writeSuite({ ...options, exportPath, evalStore: store }, suite.manifest, jsonl);
+    return { suite: suite.name, itemCount: suite.itemCount, sha256: suite.sha256, exportPath };
+  } finally {
+    store.close();
+  }
 }

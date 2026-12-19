@@ -1,3 +1,4 @@
+import { cptCombo } from "./workflow-helpers.js";
 import { resolve } from "node:path";
 import type { PiClient } from "../engine/index.js";
 import { combineSignals, isOperationAborted, throwIfAborted } from "../shared/cancellation.js";
@@ -154,6 +155,7 @@ export interface CptSynthesizeWorkflowOptions {
   readonly callRetryDelayMs?: number;
   readonly promptsDir?: string;
   readonly skillsDir?: string;
+  readonly notesCombo?: string;
   readonly synthesizeSkillPath?: string;
   readonly judgeSkillPath?: string;
   readonly reviewMdPath?: string;
@@ -165,6 +167,7 @@ export interface CptSynthesizeWorkflowResult {
   readonly db: string;
   readonly dryRun: boolean;
   readonly runId: number | null;
+  readonly combo: string;
   readonly candidateTopics: number;
   readonly selectedTopics: number;
   readonly passed: number;
@@ -211,11 +214,19 @@ export async function runCptSynthesizeWorkflow(
     );
   }
 
+  const assets = await loadCptSynthesizeAssets({
+    promptsDir: options.promptsDir,
+    skillsDir: options.skillsDir,
+    synthesizeSkillPath: options.synthesizeSkillPath,
+    judgeSkillPath: options.judgeSkillPath,
+    useLlmJudge,
+  });
+  const combo = cptCombo("v3_synthesis", assets.prompts, assets.skills, options.notesCombo);
   const readStore = new CptStore(dbPath, { readOnly: true });
   let allPlans: SynthesisTopicPlan[];
   try {
-    const passedNotes = readStore.listPassedRewrites({ views: ["v2_notes"], tiers: ["A"] });
-    const skipTopicKeys = options.force ? undefined : readStore.listPassedSynthesisTopicKeys();
+    const passedNotes = readStore.listPassedRewrites({ combo: options.notesCombo, views: ["v2_notes"], tiers: ["A"] });
+    const skipTopicKeys = options.force ? undefined : readStore.listPassedSynthesisTopicKeys(combo);
     allPlans = planSynthesisTopics(passedNotes, {
       minSources: options.minSources,
       maxSources: options.maxSources,
@@ -251,6 +262,7 @@ export async function runCptSynthesizeWorkflow(
       db: dbPath,
       dryRun,
       runId: null,
+      combo,
       candidateTopics: allPlans.length,
       selectedTopics: selected.length,
       passed: 0,
@@ -261,13 +273,6 @@ export async function runCptSynthesizeWorkflow(
     };
   }
 
-  const assets = await loadCptSynthesizeAssets({
-    promptsDir: options.promptsDir,
-    skillsDir: options.skillsDir,
-    synthesizeSkillPath: options.synthesizeSkillPath,
-    judgeSkillPath: options.judgeSkillPath,
-    useLlmJudge,
-  });
   const engineConfigs = options.client ? undefined : readCptEngineConfigs();
   const client = options.client ?? createCptClient(engineConfigs!);
   const boundSynthRole = bindRolePrompt(cptSynthesizeRole, assets.prompts.synthesize, [assets.skills.synthesize]);
@@ -295,6 +300,8 @@ export async function runCptSynthesizeWorkflow(
     runId = store.createRun({
       kind: "synthesize",
       config: {
+        combo,
+        notesCombo: options.notesCombo,
         minSources: options.minSources ?? DEFAULT_SYNTHESIS_MIN_SOURCES,
         maxSources: options.maxSources ?? DEFAULT_SYNTHESIS_MAX_SOURCES,
         maxInputChars: options.maxInputChars ?? DEFAULT_SYNTHESIS_MAX_INPUT_CHARS,
@@ -400,6 +407,7 @@ export async function runCptSynthesizeWorkflow(
       db: dbPath,
       dryRun: false,
       runId,
+      combo,
       candidateTopics: allPlans.length,
       selectedTopics: selected.length,
       ...counts,

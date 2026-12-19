@@ -416,6 +416,19 @@ test("E2E CPT pipeline runs tier -> v0/v1/v2 rewrite (with multi-window & judge 
   assert.equal(tierCalls, 3);
   assert.deepEqual(tierRes.byTier, { A: 2, B: 1, drop: 1 });
 
+  // Tier choices also resume independently; switching back restores the original decisions.
+  const altTier = await runCptTierWorkflow({ dbPath, client, tierSkillPath:
+    "skills/cpt-tier/SKILL.md,skills/production/style/SKILL.md" });
+  assert.notEqual(altTier.combo, tierRes.combo);
+  assert.equal(altTier.llmTiered, 3);
+  const originalTier = await runCptTierWorkflow({ dbPath, client });
+  assert.equal(originalTier.selectedMaterials, 0);
+  assert.equal(tierCalls, 6);
+  const activeTiers = new DatabaseSync(dbPath, {readOnly:true});
+  try {
+    assert.equal(activeTiers.prepare("SELECT count(*) AS n FROM material_tiers WHERE run_id=?").get(tierRes.runId)?.n, 4);
+  } finally { activeTiers.close(); }
+
   // 2. v0_source deterministic cleaning (0 LLM calls)
   const v0Res = await runCptRewriteWorkflow({
     dbPath,
@@ -440,6 +453,24 @@ test("E2E CPT pipeline runs tier -> v0/v1/v2 rewrite (with multi-window & judge 
   assert.equal(v1Res.selectedMaterials, 3);
   assert.equal(v1Res.passed, 3, `v1Res=${JSON.stringify(v1Res)}`);
   assert.equal(sawMultiWindowContinuation, true, "long doc must trigger multi-window previousContext");
+
+  // Changing the ordered rules should not require --force or replace the first variant.
+  const variant = { dbPath, view: "v1_essay" as const, tiers: ["A" as const, "B" as const],
+    longThreshold: 900, windowChars: 550, concurrency: 2, callRetryDelayMs: 0, client };
+  assert.equal((await runCptRewriteWorkflow(variant)).selectedMaterials, 0);
+  const alt = await runCptRewriteWorkflow({ ...variant,
+    rewriteSkillPath: "skills/cpt-rewrite-essay/SKILL.md,skills/production/style/SKILL.md" });
+  assert.notEqual(alt.combo, v1Res.combo);
+  assert.equal(alt.passed, 3);
+  assert.equal((await runCptRewriteWorkflow(variant)).selectedMaterials, 0);
+  const variants = new CptStore(dbPath, { readOnly: true });
+  try {
+    for (const v of [v1Res, alt]) {
+      const matches = variants.listPassedRewrites({combo:v.combo});
+      assert.equal(matches.length,3);
+      assert.ok(matches.every(row=>row.rewrite.run_id===v.runId));
+    }
+  } finally { variants.close(); }
 
   // 4. v2_notes (Tier-A only) with 1 revise -> pass cycle
   const v2ReviewMd = join(dir, "pilot-v2.md");
@@ -691,6 +722,12 @@ test("v3_synthesis workflow clusters Tier-A v2_notes, excludes heldout upfront, 
     client,
   });
   assert.equal(synthRes.passed, 1);
+  const previous = await runCptSynthesizeWorkflow({dbPath,dryRun:true,client});
+  const other = await runCptSynthesizeWorkflow({dbPath,dryRun:true,client,
+    synthesizeSkillPath:"skills/cpt-synthesize/SKILL.md,skills/production/style/SKILL.md"});
+  assert.equal(previous.combo, synthRes.combo);
+  assert.notEqual(previous.combo, other.combo);
+  assert.ok(other.candidateTopics > previous.candidateTopics);
   assert.equal(synthRes.errors, 0);
   assert.equal(sawRevise, true);
   assert.match(await readFile(reviewMd, "utf8"), /CPT 跨篇主题综述盲审稿/);

@@ -1,3 +1,4 @@
+import { exportEvalSuite } from "../eval/suite-freeze.js";
 import { parseArgs } from "node:util";
 import {
   buildEvalProbesWorkflow,
@@ -20,17 +21,18 @@ import {
 } from "../shared/cli-helpers.js";
 import { nonEmpty } from "../shared/schema.js";
 
-const EVAL_HELP = `Eval 原子化造卷与盲测流水线（npm run eval -- <weimingzi|textbook> <动作>）
+const EVAL_HELP = `Test / Eval 评测集制作（npm run eval -- <weimingzi|textbook> <动作>）
 
 语料集：
-  weimingzi    未明子视频语料（消费 weimingzi-eval.sqlite 已入库材料，原子化造题/标定/冻卷/盲测/对比）
+  weimingzi    未明子视频语料（消费 weimingzi-eval.sqlite 已入库材料，制题、标定、冻结与导出）
   textbook     教材语料（尚未实现）
 
 weimingzi 动作：
   build        阶段 1：消费 weimingzi-eval.sqlite 中已入库材料（source_materials）出题、审题、核验
   calibrate    阶段 2：对已通过（accepted）考题进行裸答 + 裁判难度标定
+  export       导出已有 Test / Eval 版本，--suite NAME --out FILE [--manifest-out FILE]
   freeze       阶段 3：冻结已标定考题为不可变评测套卷（suite_versions）
-  evaluate     阶段 4：候选模型脱稿作答 + 批卷（可选 --out 直接输出报告）
+  evaluate     旧版候选模型作答工具（独立于制卷）
   report       汇总已批卷评测报告（支持 --suites / --candidates / --out / --json-out）
   compare      对比两个候选模型（--baseline vs --target）分数 Δ 与逐题胜负
   inspect      抽检考题详情与评分卡（--run 按创建者；--execution-run <id|latest> 按执行关联）
@@ -38,10 +40,10 @@ weimingzi 动作：
 
 常用示例：
   npm run eval -- weimingzi build --limit 10 --max-probes 4 --concurrency 6
+  build 可选 --design-skill FILE --critic-skill FILE --verifier-skill FILE
   npm run eval -- weimingzi calibrate --bare-model <bare> --grader-model <grader> --concurrency 6
   npm run eval -- weimingzi freeze --suite eval-v1
-  npm run eval -- weimingzi evaluate --suite eval-v1 --candidate sft-v2 --out output/eval/sft-v2.md
-  npm run eval -- weimingzi compare --suites eval-v1 --baseline base --target sft-v2 --out output/eval/compare.md
+  npm run eval -- weimingzi export --suite eval-v1 --out output/eval/eval-v1.jsonl
   npm run eval -- weimingzi inspect --sample 10 --out output/eval/inspect.md
   npm run eval -- weimingzi suites
 `;
@@ -75,6 +77,9 @@ async function runWeimingziEvalCli(args: string[]): Promise<void> {
         "retry-delay-ms": { type: "string" },
         prompts: { type: "string" },
         skills: { type: "string" },
+        "design-skill": { type: "string" },
+        "critic-skill": { type: "string" },
+        "verifier-skill": { type: "string" },
         help: { type: "boolean", short: "h", default: false },
       },
       strict: true,
@@ -102,6 +107,9 @@ async function runWeimingziEvalCli(args: string[]): Promise<void> {
       callRetryDelayMs: parseIntOpt(values["retry-delay-ms"], "--retry-delay-ms"),
       promptsDir: values.prompts,
       skillsDir: values.skills,
+      designSkillPath: values["design-skill"],
+      criticSkillPath: values["critic-skill"],
+      verifierSkillPath: values["verifier-skill"],
       onProgress: (msg) => console.error(msg),
     });
     console.log(JSON.stringify(result, null, 2));
@@ -156,6 +164,19 @@ async function runWeimingziEvalCli(args: string[]): Promise<void> {
     });
     console.log(JSON.stringify(result, null, 2));
     if (result.exitCode) process.exitCode = result.exitCode;
+    return;
+  }
+
+  if (sub === "export") {
+    const { values } = parseArgs({ args: rest, options: {
+      "eval-db": { type: "string" }, suite: { type: "string" }, out: { type: "string" },
+      "manifest-out": { type: "string" }, help: { type: "boolean", short: "h" },
+    } });
+    if (values.help) return console.log(EVAL_HELP);
+    console.log(JSON.stringify(await exportEvalSuite({
+      evalDbPath: values["eval-db"], suiteName: nonEmpty(values.suite, "--suite"),
+      exportPath: nonEmpty(values.out, "--out"), manifestOutPath: values["manifest-out"],
+    }), null, 2));
     return;
   }
 
@@ -379,7 +400,7 @@ async function runWeimingziEvalCli(args: string[]): Promise<void> {
   }
 
   throw new Error(
-    `未知 eval weimingzi 动作：${args[0]}（可选：build、calibrate、freeze、evaluate、report、compare、inspect、suites）`,
+    `未知 eval weimingzi 动作：${args[0]}（可选：build、calibrate、freeze、export、evaluate、report、compare、inspect、suites）`,
   );
 }
 

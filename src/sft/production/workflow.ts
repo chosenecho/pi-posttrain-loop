@@ -57,6 +57,9 @@ export async function produce({
   const start = performance.now(),
     batch = store.start(r, model);
   const rows: RequestUsage[] = [];
+  const existing = store.passedDigests(materials, r);
+  let delivered = 0;
+  let usageWriteFailed = false;
   const log = store.db.prepare("INSERT INTO usage VALUES(?,?)");
   const gate = createWarmupGate();
   let accepted = 0,
@@ -150,8 +153,14 @@ export async function produce({
   }
 
   async function dialogue(m: Job, first: string, abort: AbortSignal) {
-    const existing = store.result(m, r, first);
-    if (existing && existing.state !== "failed") return;
+    const previous = store.result(m, r, first);
+    if (previous && previous.state !== "failed") return;
+    let prior: Message[] | undefined;
+    if (r.rejudgePlan) {
+      const source = store.result(m, { ...r, dialogue: r.rejudgePlan }, first);
+      if (source?.state !== "pass") throw Error("复审来源未通过");
+      prior = JSON.parse(String(source.messages));
+    }
     const history: Message[] = [];
     const finish = (state: string) =>
       store.outcome(m, r, first, state, history, batch);
@@ -163,14 +172,14 @@ export async function produce({
         let revision = {};
         for (let attempt = 0; attempt < r.attempts; attempt++) {
           const base = { history: [...history], question };
-          const { value: answer } = await call(
+          const answer = prior ? prior[turn * 2 + 1].content : (await call(
             m,
             "answer",
             key("answer", turn, attempt),
             { ...base, ...revision },
             text,
             abort,
-          );
+          )).value;
           const { value: verdict } = await call(
             m,
             "judge",
@@ -188,9 +197,16 @@ export async function produce({
             break;
           }
           if (attempt + 1 === r.attempts) return finish("exhausted");
+          prior = undefined; // The edited answer changes the context of all later turns.
           revision = { previousAnswer: answer, feedback: verdict.feedback };
         }
         if (turn + 1 === r.turns) break;
+        if (prior) {
+          const followup = prior[(turn + 1) * 2];
+          if (!followup) break;
+          question = followup.content;
+          continue;
+        }
         const next = await call(
           m,
           "followup",
@@ -207,6 +223,11 @@ export async function produce({
       }
       finish("pass");
       accepted++;
+      const digest = id(JSON.stringify(history));
+      if (!existing.has(digest)) {
+        existing.add(digest);
+        delivered++;
+      }
     } catch (e) {
       if (!(e instanceof StepFailure)) throw e;
       finish("failed");
@@ -217,21 +238,26 @@ export async function produce({
     await withBatchUsage(
       (event) => {
         rows.push(event);
-        log.run(batch, JSON.stringify(event));
+        try {
+          log.run(batch, JSON.stringify(event));
+        } catch {
+          // Never retry a billable call because its usage ledger was locked.
+          usageWriteFailed = true;
+        }
       },
       async () => {
-        await runConcurrentPool(
-          materials,
-          concurrency,
-          (m, _, s) => questions(m, s),
-          { signal },
-        );
-        const tasks = materials.flatMap((m) =>
-          store.list(m, r).map((q) => ({ m, q })),
-        );
-        const ordered = interleaveByKey(tasks, (t) => t.m.key, {
-          weightOf: (t) => t.m.text.length,
-        });
+        if (!r.rejudgePlan) {
+          await runConcurrentPool(materials, concurrency, (m, _, s) => questions(m, s), { signal });
+        }
+        // Keep shared prefixes near each other, but warm several materials in parallel.
+        const ordered: Array<{ m: Job; q: string }> = [];
+        for (let i = 0; i < materials.length; i += concurrency) {
+          const tasks = materials.slice(i, i + concurrency).flatMap((m) =>
+            store.list(m, r).map((q) => ({ m, q })),
+          );
+          const group = interleaveByKey(tasks, (t) => t.m.key, { weightOf: t => t.m.text.length });
+          for (const task of group) ordered.push(task);
+        }
         await runConcurrentPool(
           ordered,
           concurrency,
@@ -243,11 +269,13 @@ export async function produce({
     interrupted = false;
   } finally {
     const elapsed = performance.now() - start;
+    const totals = report(rows, accepted, elapsed, rates, delivered);
     const summary = {
       batch,
       interrupted,
+      usageWriteFailed,
       failed,
-      ...report(rows, accepted, elapsed, rates),
+      ...totals,
       byRole: Object.fromEntries(
         roles.map((role) => [
           role,

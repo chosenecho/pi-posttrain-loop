@@ -11,9 +11,10 @@ import {
   validateCallRetryDelayMs,
 } from "../shared/retry.js";
 import { validateConcurrency } from "../shared/schema.js";
-import { ALL_SFT_PROFILES, type Review, type SkillSnapshot } from "../shared/types.js";
+import { type Review, type SkillSnapshot } from "../shared/types.js";
 import { createSeededRng, shuffleInPlace } from "../shared/utils.js";
 import {
+  SOURCE_PROFILES,
   computeBatchStats,
   DEFAULT_COT_CHECK_CONFIG,
   runRuleChecks,
@@ -46,7 +47,7 @@ export function selectStratifiedTurns(
   const rng = createSeededRng(seed);
   const strata = new Map<string, CandidateTurn[]>();
   const tierOrder: ThinkTier[] = ["short", "medium", "long"];
-  const profileOrder: SourceProfile[] = [...ALL_SFT_PROFILES];
+  const profileOrder: SourceProfile[] = [...SOURCE_PROFILES];
 
   for (const turn of candidates) {
     const turnBucket = turn.turnNo >= 3 ? 3 : turn.turnNo;

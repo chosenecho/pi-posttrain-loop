@@ -25,4 +25,8 @@ npm run test:properties
 
 ## 新流程验收
 
+[五类数据集验收记录](workflow-acceptance.md)列出了真实模型抽检、离线测试和未验证项。
+
 按[开发计划](development-plan.md)中的场景，在空工作库使用合成输入，直接核对结果、状态、来源和交付文件。用已知用量的模拟记录检查缓存统计。实际生成质量、供应商缓存命中率和成本只依据真实生产记录报告，缺少数据时标明未知。
+
+跨批次汇总可用 `npm run bench:usage -- LOG.jsonl --accepted 8 --delivered 7 --elapsed-ms 60000`。示例中的数量和耗时需替换为实际值。可附加 `--pricing FILE`。按有缓存统计的请求计算输入 Token 加权命中率，同时报告覆盖率。未上报缓存与明确零命中分开计数。

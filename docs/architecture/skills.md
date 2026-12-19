@@ -8,6 +8,8 @@ Skill 描述一次任务所需的内容规则。系统提示词定义角色和�
 
 ## 其他流程中的组合方式
 
+CoT、CPT、DPO 和 Eval 的单角色文件选项接受逗号分隔的路径。每个文件独立加载，多份规则必须全部就绪，按指定次序合并正文和计算组合摘要。系统提示词保持独立。SFT 的角色选项仍使用 Skill 短名称或目录名。
+
 **分阶段组合。** [SFT 资源加载器](../../src/sft/assets.ts)按 `skills/<profile>/<slot>/SKILL.md` 查找规则。例如 [medium](../../skills/medium/) 把出题交给 `question-design`，把作答交给 `answer-style`，质检使用 `quality-judge`，需要追问时使用 `followup-strategy`。每个角色只接收对应的内容。
 
 **同一角色组合。** [Eval 的 buildSkillInputFields](../../src/eval/probe-loop.ts)给出题角色传入 `skill`，给参考答案角色组装 `skills.answerStyle` 和 `skills.probeAnswer`。这允许回答风格与本题作答要求分别维护。对应名称由 [Eval 加载器](../../src/eval/assets.ts)解析。

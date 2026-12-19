@@ -1,3 +1,7 @@
+import { rejudge } from "../src/sft/production/recipe.js";
+import { CotStore } from "../src/cot/store.js";
+import { buildCotExportDataset } from "../src/cot/export.js";
+import { seedWeimingziDpoDb } from "../scripts/weimingzi/seed-dpo-db.js";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -413,4 +417,80 @@ test("CLI empty database, Pi SSE, reopen, inspect, clean export and no overwrite
     ],
   });
   assert.equal(calls, 3);
+});
+
+test("rejudge only replays judges, regenerate the changed suffix, count unique deliveries", async t => {
+  const opts = setup(t);
+  const a = await recipe(ordinary, 1, 2);
+  const b = rejudge(await recipe({ ...ordinary, judge: ["grounding"] }, 1, 2), a);
+  const c = rejudge(await recipe({ ...ordinary, judge: ["relevance"] }, 1, 2), a);
+  assert.throws(() => rejudge({ ...a, turns: 1 }, a), /复审/);
+  const calls: string[] = [];
+  const client = fake((role, x) => {
+    calls.push(role);
+    if (role === "question") return { questions: ["Q"] };
+    if (role === "answer") return x.feedback ? "fixed" : "A";
+    if (role === "followup") return { question: x.history[1].content === "fixed" ? "new" : "old" };
+    if (x.skills.length === 1 && x.skills[0].name === "relevance" && !x.history.length && x.answer === "A")
+      return { decision: "revise", feedback: "fix" };
+    return pass;
+  });
+  const run = (r: typeof a) => produce({ ...opts, recipe: r, client, concurrency: 1,
+    materials: [...materials, job({ source: "b", text: "材料乙" })],
+    rates: { currency: "fixture", input: 1, output: 1, cacheRead: 1, cacheWrite: 1 } });
+  const summary = await run(a);
+  assert.deepEqual([summary.accepted, summary.delivered], [2, 1]);
+  assert.equal(summary.costPerDelivered, summary.costPerAccepted * 2);
+  calls.length = 0;
+  await run(b);
+  assert.deepEqual(calls, Array(4).fill("judge"));
+  calls.length = 0;
+  await run(c);
+  assert.deepEqual(calls.slice(0, 6), ["judge", "answer", "judge", "followup", "answer", "judge"]);
+  assert.match(opts.store.snapshot(materials, c).samples[0], /fixed.*new/);
+  assert.match(opts.store.snapshot(materials, a).samples[0], /old/);
+  assert.equal((await run(c)).requests, 0);
+});
+
+test("production -> CoT and DPO uses passed turns, keeps original history and dry-run read-only", async t => {
+  const opts = setup(t);
+  const r = await recipe(ordinary, 2, 2);
+  await produce({ ...opts, recipe: r, client: fake((role, x) => {
+    if (role === "question") return { questions: ["Q", "ditch"] };
+    if (role === "answer") return x.question === "Q" ? "A" : "B";
+    if (role === "followup") return { question: "Q2" };
+    return x.question === "ditch" ? { decision: "drop", feedback: "bad" } : pass;
+  }) });
+  const source = opts.store.db;
+  const schema = () => source.prepare("SELECT name FROM sqlite_master ORDER BY name").all();
+  const before = schema();
+  const seed = (dryRun: boolean) => seedWeimingziDpoDb({ mainDbPath: opts.path, dpoDbPath: opts.path+".dpo", dryRun });
+  assert.equal(seed(true).totalCandidates, 2);
+  assert.throws(() => seedWeimingziDpoDb({ mainDbPath: opts.path, runIds:[999], dryRun:true }), /run_id/);
+  assert.deepEqual(schema(), before);
+  assert.equal(seed(false).insertedPrompts, 2);
+  assert.equal(seed(false).skippedExisting, 2);
+  assert.deepEqual(schema(), before);
+  const store = new CotStore(opts.path);
+  try {
+    const turns = store.queryCandidateTurns({ profile: "production" });
+    assert.equal(turns.length, 2);
+    assert.equal(turns[1].answer, "B");
+    assert.deepEqual(turns[1].history.map(x => x.content), ["Q", "A"]);
+    assert.ok(!JSON.stringify(turns).includes("材料甲"));
+    const cotRunId = store.createCotRun({writerModel:"test",judgeModel:null,config:{combo:"A"},prompts:{},skills:[]});
+    for (const turn of turns) {
+      const trace = store.startTrace({ ...turn, cotRunId });
+      store.completeTrace(trace, {status:"completed",decision:"pass",rewriteCount:0,reasoning:"why",checks:null,rawOutput:null});
+    }
+    store.finishCotRun(cotRunId, "completed");
+    assert.equal(store.queryCandidateTurns({onlyMissing:true}).length, 0);
+    assert.equal(store.queryCandidateTurns({onlyMissing:true,missingAgainstCombo:"A"}).length, 0);
+    assert.equal(store.queryCandidateTurns({onlyMissing:true,missingAgainstCombo:"B"}).length, 2);
+    const out = buildCotExportDataset(store, {cotRunId});
+    assert.equal(out.train.length, 2);
+    assert.ok(!JSON.stringify(out.train).includes("材料甲"));
+  } finally {
+    store.close();
+  }
 });

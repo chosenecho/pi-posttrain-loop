@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { createSeededRng, shuffleInPlace } from "../shared/utils.js";
+import { createSeededRng, shuffleInPlace, sha256Hex } from "../shared/utils.js";
 import { stripLeadingTitleLine } from "./rules.js";
 import type { CptRewriteView, CptTier } from "./store/index.js";
 
@@ -84,4 +84,14 @@ export function buildJudgeSourceText(content: string): string {
   if (body.length <= MAX_JUDGE_SOURCE_CHARS) return body;
   const half = Math.floor(MAX_JUDGE_SOURCE_CHARS / 2);
   return `${body.slice(0, half).trim()}\n\n[... 中间超长部分略 ...]\n\n${body.slice(-half).trim()}`;
+}
+
+export function cptCombo(
+  view: string,
+  prompts: object,
+  skills: Record<string, { sha256: string } | undefined>,
+  notesCombo?: string,
+) {
+  const hashes = Object.entries(skills).map(([role, skill]) => [role, skill?.sha256]);
+  return sha256Hex(JSON.stringify(["cpt-v1", view, prompts, hashes, notesCombo]));
 }

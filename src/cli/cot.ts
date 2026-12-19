@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
 import {
+  SOURCE_PROFILES,
   parseProfileFilter,
   parseTierFilter,
   type ProfileFilter,
@@ -20,7 +21,6 @@ import {
   readSystemPromptOption,
 } from "../shared/cli-helpers.js";
 import { nonEmpty } from "../shared/schema.js";
-import { ALL_SFT_PROFILES } from "../shared/types.js";
 
 type CotBackfillMode = "pilot" | "full";
 interface CotBackfillPreset {
@@ -126,7 +126,7 @@ const RUN_HELP = `npm run cot -- weimingzi <pilot|full> [选项]
 常用选项：
   --limit N                 覆盖本次最多补写轮次数
   --stratified              按档位 × 轮次分层抽样
-  --profile FILTER          筛选来源风格：all | ${ALL_SFT_PROFILES.join(" | ")}
+  --profile FILTER          筛选来源风格：all | ${SOURCE_PROFILES.join(" | ")}
   --tier LIST               筛选长度档位，逗号分隔：short,medium,long
   --runs ID1,ID2            仅筛选指定 answer_judge run_id
   --concurrency N           并发数（默认 10）
@@ -150,7 +150,7 @@ ${Object.values(COT_EXPORT_PRESETS).map((p) => `  ${p.name.padEnd(16)} ${p.descr
   --val-out PATH            验证集 JSONL 路径（默认搭配 train-cot-val 输出 output/val-cot.jsonl）
   --format FORMAT           inline（默认）| reasoning_content
   --no-expand-turns         关闭按轮展开
-  --profile FILTER          all | ${ALL_SFT_PROFILES.join(" | ")}
+  --profile FILTER          all | ${SOURCE_PROFILES.join(" | ")}
   --tier LIST               short,medium,long
   --no-always-declare-search 关闭默认全样本 tools 搜索声明（默认全部样本声明 web_search）
 

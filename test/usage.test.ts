@@ -154,3 +154,24 @@ test("Pi SSE, Eval and DPO share a private request ledger with separate continua
   assert.equal(rows.at(-1)?.status, 401);
   assert.doesNotMatch(JSON.stringify(rows), /private-|127\.0\.0\.1/);
 });
+
+test("non-streaming cache aliases agree, including explicit zero versus absent", () => {
+  fc.assert(fc.property(fc.integer({min:0,max:100}), cached => {
+    const rows: RequestUsage[] = [];
+    withUsage(row => rows.push(row), () => {
+      for (const extra of [{prompt_tokens_details:{cached_tokens:cached}}, {prompt_cache_hit_tokens:cached}, {cached_tokens:cached}, {}])
+        beginRequest("dpo.sample","test",0)!(200,{prompt_tokens:100,completion_tokens:10,...extra});
+    });
+    for (const row of rows.slice(0,3)) {
+      assert.equal(row.cacheReported,true);
+      assert.equal(row.tokens?.cacheRead,cached);
+      assert.equal(row.tokens?.input,100-cached);
+    }
+    assert.equal(rows[3].cacheReported,false);
+    const summary = usageSummary(rows, 2, 1, {currency:"test",version:"v1",
+      perMillion:{[rows[0].modelHash]: {input:1,output:1,cacheRead:1,cacheWrite:1}}}, 1);
+    assert.equal(summary.cache.coverage, 0.75);
+    assert.equal(summary.cache.hitRate, cached / 100);
+    assert.equal(summary.costPerDelivered, null);
+  }));
+});

@@ -29,6 +29,7 @@ export function openStore(path: string, readOnly = false) {
   try {
     lease.exec("BEGIN IMMEDIATE");
     db = new DatabaseSync(path);
+    db.exec("PRAGMA busy_timeout = 15000;");
     const store = new Store(db);
     return {
       store,
@@ -125,12 +126,26 @@ export class Store {
       )
       .get(m.key, r.questions, q, r.dialogue);
   }
+  passedDigests(materials: Job[], r: Recipe) {
+    const hashes = new Set<string>();
+    const rows = this.db.prepare(`
+      SELECT messages FROM outcomes
+      WHERE source_key IN (SELECT value FROM json_each(?))
+        AND combo=? AND plan=? AND state='pass'`);
+    for (const row of rows.iterate(JSON.stringify(materials.map(m => m.key)), r.questions, r.dialogue))
+      hashes.add(id(String(row.messages)));
+    return hashes;
+  }
   list(m: Job, r: Recipe) {
     return this.db
       .prepare(
-        "SELECT prompt FROM questions WHERE source_key=? AND combo=? ORDER BY rowid",
+        `SELECT prompt FROM questions q WHERE source_key=? AND combo=?
+          AND (? IS NULL OR EXISTS (
+            SELECT 1 FROM outcomes o WHERE o.source_key=q.source_key AND o.combo=q.combo
+            AND o.prompt=q.prompt AND o.plan=? AND o.state='pass'
+          )) ORDER BY rowid`,
       )
-      .all(m.key, r.questions)
+      .all(m.key, r.questions, r.rejudgePlan ?? null, r.rejudgePlan ?? null)
       .map((row) => String(row.prompt));
   }
   inspect(materials: Job[], r: Recipe) {

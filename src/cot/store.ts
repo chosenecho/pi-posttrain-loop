@@ -1,3 +1,4 @@
+import { readProductionTurns, type RawResultTurnRow } from "../sft/production/turns.js";
 import { readAttemptSteps } from "../shared/attempt-steps.js";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -5,9 +6,10 @@ import { DatabaseSync } from "node:sqlite";
 import { createMergedExportPolicy, groupResults, selectVersions, type ExportRunCandidate } from "../sft/export-policy.js";
 import { nonEmpty } from "../shared/schema.js";
 import { TaskSession, ensureRunOwnerColumn } from "../shared/task-store.js";
-import { ALL_SFT_PROFILES, type DedupPolicy, type ToolStep } from "../shared/types.js";
+import { type DedupPolicy, type ToolStep } from "../shared/types.js";
 import { extractVideoKey, nowIso } from "../shared/utils.js";
 import {
+  SOURCE_PROFILES,
   countContentChars,
   inferThinkTier,
   normalizeSourceProfile,
@@ -87,6 +89,7 @@ export interface CandidateTurnQueryOptions {
   maxTurns?: number;
   onlyMissing?: boolean;
   missingAgainstRunId?: number;
+  missingAgainstCombo?: string;
 }
 
 export interface TraceWithContext {
@@ -131,7 +134,9 @@ export interface CotStatusSummary {
   }>;
 }
 
-const COT_SCHEMA_SQL = `
+// Production turns are derived from immutable accepted messages, not legacy
+// attempts/results. Validate their compound identity in startTrace instead.
+const cotSchema = (production: boolean) => `
 CREATE TABLE IF NOT EXISTS cot_runs (
   id INTEGER PRIMARY KEY,
   status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'interrupted', 'error')),
@@ -148,8 +153,8 @@ CREATE TABLE IF NOT EXISTS cot_runs (
 CREATE TABLE IF NOT EXISTS cot_traces (
   id INTEGER PRIMARY KEY,
   cot_run_id INTEGER NOT NULL REFERENCES cot_runs(id),
-  attempt_id INTEGER NOT NULL REFERENCES attempts(id),
-  result_id INTEGER NOT NULL REFERENCES results(id),
+  attempt_id INTEGER NOT NULL ${production ? "" : "REFERENCES attempts(id)"},
+  result_id INTEGER NOT NULL ${production ? "" : "REFERENCES results(id)"},
   turn_no INTEGER NOT NULL CHECK(turn_no >= 1),
   length_tier TEXT NOT NULL CHECK(length_tier IN ('short', 'medium', 'long')),
   status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'error', 'interrupted')),
@@ -173,20 +178,6 @@ CREATE INDEX IF NOT EXISTS idx_cot_traces_run_id ON cot_traces(cot_run_id);
 CREATE INDEX IF NOT EXISTS idx_cot_traces_attempt_id ON cot_traces(attempt_id);
 CREATE INDEX IF NOT EXISTS idx_cot_traces_result_turn ON cot_traces(result_id, turn_no);
 `;
-
-interface RawResultTurnRow {
-  result_id: number;
-  run_id: number;
-  source_profile: string | null;
-  question_id: number;
-  material_id: number;
-  video_id: string;
-  turn_count: number;
-  turn_no: number;
-  attempt_id: number;
-  user_content: string;
-  assistant_content: string;
-}
 
 const resultTurnsSql = `
   SELECT r.id AS result_id,
@@ -213,6 +204,8 @@ export class CotStore {
   private readonly db: DatabaseSync;
   readonly readOnly: boolean;
   private readonly task?: TaskSession;
+  readonly production: boolean;
+  private readonly selected = new Map<number, RawResultTurnRow>();
 
   constructor(readonly databasePath: string, options: { readOnly?: boolean; busyTimeoutMs?: number } = {}) {
     this.readOnly = options.readOnly ?? false;
@@ -220,14 +213,15 @@ export class CotStore {
       mkdirSync(dirname(databasePath), { recursive: true });
     }
     this.db = new DatabaseSync(databasePath, { readOnly: this.readOnly });
-    this.db.exec("PRAGMA foreign_keys = ON;");
-    this.db.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 15000};`);
     try {
+      this.db.exec("PRAGMA foreign_keys = ON;");
+      this.db.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 15000};`);
+      this.production = this.hasTable("outcomes") && this.hasTable("batches") && this.hasTable("sources");
       if (!this.readOnly) {
         this.task = new TaskSession(this.db, "cot");
         if (databasePath !== ":memory:") this.db.exec("PRAGMA journal_mode = WAL;");
         this.task.mutate(() => {
-          this.db.exec(COT_SCHEMA_SQL);
+          this.db.exec(cotSchema(this.production));
           ensureRunOwnerColumn(this.db, "cot_runs");
         });
       }
@@ -347,6 +341,11 @@ export class CotStore {
     turnNo: number;
     lengthTier: ThinkTier;
   }): number {
+    if (this.production) {
+      const row = this.selected.get(input.attemptId);
+      if (!row || row.result_id !== input.resultId || row.turn_no !== input.turnNo)
+        throw Error("未选中的 SFT 对话轮次");
+    }
     return this.transaction(() => {
       const res = this.db
         .prepare(
@@ -449,6 +448,12 @@ export class CotStore {
   }
 
   queryExportRuns(): ExportRunCandidate[] {
+    if (this.production) {
+      return this.db.prepare("SELECT id, summary IS NULL OR json_extract(summary,'$.interrupted') AS pending FROM batches ORDER BY id").all().map(row => ({
+        id: Number(row.id), kind: "answer_judge", status: row.pending ? "interrupted" : "completed",
+        config: { profile: "production" }, exportPolicy: { training_enabled: true },
+      }));
+    }
     if (!this.hasTable("runs")) return [];
     const rows = this.db.prepare("SELECT id, kind, status, import_key, config_json, export_policy_json FROM runs ORDER BY id").all() as Array<{
       id: number;
@@ -473,7 +478,7 @@ export class CotStore {
    * per-question dedup, and optional `--only-missing` filtering against existing passed `cot_traces`.
    */
   private selectedDialogues(options: CandidateTurnQueryOptions): RawResultTurnRow[][] {
-    if (!this.hasTable("results") || !this.hasTable("runs")) {
+    if (!this.production && (!this.hasTable("results") || !this.hasTable("runs"))) {
       return [];
     }
     const allFormal = options.allFormal ?? (options.runIds === undefined || options.runIds.length === 0);
@@ -507,7 +512,11 @@ export class CotStore {
     }
     sql += " ORDER BY i.run_id, q.id, t.turn_no";
 
-    const rawRows = this.db.prepare(sql).all(...params) as unknown as RawResultTurnRow[];
+    const rawRows = this.production
+      ? readProductionTurns(this.db, candidateRunIds).filter(row => (profileFilter === "all" || profileFilter === row.source_profile)
+        && row.turn_count >= (options.minTurns ?? 1)
+        && row.turn_count <= (options.maxTurns ?? Infinity))
+      : this.db.prepare(sql).all(...params) as unknown as RawResultTurnRow[];
     const groupedByResult = groupResults(rawRows);
     // Deduplicate per question_id using the same policy as exportMergedDataset
     const byQuestion = new Map<number, Array<{ runId: number; turns: RawResultTurnRow[] }>>();
@@ -523,18 +532,21 @@ export class CotStore {
     return selectVersions(byQuestion,dedup).selected.map(entry=>entry.turns);
   }
 
-  private passedIds(runId?:number) {
+  private passedIds(runId?: number, combo?: string) {
     if (!this.hasTable("cot_traces")) return new Set<number>();
     const rows = this.db.prepare(`
       SELECT DISTINCT attempt_id FROM cot_traces
       WHERE status='completed' AND decision='pass' AND reasoning IS NOT NULL
-      ${runId === undefined ? "" : "AND cot_run_id=?"}`).all(...(runId===undefined?[]:[runId]));
+      AND (? IS NULL OR cot_run_id=?)
+      AND (? IS NULL OR cot_run_id IN (
+        SELECT id FROM cot_runs WHERE json_extract(config_json,'$.combo')=?
+      ))`).all(runId ?? null, runId ?? null, combo ?? null, combo ?? null);
     return new Set(rows.map(r=>Number(r.attempt_id)));
   }
 
   queryCandidateTurns(options: CandidateTurnQueryOptions = {}): CandidateTurn[] {
     const selectedDialogues = this.selectedDialogues(options);
-    const passedMap = options.onlyMissing ? this.passedIds(options.missingAgainstRunId) : undefined;
+    const passedMap = options.onlyMissing ? this.passedIds(options.missingAgainstRunId, options.missingAgainstCombo) : undefined;
     const tierFilter = options.tiers && options.tiers.length > 0 ? new Set<ThinkTier>(options.tiers) : undefined;
     const allAttemptIds = selectedDialogues.flatMap((turns) => turns.map((row) => Number(row.attempt_id)));
     const toolStepsMap = readAttemptSteps(this.db, allAttemptIds);
@@ -545,6 +557,7 @@ export class CotStore {
       const history: HistoryTurnMessage[] = [];
       for (const row of turns) {
         const attemptId = Number(row.attempt_id);
+        if (this.production && !this.readOnly) this.selected.set(attemptId, row);
         const answerCharCount = countContentChars(row.assistant_content);
         const lengthTier = inferThinkTier(answerCharCount);
         const toolSteps = toolStepsMap.get(attemptId);
@@ -592,7 +605,7 @@ export class CotStore {
     if (traces.length === 0) return [];
 
     const resultIds = [...new Set(traces.map((t) => Number(t.result_id)))];
-    const turnRows = this.db
+    const turnRows = this.production ? readProductionTurns(this.db) : this.db
       .prepare(resultTurnsSql + " WHERE r.id IN (SELECT value FROM json_each(?)) ORDER BY r.id, t.turn_no")
       .all(JSON.stringify(resultIds)) as unknown as RawResultTurnRow[];
     const turnsByResult = groupResults(turnRows);
@@ -640,10 +653,10 @@ export class CotStore {
     const byTier: Record<ThinkTier, number> = { short: 0, medium: 0, long: 0 };
     const byTurnNo: Record<number, number> = {};
     const byProfile = Object.fromEntries(
-      ALL_SFT_PROFILES.map((p) => [p, { results: 0, turns: 0, missingTurns: 0 }]),
+      SOURCE_PROFILES.map((p) => [p, { results: 0, turns: 0, missingTurns: 0 }]),
     ) as Record<SourceProfile, ProfileStatusCount>;
     const profileResultIds = Object.fromEntries(
-      ALL_SFT_PROFILES.map((p) => [p, new Set<number>()]),
+      SOURCE_PROFILES.map((p) => [p, new Set<number>()]),
     ) as Record<SourceProfile, Set<number>>;
     const resultIds = new Set<number>();
     let missingTurns = 0;
@@ -663,7 +676,7 @@ export class CotStore {
         byProfile[profile].missingTurns++;
       }
     }
-    for (const p of ALL_SFT_PROFILES) {
+    for (const p of SOURCE_PROFILES) {
       byProfile[p].results = profileResultIds[p].size;
     }
 

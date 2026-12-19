@@ -1,3 +1,4 @@
+import { rawCacheRead } from "./usage.js";
 // Pi normalizes absent cache counters to 0. Observe only field presence before
 // normalization, forwarding the identical bytes without buffering the response.
 export function observeCache(response: Response, reported: () => void) {
@@ -14,10 +15,7 @@ export function observeCache(response: Response, reported: () => void) {
     if (!s.startsWith("data:") || !s.includes("usage")) return;
     try {
       const u = JSON.parse(s.slice(5))?.usage;
-      const count =
-        u?.prompt_tokens_details?.cached_tokens ??
-        u?.prompt_cache_hit_tokens ??
-        u?.cached_tokens;
+      const count = u && rawCacheRead(u);
       if (Number.isSafeInteger(count) && count >= 0) reported();
     } catch {
       /* malformed events remain the SDK's responsibility */

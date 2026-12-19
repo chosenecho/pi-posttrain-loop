@@ -33,6 +33,7 @@ export interface CptExportWorkflowOptions {
   readonly heldoutOutPath?: string | null;
   readonly manifestPath?: string;
   readonly views?: readonly CptRewriteView[];
+  readonly combo?: string;
   readonly includeSyntheses?: boolean;
   readonly heldoutRatio?: number;
   readonly heldoutSalt?: string;
@@ -118,8 +119,10 @@ export async function runCptExportWorkflow(
     const signal = combineSignals(options.signal, store.signal);
     throwIfAborted(signal);
 
-    const passedRewrites = store.listPassedRewrites({ views });
-    const passedSyntheses = includeSyntheses ? store.listPassedSynthesesWithSources() : [];
+    const passedRewrites = store.listPassedRewrites({ views, combo: options.combo });
+    const passedSyntheses = includeSyntheses ? store.listPassedSynthesesWithSources(options.combo) : [];
+    if (options.combo !== undefined && !passedRewrites.length && !passedSyntheses.length)
+      throw Error("指定 CPT 组合没有可导出的合格记录");
 
     const trainSamples: CptExportSampleLine[] = [];
     const heldoutSamples: CptExportSampleLine[] = [];
@@ -238,6 +241,7 @@ export async function runCptExportWorkflow(
     const heldoutEstTokens = heldoutSamples.reduce((sum, s) => sum + s.est_tokens, 0);
 
     const filterPolicy = {
+      combo: options.combo,
       views,
       includeSyntheses,
       heldoutRatio,

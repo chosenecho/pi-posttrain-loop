@@ -182,6 +182,15 @@ CREATE TABLE IF NOT EXISTS material_tiers (
 );
 CREATE INDEX IF NOT EXISTS idx_cpt_material_tiers_tier ON material_tiers(tier);
 
+-- material_tiers is the active selection used by rewrite and synthesis.
+CREATE TABLE IF NOT EXISTS tier_choices (
+  material_id INTEGER NOT NULL REFERENCES materials(id),
+  combo TEXT NOT NULL,
+  run_id INTEGER NOT NULL REFERENCES cpt_runs(id),
+  decision_json TEXT NOT NULL CHECK(json_valid(decision_json)),
+  PRIMARY KEY (material_id, combo)
+);
+
 CREATE TABLE IF NOT EXISTS rewrites (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   material_id INTEGER NOT NULL REFERENCES materials(id),

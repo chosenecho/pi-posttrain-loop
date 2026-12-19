@@ -1,5 +1,6 @@
+import { loadEvalBuildAssets } from "../src/eval/assets.js";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,7 +10,7 @@ import {
   PROBE_TYPES,
   type ProbeRubric,
 } from "../src/eval/store/index.js";
-import { freezeEvalSuite } from "../src/eval/suite-freeze.js";
+import { exportEvalSuite, freezeEvalSuite } from "../src/eval/suite-freeze.js";
 import {
   buildEvalProbesWorkflow,
   calibrateEvalProbesWorkflow,
@@ -227,6 +228,20 @@ test("atomic eval workflows (build -> calibrate -> freeze) decouple skills, reus
     const freezeRes2 = await freezeEvalSuiteWorkflow({ evalDbPath: evalDb, suiteName: "eval-v1" });
     assert.equal(freezeRes2.freeze.created, false);
 
+    const reopened = new EvalStore(evalDb);
+    try {
+      reopened.insertSourceMaterial({ videoId: "new-material", content: "新材料" });
+      assert.equal(Object.keys(reopened.getSuite("eval-v1")!.manifest.personas as object).length, 5);
+    } finally { reopened.close(); }
+    const replay = { evalDbPath: evalDb, suiteName: "eval-v1", exportPath: join(dir, "copy.jsonl"),
+      manifestOutPath: join(dir,"copy.json") };
+    await exportEvalSuite(replay);
+    assert.deepEqual(await readFile(replay.exportPath), await readFile(join(dir,"eval-v1.jsonl")));
+    assert.deepEqual(await readFile(replay.manifestOutPath), await readFile(join(dir,"eval-v1.manifest.json")));
+    assert.equal(roleCalls.length, callsBefore);
+    await assert.rejects(exportEvalSuite({...replay,exportPath:evalDb}), /output_path_conflict/);
+    await assert.rejects(exportEvalSuite({...replay,suiteName:"missing"}), /冻结版本/);
+
     // Freeze guards: active run guard & max-easy-ratio=0 exclusion
     const store = new EvalStore(evalDb);
     try {
@@ -250,4 +265,16 @@ test("atomic eval workflows (build -> calibrate -> freeze) decouple skills, reus
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("Eval switches question design and verification rules independently", async () => {
+  const a = await loadEvalBuildAssets();
+  const b = await loadEvalBuildAssets({
+    designSkillPath: "skills/eval/probe-design/SKILL.md,skills/production/scenario/SKILL.md",
+    verifierSkillPath: "skills/eval/reference-verifier/SKILL.md,skills/production/grounding/SKILL.md",
+  });
+  assert.equal(b.allReady, true);
+  assert.deepEqual(b.prompts, a.prompts);
+  assert.deepEqual(b.skills.filter((s, i) => s.sha256 !== a.skills[i].sha256).map(s => s.name),
+    ["probe-design", "reference-verifier"]);
 });

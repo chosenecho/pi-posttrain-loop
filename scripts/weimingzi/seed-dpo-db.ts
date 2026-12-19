@@ -1,7 +1,7 @@
 /**
  * weimingzi DPO prompt seeder.
  *
- * Reads formal, tool-free dialogue turns from `data/weimingzi-sft-cot.sqlite`
+ * Reads approved, tool-free turns from either SFT database
  * (read-only) and seeds `data/weimingzi-dpo.sqlite` (`dpo_prompts` table)
  * while preserving pure SQLite domain boundaries at runtime.
  */
@@ -13,7 +13,7 @@ import { parseArgs } from "node:util";
 import { parseProfileFilter, type ProfileFilter } from "../../src/cot/checks.js";
 import { CotStore } from "../../src/cot/store.js";
 import { DPO_SCHEMA_VERSION, DpoStore, type DpoPromptInput } from "../../src/dpo/index.js";
-import { parsePositiveInt, splitCsvOpt } from "../../src/shared/cli-helpers.js";
+import { parseIdList, parsePositiveInt, splitCsvOpt } from "../../src/shared/cli-helpers.js";
 import { DEFAULT_DPO_DB, DEFAULT_MAIN_DB } from "../../src/shared/paths.js";
 import { errorMessage } from "../../src/shared/schema.js";
 import { createSeededRng, shuffleInPlace } from "../../src/shared/utils.js";
@@ -22,6 +22,7 @@ export { DPO_SCHEMA_VERSION };
 
 export interface SeedWeimingziDpoOptions {
   readonly mainDbPath?: string;
+  readonly runIds?: number[];
   readonly dpoDbPath?: string;
   readonly profile?: ProfileFilter;
   readonly profiles?: readonly string[];
@@ -55,7 +56,10 @@ function loadMaterialExcerpts(mainDbPath: string, materialIds: readonly number[]
   const uniqueIds = [...new Set(materialIds)];
   const db = new DatabaseSync(mainDbPath, { readOnly: true });
   try {
-    const stmt = db.prepare("SELECT id, content FROM materials WHERE id = ?");
+    const production = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outcomes'").get();
+    const stmt = db.prepare(production
+      ? "SELECT rowid AS id, text AS content FROM sources WHERE rowid = ?"
+      : "SELECT id, content FROM materials WHERE id = ?");
     for (const id of uniqueIds) {
       const row = stmt.get(id) as { id?: number; content?: string } | undefined;
       if (row && typeof row.content === "string") {
@@ -72,6 +76,7 @@ function loadMaterialExcerpts(mainDbPath: string, materialIds: readonly number[]
 export function seedWeimingziDpoDb(options: SeedWeimingziDpoOptions = {}): SeedWeimingziDpoResult {
   const mainDb = resolve(options.mainDbPath ?? DEFAULT_MAIN_DB);
   const dpoDb = resolve(options.dpoDbPath ?? DEFAULT_DPO_DB);
+  if (mainDb === dpoDb) throw Error("DPO 目标库须与来源库分开");
   if (!existsSync(mainDb)) {
     throw new Error(`未找到 SFT/CoT 数据库：${mainDb}`);
   }
@@ -84,11 +89,12 @@ export function seedWeimingziDpoDb(options: SeedWeimingziDpoOptions = {}): SeedW
       ? new Set(options.profiles.map((p) => p.trim().toLowerCase()).filter(Boolean))
       : null;
 
-  const cotStore = new CotStore(mainDb);
+  const cotStore = new CotStore(mainDb, { readOnly: true });
   let candidates;
   try {
     candidates = cotStore.queryCandidateTurns({
-      allFormal: true,
+      allFormal: options.runIds === undefined,
+      runIds: options.runIds,
       profile: options.profile ?? "all",
       minTurns: options.minTurns,
       maxTurns: options.maxTurns,
@@ -194,6 +200,7 @@ const HELP = `weimingzi DPO 题库入库脚本（从 weimingzi-sft-cot.sqlite �
   npx tsx scripts/weimingzi/seed-dpo-db.ts [选项]
 
 选项：
+  --runs <ids>                 选择 SFT 来源批次，逗号分隔
   --main-db <path>             源 SFT/CoT SQLite（默认 data/weimingzi-sft-cot.sqlite）
   --dpo-db <path>              目标 DPO SQLite（默认 data/weimingzi-dpo.sqlite）
   --profiles <csv>             按档位筛选（如 trap,medium,short,long）
@@ -213,6 +220,7 @@ function main(): void {
     allowPositionals: false,
     options: {
       "main-db": { type: "string" },
+      runs: { type: "string" },
       "dpo-db": { type: "string" },
       profile: { type: "string" },
       profiles: { type: "string" },
@@ -245,6 +253,7 @@ function main(): void {
 
   const result = seedWeimingziDpoDb({
     mainDbPath: parsed.values["main-db"],
+    runIds: parseIdList(parsed.values.runs, "--runs"),
     dpoDbPath: parsed.values["dpo-db"],
     profile: parsed.values.profile ? parseProfileFilter(parsed.values.profile) : undefined,
     profiles: parsed.values.profiles ? splitCsvOpt(parsed.values.profiles) : undefined,

@@ -145,6 +145,7 @@ export interface CptRewriteReviewRow {
   series: string | null;
 }
 
+const COMBO_RUNS = "SELECT id FROM cpt_runs WHERE json_extract(config_json,'$.combo')=?";
 const REWRITE_QUERY = `
   SELECT
     r.id AS r_id, r.material_id AS r_material_id, r.run_id AS r_run_id, r.view AS r_view,
@@ -439,6 +440,7 @@ export class CptStore {
   }
 
   listMaterialsPendingRewrite(options: {
+    combo?: string;
     view: CptRewriteView;
     tiers?: readonly CptTier[];
     limit?: number;
@@ -448,14 +450,18 @@ export class CptStore {
 
   private queryTieredMaterials(options: {
     pendingView?: CptRewriteView;
+    combo?: string;
     tiers?: readonly CptTier[];
     limit?: number;
   } = {}): CptMaterialWithTier[] {
     const where: string[] = [];
     const params: Array<string | number> = [];
     if (options.pendingView !== undefined) {
-      where.push("NOT EXISTS (SELECT 1 FROM rewrites r WHERE r.material_id = m.id AND r.view = ? AND r.status = 'pass')");
+      const filter = options.combo === undefined ? "" : `AND r.run_id IN (${COMBO_RUNS})`;
+      where.push(`NOT EXISTS (SELECT 1 FROM rewrites r WHERE r.material_id = m.id
+        AND r.view = ? AND r.status = 'pass' ${filter})`);
       params.push(options.pendingView);
+      if (options.combo !== undefined) params.push(options.combo);
     }
     if (options.tiers && options.tiers.length > 0) {
       where.push(`t.tier IN (${options.tiers.map(() => "?").join(", ")})`);
@@ -508,21 +514,44 @@ export class CptStore {
     return Number(row.max_attempt) + 1;
   }
 
-  listPassedSynthesisTopicKeys(): Set<string> {
+  listCombinations() {
+    if (!this.hasTable("cpt_runs")) return [];
+    return this.db.prepare(`
+      WITH progress AS (
+        SELECT run_id, material_id AS subject FROM rewrites WHERE status='pass'
+        UNION ALL SELECT run_id, topic_key FROM syntheses WHERE status='pass'
+        ${this.hasTable("tier_choices") ? "UNION ALL SELECT run_id, material_id FROM tier_choices" : ""}
+      )
+      SELECT json_extract(config_json,'$.combo') AS combo,
+        COALESCE(json_extract(config_json,'$.view'),CASE WHEN kind='tier' THEN 'tier' ELSE 'v3_synthesis' END) AS view,
+        skills_json AS skills, count(DISTINCT r.id) AS runs, max(r.id) AS latestRun,
+        count(DISTINCT progress.subject) AS completed
+      FROM cpt_runs r LEFT JOIN progress ON progress.run_id=r.id
+      WHERE json_extract(config_json,'$.combo') IS NOT NULL
+      GROUP BY combo ORDER BY latestRun DESC`).all();
+  }
+
+  listPassedSynthesisTopicKeys(combo?: string): Set<string> {
     if (!this.hasTable("syntheses")) return new Set();
     const rows = this.db
-      .prepare("SELECT DISTINCT topic_key FROM syntheses WHERE status = 'pass'")
-      .all() as Array<{ topic_key: string }>;
+      .prepare(`SELECT DISTINCT topic_key FROM syntheses WHERE status = 'pass'
+          AND (? IS NULL OR run_id IN (${COMBO_RUNS}))`)
+      .all(combo ?? null, combo ?? null) as Array<{ topic_key: string }>;
     return new Set(rows.map((r) => r.topic_key));
   }
 
   listPassedRewrites(options: {
+    combo?: string;
     views?: readonly CptRewriteView[];
     tiers?: readonly CptTier[];
   } = {}): CptPassedRewriteWithMaterial[] {
     if (!this.hasTable("rewrites")) return [];
     const where: string[] = ["r.status = 'pass'"];
     const params: Array<string | number> = [];
+    if (options.combo !== undefined) {
+      where.push(`r.run_id IN (${COMBO_RUNS})`);
+      params.push(options.combo);
+    }
     if (options.views && options.views.length > 0) {
       where.push(`r.view IN (${options.views.map(() => "?").join(", ")})`);
       params.push(...options.views);
@@ -551,11 +580,13 @@ export class CptStore {
     return out;
   }
 
-  listPassedSynthesesWithSources(): CptPassedSynthesisWithSources[] {
+  listPassedSynthesesWithSources(combo?: string): CptPassedSynthesisWithSources[] {
     if (!this.hasTable("syntheses") || !this.hasTable("synthesis_sources")) return [];
     const synRows = this.db
-      .prepare("SELECT * FROM syntheses WHERE status = 'pass' ORDER BY topic_key ASC, attempt_no DESC, id DESC")
-      .all() as unknown as CptSynthesisRecord[];
+      .prepare(`SELECT * FROM syntheses WHERE status = 'pass'
+          AND (? IS NULL OR run_id IN (${COMBO_RUNS}))
+          ORDER BY topic_key ASC, attempt_no DESC, id DESC`)
+      .all(combo ?? null, combo ?? null) as unknown as CptSynthesisRecord[];
 
     const seenTopics = new Set<string>();
     const out: CptPassedSynthesisWithSources[] = [];
@@ -587,6 +618,7 @@ export class CptStore {
   }
 
   listRewritesForReview(options: {
+    combo?: string;
     views?: readonly CptRewriteView[];
     statuses?: readonly CptArtifactStatus[];
     runId?: number;
@@ -595,6 +627,10 @@ export class CptStore {
     if (!this.hasTable("rewrites")) return [];
     const where: string[] = [];
     const params: Array<string | number> = [];
+    if (options.combo !== undefined) {
+      where.push(`r.run_id IN (${COMBO_RUNS})`);
+      params.push(options.combo);
+    }
     if (options.views && options.views.length > 0) {
       where.push(`r.view IN (${options.views.map(() => "?").join(", ")})`);
       params.push(...options.views);
@@ -620,6 +656,19 @@ export class CptStore {
       .all(...params) as Array<Record<string, unknown>>;
 
     return rows.map(readRewrite);
+  }
+
+  // Reactivate decisions made by the requested tier rules without paying for
+  // another classification. An unseen combination has no completed materials.
+  useTierChoices(combo: string) {
+    const choices = this.db.prepare(`
+      SELECT c.material_id, c.decision_json, c.run_id = t.run_id AS active
+      FROM tier_choices c LEFT JOIN material_tiers t ON t.material_id=c.material_id
+      WHERE c.combo=?`).all(combo);
+    for (const choice of choices) {
+      if (!choice.active) this.upsertMaterialTier(JSON.parse(String(choice.decision_json)));
+    }
+    return new Set(choices.map(row => Number(row.material_id)));
   }
 
   upsertMaterialTier(input: UpsertMaterialTierInput): number {
@@ -650,6 +699,11 @@ export class CptStore {
           now,
           now,
         );
+      this.db.prepare(`
+        INSERT OR REPLACE INTO tier_choices(material_id,combo,run_id,decision_json)
+        SELECT ?,json_extract(config_json,'$.combo'),id,? FROM cpt_runs
+        WHERE id=? AND kind='tier' AND json_extract(config_json,'$.combo') IS NOT NULL
+      `).run(input.materialId, JSON.stringify(input), input.runId);
       const row = this.db
         .prepare("SELECT id FROM material_tiers WHERE material_id = ?")
         .get(input.materialId) as { id: number };

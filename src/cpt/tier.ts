@@ -13,11 +13,12 @@ import { createCptClient, loadCptTierAssets, readCptEngineConfigs } from "./asse
 import { cptTierRole } from "./roles.js";
 import { buildTierExcerpt, evaluateTierRules, extractHeadings } from "./rules.js";
 import { CptStore, type CptMaterialRecord, type CptStatusSummary, type CptTier } from "./store/index.js";
-import { ensureDbExists, selectStratifiedByLength } from "./workflow-helpers.js";
+import { cptCombo, ensureDbExists, selectStratifiedByLength } from "./workflow-helpers.js";
 
 export interface CptStatusWorkflowResult {
   readonly db: string;
   readonly exists: boolean;
+  readonly combinations?: ReturnType<CptStore["listCombinations"]>;
   readonly summary?: CptStatusSummary;
 }
 
@@ -28,7 +29,7 @@ export function getCptStatusWorkflow(options: { dbPath?: string } = {}): CptStat
   }
   const store = new CptStore(db, { readOnly: true });
   try {
-    return { db, exists: true, summary: store.getSummary() };
+    return { db, exists: true, summary: store.getSummary(), combinations: store.listCombinations() };
   } finally {
     store.close();
   }
@@ -54,6 +55,7 @@ export interface CptTierWorkflowOptions {
 export interface CptTierWorkflowResult {
   readonly db: string;
   readonly runId: number;
+  readonly combo?: string;
   readonly selectedMaterials: number;
   readonly ruleDropped: number;
   readonly llmTiered: number;
@@ -93,7 +95,10 @@ export async function runCptTierWorkflow(
     throwIfAborted(signal);
     store.recoverInterruptedRuns();
 
-    const candidates = store.listMaterials({ untieredOnly: onlyUntiered });
+    const combo = assets ? cptCombo("tier", { tier: assets.prompt }, { tier: assets.skill }) : undefined;
+    const done = onlyUntiered && combo ? store.useTierChoices(combo) : undefined;
+    const candidates = store.listMaterials({ untieredOnly: onlyUntiered && !combo })
+      .filter(m => !done?.has(m.id));
     const selected: CptMaterialRecord[] =
       options.limit !== undefined
         ? options.stratified
@@ -107,6 +112,7 @@ export async function runCptTierWorkflow(
     runId = store.createRun({
       kind: "tier",
       config: {
+        combo,
         limit: options.limit ?? null,
         stratified: Boolean(options.stratified),
         seed,
@@ -203,6 +209,7 @@ export async function runCptTierWorkflow(
     return {
       db: dbPath,
       runId,
+      combo,
       selectedMaterials: selected.length,
       ruleDropped,
       llmTiered,

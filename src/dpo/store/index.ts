@@ -27,7 +27,7 @@ export interface DpoPromptInput {
   readonly sourceAttemptId: number;
   readonly sourceResultId: number;
   readonly sourceRunId: number;
-  readonly sourceProfile: SftProfile;
+  readonly sourceProfile: SftProfile | "production";
   readonly videoId: string;
   readonly videoKey: string;
   readonly turnNo: number;
@@ -43,7 +43,7 @@ export interface DpoPromptRecord {
   readonly sourceAttemptId: number;
   readonly sourceResultId: number;
   readonly sourceRunId: number;
-  readonly sourceProfile: SftProfile;
+  readonly sourceProfile: SftProfile | "production";
   readonly videoId: string;
   readonly videoKey: string;
   readonly turnNo: number;
@@ -177,7 +177,7 @@ function mapPromptRow(row: Record<string, unknown>): DpoPromptRecord {
     sourceAttemptId: Number(row.source_attempt_id),
     sourceResultId: Number(row.source_result_id),
     sourceRunId: Number(row.source_run_id),
-    sourceProfile: String(row.source_profile) as SftProfile,
+    sourceProfile: String(row.source_profile) as DpoPromptInput["sourceProfile"],
     videoId: String(row.video_id),
     videoKey: String(row.video_key),
     turnNo: Number(row.turn_no),

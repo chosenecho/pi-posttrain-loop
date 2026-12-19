@@ -12,7 +12,7 @@ import { resolveApiEndpoint } from "../shared/api-config.js";
 import { MAX_REQUEST_MIN_INTERVAL_MS } from "../shared/concurrency.js";
 import { DEFAULT_DPO_PROMPTS_DIR, DEFAULT_DPO_SKILLS_DIR } from "../shared/paths.js";
 import { nonEmpty } from "../shared/schema.js";
-import { readSkillFile } from "../shared/skill-loader.js";
+import { readSkillCombination } from "../shared/skill-loader.js";
 import type { SkillSnapshot } from "../shared/types.js";
 import { normalizeText } from "../shared/utils.js";
 
@@ -37,11 +37,10 @@ async function readPromptFile(filePath: string, label: string): Promise<string> 
 }
 
 export async function loadDpoSkill(name: string, filePath: string): Promise<SkillSnapshot> {
-  const absPath = resolve(filePath);
-  const loaded = await readSkillFile(absPath, name);
+  const loaded = await readSkillCombination(filePath, name);
   return {
     name,
-    path: absPath,
+    path: loaded.path,
     status: loaded.status,
     body: loaded.body,
     sha256: loaded.sha256,
@@ -55,14 +54,10 @@ export async function loadDpoJudgeAssets(options: {
   pairwiseSkillPath?: string;
 } = {}): Promise<DpoJudgeAssets> {
   const promptDir = resolve(options.promptsDir ?? DEFAULT_DPO_PROMPTS_DIR);
-  const screenSkillPath = resolve(
-    options.screenSkillPath ??
-      (options.skillsDir ? join(options.skillsDir, "screen", "SKILL.md") : DEFAULT_DPO_SCREEN_SKILL),
-  );
-  const pairwiseSkillPath = resolve(
-    options.pairwiseSkillPath ??
-      (options.skillsDir ? join(options.skillsDir, "pairwise", "SKILL.md") : DEFAULT_DPO_PAIRWISE_SKILL),
-  );
+  const screenSkillPath = options.screenSkillPath ??
+      (options.skillsDir ? join(options.skillsDir, "screen", "SKILL.md") : DEFAULT_DPO_SCREEN_SKILL);
+  const pairwiseSkillPath = options.pairwiseSkillPath ??
+      (options.skillsDir ? join(options.skillsDir, "pairwise", "SKILL.md") : DEFAULT_DPO_PAIRWISE_SKILL);
 
   const [screenPrompt, pairwisePrompt, screenSkill, pairwiseSkill] = await Promise.all([
     readPromptFile(join(promptDir, "screen.md"), "dpo.screen 系统提示词"),

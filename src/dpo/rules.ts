@@ -177,7 +177,7 @@ export function hasRepetitionLoop(
 export function evaluateDpoSampleRules(options: {
   rawContent: string;
   separateReasoning?: string | null;
-  sourceProfile: SftProfile;
+  sourceProfile: SftProfile | "production";
   config?: Partial<DpoRuleConfig>;
 }): { split: SplitThinkResult; rules: DpoSampleRuleResult } {
   const cfg: DpoRuleConfig = { ...DEFAULT_DPO_RULE_CONFIG, ...options.config };
@@ -202,7 +202,7 @@ export function evaluateDpoSampleRules(options: {
   const aiClicheHits = AI_CLICHE_PATTERNS.filter((p) => p.regex.test(split.answer)).map((p) => p.label);
   const metaLeakHits = META_LEAK_PATTERNS.filter((p) => p.regex.test(split.answer)).map((p) => p.label);
 
-  const bounds = PROFILE_ANSWER_BOUNDS[options.sourceProfile] ?? PROFILE_ANSWER_BOUNDS.medium;
+  const bounds = PROFILE_ANSWER_BOUNDS[options.sourceProfile === "production" ? "medium" : options.sourceProfile] ?? PROFILE_ANSWER_BOUNDS.medium;
   const lengthInBounds = answerCharCount >= bounds.min && answerCharCount <= bounds.max;
 
   const ruleIssues: string[] = [];

@@ -118,6 +118,9 @@ export interface BuildEvalProbesOptions {
   promptsDir?: string;
   skillsDir?: string;
   answerStylePath?: string;
+  designSkillPath?: string;
+  criticSkillPath?: string;
+  verifierSkillPath?: string;
   environment?: NodeJS.ProcessEnv;
   client?: PiClient;
   modelId?: string;
@@ -188,6 +191,9 @@ export async function buildEvalProbesWorkflow(options: BuildEvalProbesOptions = 
       promptsDir: options.promptsDir,
       skillsDir: options.skillsDir,
       answerStylePath: options.answerStylePath,
+      designSkillPath: options.designSkillPath,
+      criticSkillPath: options.criticSkillPath,
+      verifierSkillPath: options.verifierSkillPath,
     });
     const env = options.environment ?? process.env;
     const engineCfg = options.client ? undefined : readEvalEngineConfig(env);
