@@ -18,6 +18,13 @@ import {
   type DpoSampler,
 } from "../src/dpo/index.js";
 
+const questionClient: PiClient = {
+  async execute({ roleId }) {
+    assert.equal(roleId, "dpo.question-check");
+    return { text: '{"decision":"pass","reason":"测试问题完整"}', durationMs: 1, toolSteps: [], toolAttempts: [] };
+  },
+};
+
 test("splitThinkAndAnswer handles inline <think>, separate reasoning, and malformed tags", () => {
   const inline = splitThinkAndAnswer("<think>\n先抓主要矛盾。\n</think>\n\n这事不能各打五十大板。");
   assert.equal(inline.thinkTagMalformed, false);
@@ -147,6 +154,7 @@ test("DPO end-to-end workflow: outcome-only judging preserves full <think> + ans
     };
 
     const sampleRes = await runDpoSampleWorkflow({
+      questionClient,
       dbPath,
       modelId: "qwen3-sft-test",
       samplesPerPrompt: 2,
@@ -363,6 +371,7 @@ test("DPO resume retries only failed ordinals with the original sampling setting
     }
     let calls = 0;
     const first = await runDpoSampleWorkflow({
+      questionClient,
       dbPath, modelId: "fixture", samplesPerPrompt: 3, concurrency: 1, callMaxAttempts: 1,
       temperature: 0.4, topP: 0.6, maxTokens: 321, systemPrompt: "original",
       sampler: async () => {
@@ -379,6 +388,7 @@ test("DPO resume retries only failed ordinals with the original sampling setting
     }
     await t.test("cancelled resume records a fresh interruption", async () => {
       await assert.rejects(runDpoSampleWorkflow({
+        questionClient,
         dbPath, sampleRunId: first.sampleRunId, signal: AbortSignal.abort(),
         sampler: async () => assert.fail("cancelled before sampling"),
       }), { code: "operation_aborted" });
@@ -393,6 +403,7 @@ test("DPO resume retries only failed ordinals with the original sampling setting
       }
     });
     const resumed = await runDpoSampleWorkflow({
+      questionClient,
       dbPath, sampleRunId: first.sampleRunId, systemPrompt: "different", samplesPerPrompt: 7, callMaxAttempts: 1,
       sampler: async ({ temperature, topP, maxTokens, messages }) => {
         assert.deepEqual([temperature, topP, maxTokens, messages[0]?.content], [0.4, 0.6, 321, "original"]);

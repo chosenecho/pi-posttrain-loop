@@ -27,7 +27,7 @@ export interface DpoPromptInput {
   readonly sourceAttemptId: number;
   readonly sourceResultId: number;
   readonly sourceRunId: number;
-  readonly sourceProfile: SftProfile | "production";
+  readonly sourceProfile: SftProfile | "production" | "direct";
   readonly videoId: string;
   readonly videoKey: string;
   readonly turnNo: number;
@@ -43,7 +43,7 @@ export interface DpoPromptRecord {
   readonly sourceAttemptId: number;
   readonly sourceResultId: number;
   readonly sourceRunId: number;
-  readonly sourceProfile: SftProfile | "production";
+  readonly sourceProfile: SftProfile | "production" | "direct";
   readonly videoId: string;
   readonly videoKey: string;
   readonly turnNo: number;
@@ -147,6 +147,9 @@ export interface DpoStatusSummary {
   readonly totalPrompts: number;
   readonly totalVideos: number;
   readonly byProfile: Record<string, number>;
+  readonly byQuestionType?: {
+    types: string; questions: number; ready: number; dropped: number; compared: number; accepted: number;
+  }[];
   readonly sampleRuns: Array<{
     readonly id: number;
     readonly candidateName: string;
@@ -317,6 +320,45 @@ export class DpoStore {
       throw err;
     }
     return { inserted, skipped };
+  }
+
+  design(key: string, source: string, materialHash: string, recipe: string) {
+    this.db.prepare(`INSERT INTO dpo_designs(job_key,source,material_hash,recipe_json)
+      VALUES(?,?,?,?) ON CONFLICT(job_key) DO NOTHING`).run(key, source, materialHash, recipe);
+    return this.db.prepare("SELECT * FROM dpo_designs WHERE job_key=?").get(key) as {
+      id: number; draft_json: string | null; opening: string | null; followup_json: string | null;
+    };
+  }
+
+  saveDesignStep(id: number, step: "draft_json" | "opening" | "followup_json", value: string) {
+    // Concurrent workers may have already finished this step. Always use the saved winner.
+    const row = this.db.prepare(`UPDATE dpo_designs SET ${step}=COALESCE(${step}, ?)
+      WHERE id=? RETURNING ${step} AS value`).get(value, id);
+    return String(row!.value);
+  }
+
+  insertDirectPrompt(designId: number, prompt: Omit<DpoPromptInput,
+      "sourceAttemptId" | "sourceRunId" | "sourceResultId" | "sourceProfile">) {
+    // Existing SFT IDs are positive row IDs or negative 52-bit hashes.
+    // Keep native designs disjoint without rewriting existing SFT workspaces.
+    const attempt = -(2 ** 52 + designId);
+    if (!Number.isSafeInteger(attempt)) throw Error("DPO 题目编号越界");
+    this.insertPrompts([{ ...prompt, sourceProfile: "direct", sourceAttemptId: attempt,
+      sourceRunId: designId, sourceResultId: designId }]);
+    const row = this.db.prepare("SELECT * FROM dpo_prompts WHERE source_attempt_id=?").get(attempt);
+    if (!row || row.source_profile !== "direct" || row.source_run_id !== designId)
+      throw Error("DPO 自主题目编号冲突");
+    return mapPromptRow(row);
+  }
+
+  questionCheck(id: number, version: string) {
+    return this.db.prepare("SELECT decision,reason FROM dpo_question_checks WHERE prompt_id=? AND version=?")
+      .get(id, version) as { decision: "pass" | "drop"; reason: string } | undefined;
+  }
+
+  saveQuestionCheck(id: number, version: string, decision: "pass" | "drop", reason: string) {
+    this.db.prepare(`INSERT INTO dpo_question_checks(prompt_id,version,decision,reason)
+        VALUES(?,?,?,?) ON CONFLICT(prompt_id,version) DO NOTHING`).run(id, version, decision, reason);
   }
 
   listPrompts(options: { profile?: string; limit?: number } = {}): DpoPromptRecord[] {
@@ -714,6 +756,22 @@ export class DpoStore {
     const byProfile: Record<string, number> = {};
     for (const row of profileRows) byProfile[row.source_profile] = Number(row.cnt);
 
+    // All questions with the latest check, and comparisons from the latest judge run only.
+    // Status must remain read-only on older workspaces that have no question tables.
+    const hasChecks = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dpo_question_checks'").get();
+    const byQuestionType = hasChecks ? this.db.prepare(`
+      SELECT COALESCE(json_extract(d.recipe_json,'$.types'),'sft') AS types,
+        count(*) AS questions, count(*) FILTER (WHERE c.decision='pass') AS ready,
+        count(*) FILTER (WHERE c.decision='drop') AS dropped,
+        count(*) FILTER (WHERE a.margin!='skipped') AS compared,
+        count(*) FILTER (WHERE a.decision='accept') AS accepted
+      FROM dpo_prompts p
+      LEFT JOIN dpo_designs d ON p.source_profile='direct' AND d.id=p.source_run_id
+      LEFT JOIN dpo_question_checks c ON c.rowid=(
+        SELECT max(rowid) FROM dpo_question_checks WHERE prompt_id=p.id)
+      LEFT JOIN dpo_pairs a ON a.prompt_id=p.id AND a.judge_run_id=(SELECT max(id) FROM dpo_judge_runs)
+      GROUP BY types ORDER BY types`).all() as DpoStatusSummary["byQuestionType"] : undefined;
+
     const sampleRunRows = this.db
       .prepare(`
         SELECT r.id, r.candidate_name, r.model_id, r.status, r.samples_per_prompt,
@@ -746,6 +804,7 @@ export class DpoStore {
       totalPrompts: Number(promptStats.cnt ?? 0),
       totalVideos: Number(promptStats.videos ?? 0),
       byProfile,
+      byQuestionType,
       sampleRuns: sampleRunRows.map((r) => ({
         id: Number(r.id),
         candidateName: String(r.candidate_name),

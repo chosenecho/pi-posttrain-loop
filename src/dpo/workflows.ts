@@ -13,6 +13,7 @@ import { resolveCallRetry, runWithRetry } from "../shared/retry.js";
 import { nonEmpty, validateConcurrency } from "../shared/schema.js";
 import { createDpoJudgeClient, loadDpoJudgeAssets, type DpoJudgeAssets } from "./assets.js";
 import { buildDpoExportDataset, formatDpoJsonl, formatDpoReviewMarkdown } from "./export.js";
+import { checkQuestions } from "./questions.js";
 import { dpoPairwiseRole, dpoScreenRole } from "./roles.js";
 import { decidePair, selectPairCandidates, type Screening, type ScreenedCandidate } from "./pairing.js";
 import { evaluateDpoSampleRules, type DpoRuleConfig } from "./rules.js";
@@ -70,6 +71,7 @@ export interface DpoSampleWorkflowOptions {
   readonly ruleConfig?: Partial<DpoRuleConfig>;
   /** Optional custom sampler for tests or custom transports. */
   readonly sampler?: DpoSampler;
+  readonly questionClient?: PiClient;
   readonly signal?: AbortSignal;
   readonly onProgress?: (message: string) => void;
 }
@@ -80,6 +82,7 @@ export interface DpoSampleWorkflowResult {
   readonly candidateName: string;
   readonly modelId: string;
   readonly promptsProcessed: number;
+  readonly droppedQuestions: number;
   readonly attemptedSamples: number;
   readonly okSamples: number;
   readonly brokenSamples: number;
@@ -129,8 +132,9 @@ export async function runDpoSampleWorkflow(
     sampleRunId = existing?.id ?? store.createSampleRun(config);
     if (existing) store.resumeSampleRun(sampleRunId);
     runStarted = true;
+    const selected = store.listPrompts({ profile: options.profile, limit: options.limit });
+    const { prompts, dropped } = await checkQuestions(store, selected, options);
     const { candidateName, systemPrompt, temperature, topP, maxTokens } = config;
-    const prompts = store.listPrompts({ profile: options.profile, limit: options.limit });
     const doneKeys = existing && store.completedSampleKeys(existing.id);
 
     const tasks: Array<{ prompt: DpoPromptRecord; sampleIndex: number }> = [];
@@ -222,6 +226,7 @@ export async function runDpoSampleWorkflow(
       candidateName,
       modelId,
       promptsProcessed: prompts.length,
+      droppedQuestions: dropped.length,
       attemptedSamples: tasks.length,
       okSamples,
       brokenSamples,
@@ -331,8 +336,10 @@ export async function runDpoJudgeWorkflow(
     if (sampleRunId === undefined) throw new Error("尚无采样运行记录，请先执行 npm run dpo -- weimingzi sample");
     if (!store.getSampleRun(sampleRunId)) throw new Error(`未找到 sample_run_id=${sampleRunId}`);
 
-    const prompts = store.listPrompts({ profile: options.profile, limit: options.limit });
     const allSamples = store.listJudgeSamples(sampleRunId);
+    const sampled = new Set(allSamples.map(row => row.promptId));
+    const prompts = store.listPrompts({ profile: options.profile, limit: options.limit })
+      .filter(p => sampled.has(p.id));
     // Resume only a matching screening snapshot. A changed threshold also invalidates eligibility.
     const screeningKey = () => sha256Hex(JSON.stringify([
       identity, assets.prompts.screen, assets.skills.screen.body, minChosenScore,

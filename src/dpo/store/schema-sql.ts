@@ -26,6 +26,25 @@ CREATE TABLE IF NOT EXISTS dpo_prompts (
 CREATE INDEX IF NOT EXISTS idx_dpo_prompts_profile ON dpo_prompts(source_profile);
 CREATE INDEX IF NOT EXISTS idx_dpo_prompts_video_key ON dpo_prompts(video_key);
 
+CREATE TABLE IF NOT EXISTS dpo_designs (
+  id INTEGER PRIMARY KEY,
+  job_key TEXT NOT NULL UNIQUE,
+  source TEXT NOT NULL,
+  material_hash TEXT NOT NULL,
+  recipe_json TEXT NOT NULL CHECK(json_valid(recipe_json)),
+  draft_json TEXT CHECK(json_valid(draft_json) OR draft_json IS NULL),
+  opening TEXT,
+  followup_json TEXT CHECK(json_valid(followup_json) OR followup_json IS NULL)
+);
+
+CREATE TABLE IF NOT EXISTS dpo_question_checks (
+  prompt_id INTEGER NOT NULL REFERENCES dpo_prompts(id),
+  version TEXT NOT NULL,
+  decision TEXT NOT NULL CHECK(decision IN ('pass','drop')),
+  reason TEXT NOT NULL,
+  PRIMARY KEY(prompt_id, version)
+);
+
 CREATE TABLE IF NOT EXISTS dpo_sample_runs (
   id INTEGER PRIMARY KEY,
   candidate_name TEXT NOT NULL CHECK(length(trim(candidate_name)) > 0),

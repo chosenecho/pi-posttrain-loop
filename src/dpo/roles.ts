@@ -6,7 +6,7 @@ import type { SftProfile } from "../shared/types.js";
 import type { DpoHistoryTurn, DpoPairWinner } from "./store/index.js";
 
 interface JudgeContext {
-  readonly sourceProfile: SftProfile | "production";
+  readonly sourceProfile: SftProfile | "production" | "direct";
   readonly history: readonly DpoHistoryTurn[];
   readonly question: string;
   readonly materialExcerpt: string;

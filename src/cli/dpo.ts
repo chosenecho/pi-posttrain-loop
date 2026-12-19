@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { questionTypes, runDpoPrepareWorkflow } from "../dpo/questions.js";
 import { parseArgs } from "node:util";
 import { parseProfileFilter } from "../cot/checks.js";
 import {
@@ -13,6 +15,10 @@ import {
   readSystemPromptOption,
 } from "../shared/cli-helpers.js";
 
+function dpoProfile(value?: string) {
+  return value?.trim().toLowerCase() === "direct" ? "direct" : parseProfileFilter(value);
+}
+
 const DPO_HELP = `DPO 偏好数据制作（npm run dpo -- <weimingzi|textbook> <动作>）
 
 语料集：
@@ -20,6 +26,8 @@ const DPO_HELP = `DPO 偏好数据制作（npm run dpo -- <weimingzi|textbook> <
   textbook     教材语料（尚未实现）
 
 weimingzi 动作：
+  prepare      语料直接出题并审核，或审核已导入的 SFT 题。sample 自动检查未审题目。
+  题型         ${questionTypes.join(", ")}
   status       查看 DPO 题库、采样与裁判配对进度
   sample       调基准模型对题库做 N 次高多样性采样（保留完整 <think> + 正文）
   judge        只评剥离 <think> 后的正文：单点去 AI 味/端水筛选 + 双向换位 Pairwise 精判
@@ -59,6 +67,33 @@ export async function runDpoCli(args: string[]): Promise<void> {
   const action = rest[0]!.toLowerCase();
   const actionArgs = rest.slice(1);
 
+  if (action === "prepare") {
+    const { values } = parseArgs({
+      args: actionArgs, allowPositionals: false, strict: true,
+      options: {
+        db: { type: "string" }, input: { type: "string" },
+        skills: { type: "string", multiple: true }, "from-sft": { type: "boolean" },
+        concurrency: { type: "string" }, limit: { type: "string" }, help: { type: "boolean", short: "h" },
+      },
+    });
+    if (values.help) {
+      console.log("weimingzi prepare (--input FILE.jsonl --skills dilemma,pressure [--skills conflict] | --from-sft) [--db PATH] [--limit N] [--concurrency N]");
+      console.log(questionTypes.join(", "));
+      return;
+    }
+    const materials = values.input ? (await readFile(values.input, "utf8")).replace(/^\uFEFF/, "")
+      .split(/\r?\n/).filter(s => s.trim()).map((line, i) => {
+        try { return JSON.parse(line); } catch { throw Error(`输入第 ${i+1} 条 JSON 无效`); }
+      }) : undefined;
+    console.log(JSON.stringify(await runDpoPrepareWorkflow({
+      dbPath: values.db, fromSft: values["from-sft"], materials,
+      combinations: values.skills?.map(s => s.split(",").map(t => t.trim())),
+      concurrency: values.concurrency ? parsePositiveInt(values.concurrency, "--concurrency") : undefined,
+      limit: values.limit ? parsePositiveInt(values.limit, "--limit") : undefined,
+    }), null, 2));
+    return;
+  }
+
   if (action === "status") {
     const { values } = parseArgs({
       args: actionArgs,
@@ -91,6 +126,12 @@ export async function runDpoCli(args: string[]): Promise<void> {
       .map(([k, v]) => `${k}:${v}`)
       .join("  ");
     if (profileStr) console.log(`  - 档位分布：${profileStr}`);
+    if (s.byQuestionType?.length) {
+      console.log("  - 题型统计（全部题目的最近审核，比较与合格按最新裁判批次）");
+      for (const row of s.byQuestionType) {
+        console.log(`    ${row.types} 题目 ${row.questions}，可采样 ${row.ready}，淘汰 ${row.dropped}，比较 ${row.compared}，合格 ${row.accepted}`);
+      }
+    }
     if (s.sampleRuns.length > 0) {
       console.log("  - 采样运行（最近 5 次）：");
       for (const r of s.sampleRuns.slice(0, 5)) {
@@ -150,7 +191,7 @@ export async function runDpoCli(args: string[]): Promise<void> {
       baseUrl: values["base-url"],
       apiKey: values["api-key"],
       systemPrompt,
-      profile: values.profile ? parseProfileFilter(values.profile) : undefined,
+      profile: values.profile ? dpoProfile(values.profile) : undefined,
       limit: values.limit ? parsePositiveInt(values.limit, "--limit") : undefined,
       samplesPerPrompt: values.n ? parsePositiveInt(values.n, "--n") : undefined,
       temperature: values.temperature ? parseFloatOpt(values.temperature, "--temperature") : undefined,
@@ -198,7 +239,7 @@ export async function runDpoCli(args: string[]): Promise<void> {
       pairwiseSkillPath: values["pairwise-skill"],
       reusePairs: values["reuse-pairs"],
       judgeRunId: values["judge-run"] ? parsePositiveInt(values["judge-run"], "--judge-run") : undefined,
-      profile: values.profile ? parseProfileFilter(values.profile) : undefined,
+      profile: values.profile ? dpoProfile(values.profile) : undefined,
       limit: values.limit ? parsePositiveInt(values.limit, "--limit") : undefined,
       minChosenScore: values["min-chosen-score"]
         ? parseFloatOpt(values["min-chosen-score"], "--min-chosen-score")
@@ -237,7 +278,7 @@ export async function runDpoCli(args: string[]): Promise<void> {
     const res = await runDpoReviewWorkflow({
       dbPath: values.db,
       judgeRunId: values["judge-run"] ? parsePositiveInt(values["judge-run"], "--judge-run") : undefined,
-      profile: values.profile ? parseProfileFilter(values.profile) : undefined,
+      profile: values.profile ? dpoProfile(values.profile) : undefined,
       limit: values.limit ? parsePositiveInt(values.limit, "--limit") : undefined,
       seed: values.seed ? parsePositiveInt(values.seed, "--seed") : undefined,
       outPath: values.out,
@@ -276,7 +317,7 @@ export async function runDpoCli(args: string[]): Promise<void> {
     const res = await runDpoExportWorkflow({
       dbPath: values.db,
       judgeRunId: values["judge-run"] ? parsePositiveInt(values["judge-run"], "--judge-run") : undefined,
-      profile: values.profile ? parseProfileFilter(values.profile) : undefined,
+      profile: values.profile ? dpoProfile(values.profile) : undefined,
       systemPrompt,
       shuffle: !values["no-shuffle"],
       seed: values.seed ? parsePositiveInt(values.seed, "--seed") : undefined,

@@ -83,3 +83,5 @@ export {
   type DpoSampleWorkflowResult,
   type DpoStatusResult,
 } from "./workflows.js";
+
+export { runDpoPrepareWorkflow, questionRecipe, questionTypes, type DpoPrepareOptions } from "./questions.js";

@@ -12,7 +12,7 @@ const ROOT_HELP = `pi-posttrain-loop 命令行入口（<流程> <语料集> <动
   npm run cpt -- <weimingzi|textbook> <动作>     CPT 持续预训练语料分层、改写与导出
   npm run sft -- <weimingzi|textbook> <动作>     SFT 数据制作
   npm run cot -- <weimingzi|textbook> <动作>     CoT 脱稿思考链制作
-  npm run dpo -- <weimingzi|textbook> <动作>     DPO 偏好数据采样、裁判与导出
+  npm run dpo -- <weimingzi|textbook> <动作>     DPO 专项出题、采样、裁判与导出
   npm run eval -- <weimingzi|textbook> <动作>    Test / Eval 制题、标定、冻结和导出
 
 全局只读总览：
