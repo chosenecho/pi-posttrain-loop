@@ -18,7 +18,8 @@ import {
 } from "../sft/workflows.js";
 import { runTextbookCli } from "./textbook.js";
 
-const SFT_HELP = `SFT 数据制作（npm run sft -- <weimingzi|textbook> <动作>）
+const SFT_HELP = `新工作流：npm run sft -- produce --help
+SFT 数据制作（npm run sft -- <weimingzi|textbook> <动作>）
 
 语料集：
   weimingzi    未明子视频语料（纯 DB 驱动的原子化 SFT 流程）
@@ -318,6 +319,7 @@ async function runWeimingziSftCli(args: string[]): Promise<void> {
 }
 
 export async function runSftCli(args: string[]): Promise<void> {
+  if (args[0] === "produce") return (await import("../sft/production/cli.js")).productionCli(args.slice(1));
   if (args.length === 0 || args[0] === "-h" || args[0] === "--help") {
     console.log(SFT_HELP);
     return;

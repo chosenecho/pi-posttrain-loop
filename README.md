@@ -1,39 +1,34 @@
 # pi-posttrain-loop
 
-SQLite-backed post-training SFT synthesis, source-blind CoT reasoning backfill, and adversarial blind evaluation built on `@earendil-works/pi-agent-core` and `@earendil-works/pi-ai`.
+用 Pi Agent 组合不同的 Skill，制作 CPT、SFT、CoT、DPO 训练集和 Eval 评测集。项目范围见 [PRD](PRD.md)。
 
-## Pipelines (`npm run <ingest|sft|cot|eval> -- <weimingzi|textbook> <action>`)
+## 开始使用
 
-Four independent pipelines over two parallel corpora (`weimingzi` video transcripts & `textbook` compiled textbooks), plus a unified read-only `npm run status`:
+在仓库根目录使用 Node.js 22.19 或更新版本。以下命令安装依赖、查看本地进度和命令帮助。
 
-- **`ingest`** (`src/ingest/`, `data/releases/`, `data/weimingzi-corpus.sqlite`): Standalone release fetcher (`SHA256SUMS.txt` + `MANIFEST.json` verification, pure-Node safe `.tar.gz` extraction), leak-proof clustering & deduplication, lightweight rule-based classification (`doc_kind` / `usable` / `exclude_reason`, non-destructive), and pipeline-neutral corpus SQLite storage (`weimingzi`; `textbook` reserved; completely independent of `sft`/`eval`/`cot`).
-
-- **`sft`** (`src/sft/` + `src/textbook/`):
-  - `weimingzi` (`data/weimingzi-sft-cot.sqlite`): Pure DB-backed atomic stages (`status`, `questions`, `dialogue`, `export`) across 8 Skill-driven profiles (`short`, `medium`, `long`, `xlong`, `trap`, `search`, `todo`, `clarify`) with decoupled skill-via-input injection.
-  - `textbook` (`data/textbook.sqlite`): Pure DB-backed quantitative textbook dialogue synthesis (`status`, `run`, `export`) with host-side arithmetic/unit ledger (`ledger.ts`) and placeholder substitution (`{{result:id}}`).
-- **`cot`** (`src/cot/`, `data/weimingzi-sft-cot.sqlite`): Source-blind Chain-of-Thought backfill & verification — generates `<think>...</think>` reasoning strictly from `question` + `answer` without leaking source transcripts (`weimingzi`; `textbook` reserved).
-- **`eval`** (`src/eval/`, `data/weimingzi-eval.sqlite`): Isolated pure DB-backed atomic evaluation pipeline (`build`, `calibrate`, `freeze`, `evaluate`, `report`, `compare`, `inspect`, `suites`) with decoupled skill-via-input injection (`weimingzi`; `textbook` reserved).
-- **`scripts/`**: ModelScope dataset publisher (`publish_modelscope.py`).
-
-See [docs/workflows.md](docs/workflows.md) for end-to-end command examples.
-
-## Quick Start
-
-```bash
+```sh
 npm ci
-cp .env.example .env
-
 npm run status
-npm run sft -- weimingzi questions --profile medium --limit 10
-npm run sft -- weimingzi dialogue --profile medium --only-unjudged
-npm run sft -- weimingzi export --out output/train.jsonl
-npm run cot -- weimingzi pilot
-npm run cot -- weimingzi export
-npm run eval -- weimingzi suites
+npm run sft -- --help
 ```
 
-## Verification
+需要调用模型时，参照 [.env.example](.env.example) 在本地配置 `.env`。已有文件请保留。密钥、私有语料和用量记录不要提交。
 
-```bash
-npm run check        # tsc --noEmit + tsx --test test/*.test.ts + Python script unittests
-```
+新 SFT 流程可从空库开始。参见[普通问答与概念辨析](docs/datasets/sft.md#独立生产流程)。
+
+## 按任务查阅
+
+- **第一次制作数据**　从[工作流](docs/workflows.md)选择输入来源，再进入对应的数据集说明。`ingest` 负责准备语料。
+- **调整生成或审核要求**　先看 [Skill 组合与编写](docs/architecture/skills.md)，包括只替换出题规则的例子。
+- **理解实现**　阅读[架构总览](docs/architecture/overview.md)、[运行引擎](docs/architecture/engine.md)和[语料与存储](docs/architecture/storage.md)。
+- **修改项目**　参阅 [AGENTS.md](AGENTS.md)、[验证与恢复](docs/verification.md)和[回归清单](docs/bug-properties.md)。
+
+| 制作目标 | 从哪里开始 |
+| --- | --- |
+| [CPT](docs/datasets/cpt.md) | 从材料选择原文、文章、笔记或综合文本 |
+| [SFT](docs/datasets/sft.md) | 选择出题、作答和审核规则 |
+| [CoT](docs/datasets/cot.md) | 给已有问答补写并核验推理 |
+| [DPO](docs/datasets/dpo.md) | 对同一问题采样，筛选并配对回答 |
+| [Eval](docs/datasets/eval.md) | 制作、校验并冻结题集 |
+
+当前示例使用 `weimingzi`。教材和工程计算仍待讨论。[历史资料](docs/archive/README.md)仅供追溯。

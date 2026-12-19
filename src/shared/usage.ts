@@ -22,6 +22,7 @@ export interface RequestUsage {
   networkMs: number;
   status?: number;
   tokens?: Tokens;
+  cacheReported?: boolean;
 }
 
 type Sink = (event: RequestUsage) => void;
@@ -39,6 +40,16 @@ const context = new AsyncLocalStorage<{
 export function withUsage<T>(emit: Sink, run: () => T): T {
   let sequence = 0;
   return context.run({ emit, origin: performance.now(), next: () => ++sequence, attempt: 1, backoffMs: 0 }, run);
+}
+
+/** Keep a surrounding CLI usage ledger when a workflow also owns a batch ledger. */
+export function withBatchUsage<T>(emit: Sink, run: () => T): T {
+  const parent = context.getStore();
+  const offset = parent ? performance.now() - parent.origin : 0;
+  return withUsage(row => {
+    if (parent) parent.emit({ ...row, request: parent.next(), startMs: row.startMs + offset });
+    emit(row);
+  }, run);
 }
 
 export function retryMeter(ref?: readonly number[]) {
@@ -61,7 +72,7 @@ export function beginRequest(
   const start = performance.now();
   const request = ctx.next();
   let done = false;
-  return (status?: number, usage?: unknown) => {
+  return (status?: number, usage?: unknown, cacheReported?: boolean) => {
     if (done) return;
     done = true;
     const tokens = normalizeTokens(usage);
@@ -81,6 +92,7 @@ export function beginRequest(
         networkMs: performance.now() - start,
         status,
         tokens,
+        ...(cacheReported === undefined ? {} : { cacheReported }),
       });
     } catch {
       /* An observational sink must never replay a billable call. */

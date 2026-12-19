@@ -21,3 +21,4 @@ export const DEFAULT_SKILLS_DIR = join(PROJECT_ROOT, "skills");
 export const DEFAULT_DPO_SKILLS_DIR = join(PROJECT_ROOT, "skills/dpo");
 export const DEFAULT_EVAL_SKILLS_DIR = join(PROJECT_ROOT, "skills/eval");
 export const DEFAULT_TEXTBOOK_SKILLS_DIR = join(PROJECT_ROOT, "skills/textbook");
+export const DEFAULT_PRODUCTION_DB = join(PROJECT_ROOT, "data/sft-production.sqlite");

@@ -1,4 +1,5 @@
 import { beginRequest } from "../shared/usage.js";
+import { observeCache } from "../shared/cache-observer.js";
 import { randomUUID } from "node:crypto";
 import { Agent, type AgentTool } from "@earendil-works/pi-agent-core";
 import { createModels, createProvider, type Model } from "@earendil-works/pi-ai";
@@ -287,6 +288,7 @@ export function createPiClient(defaults: EngineConfig, clientOptions: CreatePiCl
         let round = 0;
         let continuation = false;
         let finish: ReturnType<typeof beginRequest>;
+        let cacheReported = false;
         let httpStatus: number | undefined;
         let toolRounds = 0;
 
@@ -340,6 +342,7 @@ export function createPiClient(defaults: EngineConfig, clientOptions: CreatePiCl
               continuation = false;
               httpStatus = undefined;
               finish = beginRequest(request.roleId, endpoint.modelId, wait, ++round, kind);
+              cacheReported = false;
               // Redirects could forward model inputs or credentials beyond the configured API root.
               const response = await globalThis.fetch(req, { ...init, redirect: "manual" });
               httpStatus = response.status;
@@ -349,7 +352,7 @@ export function createPiClient(defaults: EngineConfig, clientOptions: CreatePiCl
                 pacer.cooldown(cooldownMs);
                 log.warn("pi.rate_limit", { httpStatus: 429, cooldownMs, baseUrl: endpoint.baseUrl });
               }
-              return response;
+              return finish ? observeCache(response, () => { cacheReported = true; }) : response;
             },
           }),
         });
@@ -357,7 +360,7 @@ export function createPiClient(defaults: EngineConfig, clientOptions: CreatePiCl
         abortAgentRef = () => agent.abort();
         const unsubscribe = agent.subscribe((event) => {
           if (event.type === "message_end" && event.message.role === "assistant") {
-            finish?.(httpStatus, event.message.usage);
+            finish?.(httpStatus, event.message.usage, cacheReported);
             finish = undefined;
           }
           return audit.handleEvent(event);
