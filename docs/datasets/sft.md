@@ -44,7 +44,7 @@ npm run sft -- produce run --input test/fixtures/sft-materials.jsonl --turns 2 -
 ## 既有 weimingzi 工作库
 
 
-在[已准备的 SFT 工作库](../workflows.md)中，`questions` 选择材料生成候选题，`dialogue` 根据题目组织作答、质检和必要的追问。审核通过后再选择导出范围。
+在[已准备的 SFT 工作库](../../README.md#从底库开始)中，`questions` 选择材料生成候选题，`dialogue` 根据题目组织作答、质检和必要的追问。审核通过后再选择导出范围。
 
 ### 选择规则
 

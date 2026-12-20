@@ -12,14 +12,12 @@
 | `weimingzi-cpt.sqlite` | 从底库准备材料，记录分层、改写、综合及导出 |
 | `sft-production.sqlite` | 新版 SFT 按组合保存对话。CoT 在同库保存推理，DPO 只读抽取通过的对话轮次 |
 | `weimingzi-sft-cot.sqlite` | SFT 保存材料和问答，CoT 复用问答并记录推理审核 |
-| `weimingzi-dpo.sqlite` | [语料出题](../../src/dpo/questions.ts)和[只读导入 SFT](../../scripts/weimingzi/seed-dpo-db.ts)共用题库，审核、采样、筛选和配对均在 DPO 库进行 |
+| `weimingzi-dpo.sqlite` | [独立脚本](../../scripts/weimingzi/seed-dpo-db.ts)只读抽取符合条件的无工具对话轮次，采样、筛选和配对在 DPO 库进行 |
 | `weimingzi-eval.sqlite` | 由底库准备 `source_materials`，保存题目、标定批次和冻结套卷 |
 
 [路径定义](../../src/shared/paths.ts)也包含教材快照与工作库。教材和工程计算的后续设计待定。
 
 新版 [问答读取逻辑](../../src/sft/production/turns.ts) 用来源、组合和完整对话标识结果，再按轮次标识回答。生成和审核推理时只传入问答与历史。DPO 灌库阶段按需另取材料摘要。
-
-DPO 的 `dpo_designs` 保存语料来源、材料摘要值、规则版本和各步输出。直出题以 `direct` 标识，来源批次指向本库的出题记录，无需 SFT 工作库。`dpo_question_checks` 按题目和审核版本记录通过或跳过的理由。导出不包含这些工作记录。
 
 ## 来源共享与任务内留出
 

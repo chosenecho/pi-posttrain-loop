@@ -4,7 +4,7 @@ Test 和 Evaluation 共用 `eval` 命令。交付物是固定版本的题集。�
 
 ## 从材料到题目
 
-从[独立 Eval 工作库](../workflows.md)读取材料。[制题流程](../../src/eval/probe-loop.ts)按角色分配规则。`probe-design` 设计问题，`probe-critic` 检查题目，`probe-answer` 和 `answer-style` 共同指导参考作答，`reference-verifier` 核验参考答案。用 `adversary-tactics` 检查评分依据能否识别有迷惑性的错误回答。
+从[独立 Eval 工作库](../../README.md#从底库开始)读取材料。[制题流程](../../src/eval/probe-loop.ts)按角色分配规则。`probe-design` 设计问题，`probe-critic` 检查题目，`probe-answer` 和 `answer-style` 共同指导参考作答，`reference-verifier` 核验参考答案。用 `adversary-tactics` 检查评分依据能否识别有迷惑性的错误回答。
 
 ```sh
 npm run eval -- weimingzi build --limit 10 --max-probes 4
