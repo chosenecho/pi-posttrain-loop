@@ -252,6 +252,58 @@ test("DPO end-to-end workflow: outcome-only judging preserves full <think> + ans
     } finally {
       interrupted.close();
     }
+    const snapshot = (id = judgeRes.judgeRunId) => {
+      const db = new DpoStore(dbPath, { readOnly: true });
+      try {
+        return {
+          run: db.getJudgeRun(id)!,
+          screens: db.listScreeningsForRun(id),
+          pairs: db.completedPairs(id),
+          accepted: db.listAcceptedPairBundles(id).map(bundle => bundle.pair),
+        };
+      } finally {
+        db.close();
+      }
+    };
+    const original = snapshot();
+    const changedRules = await loadDpoJudgeAssets({
+      pairwiseSkillPath: [assets.skills.pairwise.path, assets.skills.screen.path].join(","),
+    });
+    await t.test("judge rejects changed rules before resuming or replacing any verdict", async () => {
+      for (const changed of [
+        changedRules,
+        { ...assets, skills: { ...assets.skills, pairwise: { ...assets.skills.pairwise, body: "新版比较" } } },
+        { ...assets, prompts: { ...assets.prompts, pairwise: "新版比较提示" } },
+        { ...assets, skills: { ...assets.skills, screen: { ...assets.skills.screen, body: "新版初筛" } } },
+        { ...assets, prompts: { ...assets.prompts, screen: "新版初筛提示" } },
+      ]) {
+        for (const reusePairs of [false, true]) {
+          await assert.rejects(runDpoJudgeWorkflow({ ...resumeOptions, assets: changed, reusePairs }),
+            new RegExp(`--sample-run ${sampleRes.sampleRunId}.*新建`));
+          assert.deepEqual(snapshot(), original);
+          assert.equal(replays, 0);
+        }
+      }
+    });
+    await t.test("new judge run on the same samples screens independently and swaps answers", async () => {
+      const orders: string[][] = [];
+      const rebuilt = await runDpoJudgeWorkflow({
+        ...resumeOptions, judgeRunId: undefined, sampleRunId: sampleRes.sampleRunId, assets: changedRules,
+        judgeClient: { async execute(request) {
+          if ("answerA" in request.input) {
+            assert.equal(request.input.skill, changedRules.skills.pairwise.body);
+            orders.push([String(request.input.answerA), String(request.input.answerB)]);
+          }
+          return fakeJudgeClient.execute(request);
+        } },
+      });
+      assert.notEqual(rebuilt.judgeRunId, judgeRes.judgeRunId);
+      assert.equal(rebuilt.screenedSamples, 4);
+      assert.equal(orders.length, 4);
+      for (const i of [0, 2]) assert.deepEqual(orders[i + 1], [...orders[i]!].reverse());
+      assert.equal(JSON.parse(snapshot(rebuilt.judgeRunId).run.skillsJson)[1].sha256, changedRules.skills.pairwise.sha256);
+      assert.deepEqual(snapshot(), original);
+    });
     const resumed = await runDpoJudgeWorkflow({...resumeOptions,reusePairs:true});
     await t.test("judge resume clears interruption", () => {
       const recovered = new DpoStore(dbPath, { readOnly: true });
@@ -269,8 +321,100 @@ test("DPO end-to-end workflow: outcome-only judging preserves full <think> + ans
     assert.equal(resumed.rejectedPairs,1);
     await runDpoJudgeWorkflow({...resumeOptions,reusePairs:true,allowSlightWin:true});
     assert.equal(replays,4,"changed policy must run both directions");
+    assert.equal(JSON.parse(snapshot().run.configJson).allowSlightWin, true);
+    assert.equal(JSON.parse(snapshot().accepted[0]!.rawJson).policy.allowSlightWin, true);
+    await t.test("a failed policy change blocks stale pairs from both review and export", async () => {
+      for (const change of [{ allowSlightWin: false }, { allowSlightWin: false, minScoreGap: 1 }]) {
+        await assert.rejects(runDpoJudgeWorkflow({
+          ...resumeOptions, ...change, reusePairs: true, callMaxAttempts: 1,
+          judgeClient: { async execute() { throw Error("comparison interrupted"); } },
+        }), /comparison interrupted/);
+        for (const workflow of [runDpoReviewWorkflow, runDpoExportWorkflow]) {
+          await assert.rejects(workflow({
+            dbPath, judgeRunId: judgeRes.judgeRunId, outPath: join(workDir, "stale.jsonl"),
+          }), /pair_policy_mismatch/);
+        }
+        const recovered = await runDpoJudgeWorkflow({
+          ...resumeOptions, ...change, reusePairs: true, judgeClient: fakeJudgeClient,
+        });
+        assert.equal(recovered.acceptedPairs, 1);
+        assert.equal(snapshot().accepted.length, 1);
+      }
+    });
     await runDpoJudgeWorkflow(resumeOptions);
     assert.equal(replays,8,"default must preserve explicit re-judging");
+    assert.equal(JSON.parse(snapshot().run.configJson).allowSlightWin, false);
+
+    await t.test("legacy runs require complete rule snapshots before resuming", async () => {
+      const db = new DpoStore(dbPath);
+      const config = JSON.parse(original.run.configJson);
+      delete config.pairwiseBodyHash;
+      delete config.requirePairPolicy;
+      let legacyId: number;
+      let incompleteId: number;
+      try {
+        const old = {
+          sampleRunId: sampleRes.sampleRunId, judgeModel: original.run.judgeModel, config,
+          prompts: JSON.parse(original.run.promptsJson), skills: JSON.parse(original.run.skillsJson),
+        };
+        legacyId = db.createJudgeRun(old);
+        incompleteId = db.createJudgeRun({ ...old, skills: [] });
+        for (const screen of original.screens) db.upsertScreening({ ...screen, judgeRunId: legacyId });
+        const pair = original.accepted[0]!;
+        const raw = JSON.parse(pair.rawJson);
+        delete raw.policy;
+        db.upsertPair({ ...pair, judgeRunId: legacyId, rawJson: JSON.stringify(raw) });
+        db.finishJudgeRun(legacyId, "interrupted", "stopped");
+      } finally {
+        db.close();
+      }
+      const options = { ...resumeOptions, judgeRunId: legacyId, reusePairs: true };
+      await assert.rejects(runDpoJudgeWorkflow({ ...options, assets: changedRules }), /--sample-run/);
+      await assert.rejects(runDpoJudgeWorkflow({ ...options, judgeRunId: incompleteId }), /--sample-run/);
+      assert.equal(snapshot(legacyId).run.status, "interrupted");
+      assert.equal(replays, 8);
+      const result = await runDpoJudgeWorkflow({ ...options, judgeClient: fakeJudgeClient });
+      assert.equal(result.screenedSamples, 0);
+      assert.equal(result.acceptedPairs, 1);
+      assert.ok(JSON.parse(snapshot(legacyId).run.configJson).pairwiseBodyHash);
+      assert.equal(JSON.parse(snapshot(legacyId).accepted[0]!.rawJson).policy, undefined);
+      await assert.rejects(runDpoJudgeWorkflow({
+        ...options, allowSlightWin: true, callMaxAttempts: 1,
+        judgeClient: { async execute() { throw Error("legacy interruption"); } },
+      }), /legacy interruption/);
+      assert.throws(() => snapshot(legacyId), /pair_policy_mismatch/);
+      await runDpoJudgeWorkflow({ ...options, allowSlightWin: true, judgeClient: fakeJudgeClient });
+      assert.equal(JSON.parse(snapshot(legacyId).accepted[0]!.rawJson).policy.allowSlightWin, true);
+    });
+
+    await t.test("a concurrent re-judge cannot change the checked delivery snapshot", () => {
+      const writer = new DpoStore(dbPath);
+      const reader = new DpoStore(dbPath, { readOnly: true });
+      try {
+        const config = JSON.parse(original.run.configJson);
+        const id = writer.createJudgeRun({
+          sampleRunId: sampleRes.sampleRunId, judgeModel: original.run.judgeModel, config,
+          prompts: JSON.parse(original.run.promptsJson), skills: JSON.parse(original.run.skillsJson),
+        });
+        const pair = { ...original.accepted[0]!, judgeRunId: id };
+        writer.upsertPair(pair);
+        // Deterministically interleave a second WAL connection after validation and before selection.
+        const bundles = reader.listAcceptedPairBundles(id, {
+          get profile() {
+            writer.resumeJudgeRun(id, { ...config, minScoreGap: 100 });
+            writer.upsertPair({ ...pair, decision: "reject", rawJson: JSON.stringify({
+              policy: { minScoreGap: 100, allowSlightWin: config.allowSlightWin },
+            }) });
+            return undefined;
+          },
+        });
+        assert.equal(bundles.length, 1);
+        assert.equal(reader.listAcceptedPairBundles(id).length, 0);
+      } finally {
+        reader.close();
+        writer.close();
+      }
+    });
 
     const reviewOut = join(workDir, "review.md");
     const reviewRes = await runDpoReviewWorkflow({

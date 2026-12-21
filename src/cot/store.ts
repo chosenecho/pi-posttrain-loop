@@ -90,6 +90,7 @@ export interface CandidateTurnQueryOptions {
   onlyMissing?: boolean;
   missingAgainstRunId?: number;
   missingAgainstCombo?: string;
+  passedAttempts?: ReadonlyMap<number, unknown>;
 }
 
 export interface TraceWithContext {
@@ -426,16 +427,30 @@ export class CotStore {
     return row ? Number(row.id) : undefined;
   }
 
+  private passedFilter(runId?: number, combo?: string) {
+    let sql = "status='completed' AND decision='pass' AND reasoning IS NOT NULL";
+    const params: (number | string)[] = [];
+    if (runId !== undefined) {
+      sql += " AND cot_run_id=?";
+      params.push(runId);
+    }
+    if (combo !== undefined) {
+      sql += " AND cot_run_id IN (SELECT id FROM cot_runs WHERE json_extract(config_json,'$.combo')=?)";
+      params.push(combo);
+    }
+    return { sql, params };
+  }
+
   /** Returns a map from attempt_id -> passed reasoning string for a specific CoT run (or latest passed across all runs). */
-  getPassedCotMap(cotRunId?: number): Map<number, { reasoning: string; cotRunId: number; traceId: number; lengthTier: ThinkTier }> {
+  getPassedCotMap(cotRunId?: number, combo?: string): Map<number, { reasoning: string; cotRunId: number; traceId: number; lengthTier: ThinkTier }> {
     const map = new Map<number, { reasoning: string; cotRunId: number; traceId: number; lengthTier: ThinkTier }>();
     if (!this.hasTable("cot_traces")) return map;
 
+    const { sql, params } = this.passedFilter(cotRunId, combo);
     const rows = this.db.prepare(`
       SELECT id, cot_run_id, attempt_id, length_tier, reasoning FROM cot_traces
-      WHERE status='completed' AND decision='pass' AND reasoning IS NOT NULL
-      ${cotRunId === undefined ? "" : "AND cot_run_id=?"} ORDER BY cot_run_id, id
-    `).iterate(...(cotRunId === undefined ? [] : [cotRunId]));
+      WHERE ${sql} ORDER BY cot_run_id, id
+    `).iterate(...params);
     for (const row of rows) {
       map.set(Number(row.attempt_id), {
         reasoning: String(row.reasoning),
@@ -529,18 +544,21 @@ export class CotStore {
       else byQuestion.set(qid, [entry]);
     }
 
+    const passed = options.passedAttempts;
+    if (passed) {
+      for (const [qid, versions] of byQuestion) {
+        const matching = versions.filter(v => v.turns.some(row => passed.has(row.attempt_id)));
+        // Keep one unmatched dialogue solely for skipped-turn accounting, never for duplicate conflicts.
+        byQuestion.set(qid, matching.length ? matching : [dedup === "latest" ? versions.at(-1)! : versions[0]]);
+      }
+    }
     return selectVersions(byQuestion,dedup).selected.map(entry=>entry.turns);
   }
 
   private passedIds(runId?: number, combo?: string) {
     if (!this.hasTable("cot_traces")) return new Set<number>();
-    const rows = this.db.prepare(`
-      SELECT DISTINCT attempt_id FROM cot_traces
-      WHERE status='completed' AND decision='pass' AND reasoning IS NOT NULL
-      AND (? IS NULL OR cot_run_id=?)
-      AND (? IS NULL OR cot_run_id IN (
-        SELECT id FROM cot_runs WHERE json_extract(config_json,'$.combo')=?
-      ))`).all(runId ?? null, runId ?? null, combo ?? null, combo ?? null);
+    const { sql, params } = this.passedFilter(runId, combo);
+    const rows = this.db.prepare(`SELECT DISTINCT attempt_id FROM cot_traces WHERE ${sql}`).all(...params);
     return new Set(rows.map(r=>Number(r.attempt_id)));
   }
 

@@ -138,6 +138,7 @@ export function planSynthesisTopics(
 
 export interface CptSynthesizeWorkflowOptions {
   readonly dbPath?: string;
+  readonly tierCombo?: string;
   readonly limit?: number;
   readonly minSources?: number;
   readonly maxSources?: number;
@@ -168,6 +169,7 @@ export interface CptSynthesizeWorkflowResult {
   readonly dryRun: boolean;
   readonly runId: number | null;
   readonly combo: string;
+  readonly tierCombo: string;
   readonly candidateTopics: number;
   readonly selectedTopics: number;
   readonly passed: number;
@@ -223,10 +225,12 @@ export async function runCptSynthesizeWorkflow(
   });
   const combo = cptCombo("v3_synthesis", assets.prompts, assets.skills, options.notesCombo);
   const readStore = new CptStore(dbPath, { readOnly: true });
+  let tierCombo: string;
   let allPlans: SynthesisTopicPlan[];
   try {
-    const passedNotes = readStore.listPassedRewrites({ combo: options.notesCombo, views: ["v2_notes"], tiers: ["A"] });
-    const skipTopicKeys = options.force ? undefined : readStore.listPassedSynthesisTopicKeys(combo);
+    tierCombo = readStore.resolveTierCombo(options.tierCombo);
+    const passedNotes = readStore.listPassedRewrites({ tierCombo, combo: options.notesCombo, views: ["v2_notes"], tiers: ["A"] });
+    const skipTopicKeys = options.force ? undefined : readStore.listPassedSynthesisTopicKeys(combo, tierCombo);
     allPlans = planSynthesisTopics(passedNotes, {
       minSources: options.minSources,
       maxSources: options.maxSources,
@@ -263,6 +267,7 @@ export async function runCptSynthesizeWorkflow(
       dryRun,
       runId: null,
       combo,
+      tierCombo,
       candidateTopics: allPlans.length,
       selectedTopics: selected.length,
       passed: 0,
@@ -301,6 +306,7 @@ export async function runCptSynthesizeWorkflow(
       kind: "synthesize",
       config: {
         combo,
+        tierCombo,
         notesCombo: options.notesCombo,
         minSources: options.minSources ?? DEFAULT_SYNTHESIS_MIN_SOURCES,
         maxSources: options.maxSources ?? DEFAULT_SYNTHESIS_MAX_SOURCES,
@@ -408,6 +414,7 @@ export async function runCptSynthesizeWorkflow(
       dryRun: false,
       runId,
       combo,
+      tierCombo,
       candidateTopics: allPlans.length,
       selectedTopics: selected.length,
       ...counts,

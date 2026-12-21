@@ -29,11 +29,13 @@ npm run sft -- produce export --input test/fixtures/sft-materials.jsonl --plan d
 npm run sft -- produce run --input test/fixtures/sft-materials.jsonl --turns 2 --rejudge-from 1 --judge relevance,grounding
 ```
 
-复审沿用原方案的出题、作答、追问和轮次参数。逐轮通过时只调用审核。要求修改时，从该轮开始返工，重新生成受影响的后续对话。原结果保留。查询、续跑和导出复审结果时带相同的复审参数。
+复审沿用原方案的出题、作答、追问、轮次和尝试上限。逐轮通过时只调用审核。复用旧答不占该轮的作答次数，即使 `--attempts 1` 也能按审核意见重新作答一次。返工后重新生成受影响的后续对话，每轮单独计算作答次数。原结果保留。查询、续跑和导出复审结果时带相同的复审参数。
+
+复审时，`materials` 和 `processed` 只统计当前输入中原方案至少有一段合格对话的材料。这些材料都已完成出题，`unprocessed` 为 0。查看还有多少段对话待复审用 `pending`，调用失败的对话另计入 `failed`。
 
 ### 交付和计量
 
-`status` 统计当前材料与方案的进度。`inspect` 导出含来源、规则版本和模型输出的私有审计记录。`export` 只写合格对话的 `messages`，按完整消息去重。已有目标文件不会被覆盖。存在失败或未完成项时，导出只覆盖已通过部分。
+`status` 统计当前材料与方案的进度。`inspect` 导出含来源、规则版本和模型输出的私有审计记录。每条调用的 Skill 名称和 SHA-256 摘要取自实际执行批次。例如，用 `production/ordinary` 查询先前以 `ordinary` 出题的记录，仍显示 `ordinary`。`export` 只写合格对话的 `messages`，按完整消息去重。已有目标文件不会被覆盖。存在失败或未完成项时，导出只覆盖已通过部分。
 
 `run` 统计本次新增结果与实际请求。工作库中的 `batches` 保存方案和汇总，`usage` 保存请求计量。按角色和整批报告命中、明确零命中、未知请求数与覆盖率。命中率按已知输入 Token 加权。可用 `--rates` 指定 JSON 价格文件，提供 `currency` 与每百万 Token 的 `input`、`output`、`cacheRead`、`cacheWrite` 单价。缺价格或统计不全时不估算整批成本。
 

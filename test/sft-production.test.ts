@@ -419,6 +419,61 @@ test("CLI empty database, Pi SSE, reopen, inspect, clean export and no overwrite
   assert.equal(calls, 3);
 });
 
+test("rejudge allows one new answer and resumes its failed review without another answer", async t => {
+  const opts = setup(t);
+  const a = await recipe(ordinary, 1, 1, 1, "简明");
+  const b = rejudge(await recipe({ ...ordinary, judge: ["grounding"] }, 1, 1, 1, "简明"), a);
+  await produce({ ...opts, recipe: a, client: fake(role =>
+    role === "question" ? { questions: ["Q"] } : role === "answer" ? "A" : pass) });
+  const calls: string[] = [];
+  const client = fake((role, x) => {
+    calls.push(role);
+    assert.equal(x.requirements, "简明");
+    assert.deepEqual(x.skills.map((s: { name: string }) => s.name),
+      role === "answer" ? ordinary.answer : ["grounding"]);
+    if (role === "answer") {
+      assert.equal(x.previousAnswer, "A");
+      assert.equal(x.feedback, "fix");
+      return "fixed";
+    }
+    if (x.answer === "A") return { decision: "revise", feedback: "fix" };
+    assert.equal(x.answer, "fixed");
+    if (calls.length === 3) throw Error("offline");
+    return pass;
+  });
+  const run = () => produce({ ...opts, recipe: b, client });
+  assert.equal((await run()).failed, 1);
+  assert.equal((await run()).accepted, 1);
+  assert.deepEqual(calls, ["judge", "answer", "judge", "judge"]);
+  assert.match(opts.store.snapshot(materials, b).samples[0], /fixed/);
+});
+
+test("rejudge progress excludes dropped and unseen materials", async t => {
+  const opts = setup(t);
+  const a = await recipe(ordinary);
+  const b = rejudge(a, a);
+  const input = [...materials, job({ source: "b", text: "材料乙" }), job({ source: "c", text: "材料丙" })];
+  await produce({ ...opts, materials: input.slice(0, 2), recipe: a, client: fake((role, x) => {
+    if (role === "question") return { questions: ["Q"] };
+    if (role === "answer") return "A";
+    return x.material === "材料甲" ? pass : { decision: "drop", feedback: "bad" };
+  }) });
+  assert.deepEqual(opts.store.snapshot(input, b).progress, {
+    materials: 1, processed: 1, unprocessed: 0, pending: 1,
+    pass: 0, drop: 0, exhausted: 0, failed: 0, exportable: 0,
+  });
+  assert.equal(opts.store.snapshot(input, a).progress.unprocessed, 1);
+});
+
+test("inspect reports the recorded question Skill even when queried by alias", async t => {
+  const opts = setup(t);
+  const a = await recipe(ordinary);
+  const alias = await recipe({ ...ordinary, question: ["production/ordinary"] });
+  await produce({ ...opts, recipe: a, client: fake(() => ({ questions: [] })) });
+  const [row] = opts.store.inspect(materials, alias);
+  assert.deepEqual(JSON.parse(row).skills, [{ name: "ordinary", sha256: a.steps.question.skills[0].sha256 }]);
+});
+
 test("rejudge only replays judges, regenerate the changed suffix, count unique deliveries", async t => {
   const opts = setup(t);
   const a = await recipe(ordinary, 1, 2);

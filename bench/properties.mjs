@@ -14,6 +14,11 @@ for (const args of [
     "test/recovery.test.ts",
     "test/eval-recovery.test.ts",
     "test/dpo.test.ts",
+    "test/dataset-paths.test.ts",
+    "test/sft-production.test.ts",
+    "test/cot-combination.test.ts",
+    "test/cpt-pipeline.test.ts",
+    "test/eval-store-and-make.test.ts",
   ],
   ["scripts/test-python.mjs"],
 ]) {

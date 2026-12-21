@@ -35,6 +35,7 @@ import {
 
 export interface CptRewriteWorkflowOptions {
   readonly dbPath?: string;
+  readonly tierCombo?: string;
   readonly view: CptRewriteView;
   readonly tiers?: readonly CptTier[];
   readonly materialIds?: readonly number[];
@@ -62,6 +63,7 @@ export interface CptRewriteWorkflowResult {
   readonly db: string;
   readonly runId: number;
   readonly combo: string;
+  readonly tierCombo: string;
   readonly view: CptRewriteView;
   readonly tiers: CptTier[];
   readonly selectedMaterials: number;
@@ -138,9 +140,10 @@ export async function runCptRewriteWorkflow(
     throwIfAborted(signal);
     store.recoverInterruptedRuns();
 
+    const tierCombo = store.resolveTierCombo(options.tierCombo);
     const rawPending = options.force
-      ? store.listTieredMaterials({ tiers })
-      : store.listMaterialsPendingRewrite({ view, tiers, combo: isLlmView ? combo : undefined });
+      ? store.listTieredMaterials({ tierCombo, tiers })
+      : store.listMaterialsPendingRewrite({ tierCombo, view, tiers, combo });
     const materialIdSet =
       options.materialIds && options.materialIds.length > 0
         ? new Set(options.materialIds)
@@ -162,6 +165,7 @@ export async function runCptRewriteWorkflow(
       kind: "rewrite",
       config: {
         combo,
+        tierCombo,
         view,
         tiers,
         limit: options.limit ?? null,
@@ -303,6 +307,7 @@ export async function runCptRewriteWorkflow(
     let reviewMd: string | undefined;
     if (options.reviewMdPath !== undefined) {
       const rows = store.listRewritesForReview({
+        tierCombo,
         views: [view],
         runId,
         statuses: counts.passed > 0 ? ["pass"] : undefined,
@@ -318,6 +323,7 @@ export async function runCptRewriteWorkflow(
       db: dbPath,
       runId,
       combo,
+      tierCombo,
       view,
       tiers,
       selectedMaterials: selected.length,

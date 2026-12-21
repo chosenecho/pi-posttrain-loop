@@ -18,6 +18,7 @@ import { cptCombo, ensureDbExists, selectStratifiedByLength } from "./workflow-h
 export interface CptStatusWorkflowResult {
   readonly db: string;
   readonly exists: boolean;
+  readonly tierCombo?: string;
   readonly combinations?: ReturnType<CptStore["listCombinations"]>;
   readonly summary?: CptStatusSummary;
 }
@@ -29,7 +30,7 @@ export function getCptStatusWorkflow(options: { dbPath?: string } = {}): CptStat
   }
   const store = new CptStore(db, { readOnly: true });
   try {
-    return { db, exists: true, summary: store.getSummary(), combinations: store.listCombinations() };
+    return { db, exists: true, tierCombo: store.resolveTierCombo(), summary: store.getSummary(), combinations: store.listCombinations() };
   } finally {
     store.close();
   }

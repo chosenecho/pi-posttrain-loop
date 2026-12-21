@@ -150,23 +150,21 @@ export class Store {
   }
   inspect(materials: Job[], r: Recipe) {
     const calls = this.db.prepare(`
-      SELECT c.id,c.batch,c.role,c.context,c.output,c.error,b.model
+      SELECT c.id,c.batch,c.role,c.context,c.output,c.error,b.model,
+        (SELECT json_group_array(json_object('name', value->>'name', 'sha256', value->>'sha256'))
+         FROM json_each(b.recipe, '$.steps.' || c.role || '.skills')) AS skills
       FROM calls c JOIN batches b ON b.id=c.batch
       WHERE c.source_key=? AND json_extract(b.recipe,'$.questions')=?
         AND (c.role='question' OR json_extract(b.recipe,'$.dialogue')=?)
       ORDER BY c.id`);
     return materials.flatMap((m) =>
       calls.all(m.key, r.questions, r.dialogue).map((row) => {
-        const role = String(row.role) as keyof Recipe["steps"];
         return JSON.stringify({
           ...row,
           context: JSON.parse(String(row.context)),
           source: m.source,
           sourceKey: m.key,
-          skills: r.steps[role].skills.map(({ name, sha256 }) => ({
-            name,
-            sha256,
-          })),
+          skills: JSON.parse(String(row.skills)),
         });
       }),
     );
@@ -180,10 +178,13 @@ export class Store {
       failed: 0,
       pending: 0,
     };
-    let processed = 0;
+    let total = 0, processed = 0;
     for (const m of materials) {
-      if (this.lookup(id(m.key, r.questions))) processed++;
-      for (const q of this.list(m, r)) {
+      const questions = this.list(m, r);
+      if (r.rejudgePlan && !questions.length) continue;
+      total++;
+      if (r.rejudgePlan || this.lookup(id(m.key, r.questions))) processed++;
+      for (const q of questions) {
         const row = this.result(m, r, q);
         counts[String(row?.state ?? "pending") as keyof typeof counts]++;
         if (row?.state === "pass")
@@ -194,9 +195,9 @@ export class Store {
     }
     return {
       progress: {
-        materials: materials.length,
+        materials: total,
         processed,
-        unprocessed: materials.length - processed,
+        unprocessed: total - processed,
         ...counts,
         exportable: samples.size,
       },

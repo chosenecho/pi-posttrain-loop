@@ -1,5 +1,5 @@
 import { realpathSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { nonEmpty } from "./schema.js";
 
 interface FileIdentity {
@@ -75,11 +75,14 @@ export function resolveAndValidateOutputPlan<T extends Record<string, string | u
   for (const path of Object.values(resolved)) {
     if (path === undefined) continue;
     const identity = fileIdentity(path);
-    if (protectedRoots.some((root) => {
+    const inside = (root: string) => {
       const rel = relative(root, identity.path);
-      return rel.split(/[\\/]/)[0] !== ".." && !isAbsolute(rel);
-    })) throw new Error("output_path_conflict: 输出路径不得位于受保护的输入目录");
-    if ([...seen, ...protectedIdentities].some((other) => sameFile(identity, other))) {
+      return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+    };
+    if (protectedRoots.some(inside)) throw new Error("output_path_conflict: 输出路径不得位于受保护的输入目录");
+    // A missing SQLite companion must remain available as a file, even during recursive mkdir.
+    if (protectedIdentities.some(other => inside(other.path)) ||
+        [...seen, ...protectedIdentities].some(other => sameFile(identity, other))) {
       throw new Error("output_path_conflict: 输出路径必须互不相同且不得覆盖受保护文件");
     }
     seen.push(identity);
@@ -91,4 +94,18 @@ export function resolveAndValidateOutputPlan<T extends Record<string, string | u
 export function protectedDatabaseFiles(...paths: string[]): string[] {
   return paths.filter((path) => path !== ":memory:" && path !== "")
     .flatMap((path) => [path, `${path}-wal`, `${path}-shm`, `${path}-journal`]);
+}
+
+/** The SFT work database and its separate SQLite writer lock may be opened through aliases. */
+export function protectedSftFiles(...paths: string[]): string[] {
+  const databases = new Set<string>();
+  for (const path of paths) {
+    if (path === ":memory:" || !path) continue;
+    for (const db of [path, fileIdentity(path).path]) {
+      databases.add(db);
+      databases.add(db + ".lock");
+      databases.add(fileIdentity(db + ".lock").path);
+    }
+  }
+  return protectedDatabaseFiles(...databases);
 }

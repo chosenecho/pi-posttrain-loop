@@ -2,6 +2,7 @@ import { parseArgs } from "node:util";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DEFAULT_PRODUCTION_DB } from "../../shared/paths.js";
+import { protectedSftFiles, resolveAndValidateOutputPlan } from "../../shared/output-plan.js";
 import { readEngineConfig, createPiClient } from "../../engine/index.js";
 import { ordinary, distinction, recipe, rejudge, roles } from "./recipe.js";
 import { openStore, job } from "./store.js";
@@ -111,11 +112,15 @@ export async function productionCli(args: string[]) {
     const { progress, samples } = store.snapshot(materials, r);
     if (action === "export" || action === "inspect") {
       if (!v.out) throw Error("需要 --out");
+      const { out } = resolveAndValidateOutputPlan(
+        { out: v.out },
+        [v.input, ...protectedSftFiles(v.db)],
+      );
       const lines =
         action === "inspect" ? store.inspect(materials, r) : samples;
       if (!lines.length) throw Error("没有可导出的记录");
-      mkdirSync(dirname(v.out), { recursive: true });
-      writeFileSync(v.out, lines.join("\n") + "\n", { flag: "wx" });
+      mkdirSync(dirname(out), { recursive: true });
+      writeFileSync(out, lines.join("\n") + "\n", { flag: "wx" });
     }
     console.log(
       JSON.stringify(

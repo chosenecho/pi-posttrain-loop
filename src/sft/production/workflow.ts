@@ -170,7 +170,9 @@ export async function produce({
     try {
       for (let turn = 0; turn < r.turns; turn++) {
         let revision = {};
-        for (let attempt = 0; attempt < r.attempts; attempt++) {
+        // Keep checkpoint 0 for the reused answer's review and 1 for its first rewrite.
+        const lastAttempt = prior ? r.attempts : r.attempts - 1;
+        for (let attempt = 0; attempt <= lastAttempt; attempt++) {
           const base = { history: [...history], question };
           const answer = prior ? prior[turn * 2 + 1].content : (await call(
             m,
@@ -196,7 +198,7 @@ export async function produce({
             );
             break;
           }
-          if (attempt + 1 === r.attempts) return finish("exhausted");
+          if (attempt === lastAttempt) return finish("exhausted");
           prior = undefined; // The edited answer changes the context of all later turns.
           revision = { previousAnswer: answer, feedback: verdict.feedback };
         }

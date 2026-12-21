@@ -61,6 +61,7 @@ export function formatCptReviewMarkdown(
 
 export interface CptReviewWorkflowOptions {
   readonly dbPath?: string;
+  readonly tierCombo?: string;
   readonly combo?: string;
   readonly views?: readonly CptRewriteView[];
   readonly statuses?: readonly CptArtifactStatus[];
@@ -86,6 +87,7 @@ export async function runCptReviewWorkflow(
   let rows: CptRewriteReviewRow[];
   try {
     rows = store.listRewritesForReview({
+      tierCombo: options.tierCombo,
       combo: options.combo,
       views: options.views,
       statuses: options.statuses ?? ["pass"],

@@ -13,6 +13,13 @@ const contradictoryAcceptance = `decision = 'accept' AND (
 )`;
 
 export type DpoRunStatus = "running" | "completed" | "interrupted" | "error";
+
+// Legacy pairs have no policy snapshot. They are reusable only until a threshold change.
+const mismatchedPolicy = `CASE WHEN json_type(p.raw_json, '$.policy') IS NULL
+  THEN COALESCE(json_extract(r.config_json, '$.requirePairPolicy'), 0)
+  ELSE json_extract(p.raw_json, '$.policy.minScoreGap') IS NOT json_extract(r.config_json, '$.minScoreGap')
+    OR json_extract(p.raw_json, '$.policy.allowSlightWin') IS NOT json_extract(r.config_json, '$.allowSlightWin')
+  END`;
 export type DpoSampleStatus = "ok" | "broken" | "error";
 export type DpoPairWinner = "A" | "B" | "tie";
 export type DpoPairMargin = "clear_win" | "slight_win" | "tie" | "inconsistent" | "skipped";
@@ -556,9 +563,9 @@ export class DpoStore {
     return Number(res.lastInsertRowid);
   }
 
-  resumeJudgeRun(runId: number): void {
-    this.db.prepare("UPDATE dpo_judge_runs SET status = 'running', finished_at = NULL, error = NULL WHERE id = ?")
-      .run(runId);
+  resumeJudgeRun(runId: number, config: Record<string, unknown>): void {
+    this.db.prepare("UPDATE dpo_judge_runs SET config_json = ?, status = 'running', finished_at = NULL, error = NULL WHERE id = ?")
+      .run(JSON.stringify(config), runId);
   }
 
   finishJudgeRun(runId: number, status: Exclude<DpoRunStatus, "running">, error?: string | null): void {
@@ -645,7 +652,9 @@ export class DpoStore {
   completedPairs(judgeRunId: number) {
     const rows = this.db.prepare(`
       SELECT prompt_id, decision, json_extract(raw_json, '$.inputHash') AS hash
-      FROM dpo_pairs WHERE judge_run_id=? AND forward_winner IS NOT NULL AND reverse_winner IS NOT NULL
+      FROM dpo_pairs p JOIN dpo_judge_runs r ON r.id=p.judge_run_id
+      WHERE judge_run_id=? AND forward_winner IS NOT NULL AND reverse_winner IS NOT NULL
+        AND NOT (${mismatchedPolicy})
         AND NOT (${contradictoryAcceptance})
     `).all(judgeRunId);
     return new Map(rows.map(row => [Number(row.prompt_id), {hash:row.hash, decision:row.decision}]));
@@ -699,6 +708,22 @@ export class DpoStore {
   }
 
   listAcceptedPairBundles(judgeRunId: number, options: { profile?: string; limit?: number } = {}): DpoAcceptedPairBundle[] {
+    // Keep policy validation, both votes and all related records on one WAL snapshot.
+    this.db.exec("SAVEPOINT read_pairs");
+    try {
+      return this.readAcceptedPairBundles(judgeRunId, options);
+    } finally {
+      this.db.exec("RELEASE read_pairs");
+    }
+  }
+
+  private readAcceptedPairBundles(judgeRunId: number, options: { profile?: string; limit?: number }): DpoAcceptedPairBundle[] {
+    if (this.db.prepare(`
+      SELECT 1 FROM dpo_pairs p JOIN dpo_judge_runs r ON r.id=p.judge_run_id
+      WHERE p.judge_run_id=? AND (${mismatchedPolicy}) LIMIT 1
+    `).get(judgeRunId)) {
+      throw new Error(`裁决与批次阈值不一致，请先完成 --judge-run ${judgeRunId} 的重判 [pair_policy_mismatch]`);
+    }
     if (this.db.prepare(`SELECT 1 FROM dpo_pairs WHERE judge_run_id = ? AND ${contradictoryAcceptance} LIMIT 1`).get(judgeRunId)) {
       throw new Error(`Contradictory margin in judge_run_id=${judgeRunId}. Re-judge before exporting.`);
     }

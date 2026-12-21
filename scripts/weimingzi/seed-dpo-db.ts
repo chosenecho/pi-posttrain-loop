@@ -5,7 +5,7 @@
  * (read-only) and seeds `data/weimingzi-dpo.sqlite` (`dpo_prompts` table)
  * while preserving pure SQLite domain boundaries at runtime.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
@@ -15,6 +15,7 @@ import { CotStore } from "../../src/cot/store.js";
 import { DPO_SCHEMA_VERSION, DpoStore, type DpoPromptInput } from "../../src/dpo/index.js";
 import { parseIdList, parsePositiveInt, splitCsvOpt } from "../../src/shared/cli-helpers.js";
 import { DEFAULT_DPO_DB, DEFAULT_MAIN_DB } from "../../src/shared/paths.js";
+import { protectedDatabaseFiles, protectedSftFiles, resolveAndValidateOutputPlan } from "../../src/shared/output-plan.js";
 import { errorMessage } from "../../src/shared/schema.js";
 import { createSeededRng, shuffleInPlace } from "../../src/shared/utils.js";
 
@@ -76,9 +77,16 @@ function loadMaterialExcerpts(mainDbPath: string, materialIds: readonly number[]
 export function seedWeimingziDpoDb(options: SeedWeimingziDpoOptions = {}): SeedWeimingziDpoResult {
   const mainDb = resolve(options.mainDbPath ?? DEFAULT_MAIN_DB);
   const dpoDb = resolve(options.dpoDbPath ?? DEFAULT_DPO_DB);
-  if (mainDb === dpoDb) throw Error("DPO 目标库须与来源库分开");
   if (!existsSync(mainDb)) {
     throw new Error(`未找到 SFT/CoT 数据库：${mainDb}`);
+  }
+  // SQLite can write its journal or WAL as soon as we open the destination.
+  const sourceFiles = protectedSftFiles(mainDb);
+  const targets = new Set([dpoDb]);
+  if (existsSync(dpoDb)) targets.add(realpathSync(dpoDb));
+  for (const target of targets) {
+    const [db, wal, shm, journal] = protectedDatabaseFiles(target);
+    resolveAndValidateOutputPlan({ db, wal, shm, journal }, sourceFiles);
   }
 
   const dryRun = Boolean(options.dryRun);

@@ -29,6 +29,7 @@ export interface CptExportSampleLine {
 
 export interface CptExportWorkflowOptions {
   readonly dbPath?: string;
+  readonly tierCombo?: string;
   readonly outPath?: string;
   readonly heldoutOutPath?: string | null;
   readonly manifestPath?: string;
@@ -119,10 +120,9 @@ export async function runCptExportWorkflow(
     const signal = combineSignals(options.signal, store.signal);
     throwIfAborted(signal);
 
-    const passedRewrites = store.listPassedRewrites({ views, combo: options.combo });
-    const passedSyntheses = includeSyntheses ? store.listPassedSynthesesWithSources(options.combo) : [];
-    if (options.combo !== undefined && !passedRewrites.length && !passedSyntheses.length)
-      throw Error("指定 CPT 组合没有可导出的合格记录");
+    const tierCombo = store.resolveTierCombo(options.tierCombo);
+    const passedRewrites = store.listPassedRewrites({ tierCombo, views, combo: options.combo });
+    const passedSyntheses = includeSyntheses ? store.listPassedSynthesesWithSources(options.combo, tierCombo) : [];
 
     const trainSamples: CptExportSampleLine[] = [];
     const heldoutSamples: CptExportSampleLine[] = [];
@@ -212,6 +212,9 @@ export async function runCptExportWorkflow(
       });
     }
 
+    if (!trainSamples.length && (!resolvedPaths.heldoutOutPath || !heldoutSamples.length)) {
+      throw Error("指定 CPT 组合没有可导出的合格记录");
+    }
     // Hard anti-leakage verification before touching disk
     assertNoHoldoutLeakage(trainClusterSet, heldoutClusterSet);
 
@@ -241,6 +244,7 @@ export async function runCptExportWorkflow(
     const heldoutEstTokens = heldoutSamples.reduce((sum, s) => sum + s.est_tokens, 0);
 
     const filterPolicy = {
+      tierCombo,
       combo: options.combo,
       views,
       includeSyntheses,

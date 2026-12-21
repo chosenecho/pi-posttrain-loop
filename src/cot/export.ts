@@ -60,6 +60,7 @@ export interface CotExportRecord {
 export interface CotExportOptions {
   /** Specific cot_run_id; omit to use the latest passed trace per attempt_id across all CoT runs. */
   cotRunId?: number;
+  combo?: string;
   allFormal?: boolean;
   runIds?: number[];
   excludeRunIds?: number[];
@@ -161,7 +162,9 @@ export function buildCotExportDataset(
     }
   }
 
+  const passedMap = store.getPassedCotMap(options.cotRunId, options.combo);
   const turns = store.queryCandidateTurns({
+    passedAttempts: options.cotRunId === undefined ? undefined : passedMap,
     allFormal: options.allFormal,
     runIds: options.runIds,
     excludeRunIds: options.excludeRunIds,
@@ -173,7 +176,6 @@ export function buildCotExportDataset(
     onlyMissing: false,
   });
 
-  const passedMap = store.getPassedCotMap(options.cotRunId);
   const generalizeTools = options.generalizeTools ?? true;
   const alwaysDeclareSearch = options.alwaysDeclareSearch ?? true;
   const negativeToolsRatio = options.negativeToolsRatio ?? 0;
@@ -576,6 +578,7 @@ export function buildCotExportManifest(input: {
   valOutPath?: string;
   valJsonl?: string;
   cotRunId?: number;
+  combo?: string;
   hasSystemPrompt: boolean;
   shuffled: boolean;
   seed?: number;
@@ -584,7 +587,8 @@ export function buildCotExportManifest(input: {
   return {
     exportedAt: new Date().toISOString(),
     db: input.dbPath,
-    ...(input.cotRunId !== undefined ? { cotRunId: input.cotRunId } : { cotRunId: "latest-any" }),
+    cotRunId: input.cotRunId ?? (input.combo === undefined ? "latest-any" : "latest-combo"),
+    ...(input.combo !== undefined ? { combo: input.combo } : {}),
     format: input.result.format,
     expandTurns: input.result.expandTurns,
     toolThoughtPolicy: input.result.toolThoughtPolicy,

@@ -13,16 +13,20 @@
 
 ## 更换组合与续跑
 
-`tier`、`rewrite`、`synthesize` 返回 `combo`。更换分层、改写、综合或对应审核规则后，同一材料可重新进入相应步骤。切回原组合时复用已有成果。分层会恢复该组合已记录的判断。原文视图不调用模型。
+`tier`、`rewrite`、`synthesize` 各自返回本步骤的 `combo`。用 `status` 查看默认分层组合 `tierCombo` 和各组合的完成量。改写和综合的进度同时按分层组合与本步骤的规则组合区分。切回原组合可续跑，原文视图也按分层组合选材，无需调用模型。
+
+`rewrite`、`synthesize`、`review` 和 `export` 可用 `--tier-combo TIER_HASH` 指定分层组合，省略时使用最近登记的带组合标识的分层任务。仅使用该组合已保存的判断。即使任务限量、没有产出或中断，也不会用其他组合补齐。只跑规则预筛不会切换分层组合。指定范围没有合格记录时，导出会报错并保留原文件。
 
 ```sh
 npm run cpt -- weimingzi status
-npm run cpt -- weimingzi rewrite --view v1_essay --rewrite-skill skills/cpt-rewrite-essay/SKILL.md,skills/production/style/SKILL.md --limit 1
-npm run cpt -- weimingzi review --combo HASH --out output/cpt/review.md
-npm run cpt -- weimingzi export --combo HASH --out output/cpt/essay.jsonl --heldout-out output/cpt/essay-heldout.jsonl
+npm run cpt -- weimingzi rewrite --tier-combo TIER_HASH --view v1_essay --rewrite-skill skills/cpt-rewrite-essay/SKILL.md,skills/production/style/SKILL.md --limit 1
+npm run cpt -- weimingzi review --tier-combo TIER_HASH --combo HASH --out output/cpt/review.md
+npm run cpt -- weimingzi export --tier-combo TIER_HASH --combo HASH --out output/cpt/essay.jsonl --heldout-out output/cpt/essay-heldout.jsonl
 ```
 
-将 `HASH` 换成对应组合的完整标识。`status` 列出已记录的组合和完成量。`review` 用于改写稿，`export` 可选改写或综合组合。省略组合时沿用同一材料同一形式或同一主题取最新合格版本的规则。`synthesize --notes-combo HASH` 指定使用哪组笔记。旧记录没有组合标识，仍可按原方式导出。首次使用新组合可能重做，先用小批量核对。
+将 `TIER_HASH` 和 `HASH` 换成分层和成品各自的完整标识。`review` 用于改写稿，`export` 可选改写或综合组合。省略 `--combo` 时，导出在所选分层内按材料与形式或主题取最新合格版本。`synthesize --notes-combo HASH` 可在所选分层内指定笔记组合。
+
+旧库中已有 `combo` 但没有 `tierCombo` 的改写和综合，按该次制作前最近登记的带标识分层任务归属，沿用原组合标识。更早的无分层标识记录可用 `--tier-combo legacy` 读取。库中从未登记带标识的分层任务时默认使用 `legacy`。历史任务若曾混用规则，仅凭运行顺序无法还原每篇的实际判断，交付前请抽检来源。
 
 ## 示例
 
@@ -36,4 +40,4 @@ npm run cpt -- weimingzi export --views v1_essay --no-syntheses --out output/cpt
 
 这里限定导出文章视图，可能包含此前通过的文章。若制作综述，先生成 `v2_notes`，再用 `npm run cpt -- weimingzi synthesize --dry-run` 查看候选组，核对后移除 `--dry-run`。
 
-[导出](../../src/cpt/export.ts)以 `text` 为文本字段，按来源簇划分留出材料，并检查综合记录的来源簇。核对清单与实际行数。留出文件与正式文本分开交付。
+[导出](../../src/cpt/export.ts)以 `text` 为文本字段，按来源簇划分留出材料，并检查综合记录的来源簇。重新分层后，综合稿的所有来源仍为 A 级，才可用于跳过已完成主题或导出。经过分层和留出筛选后，若指定的输出文件都没有可交付记录，原文件和清单保持不变。核对清单与实际行数。留出文件与正式文本分开交付。

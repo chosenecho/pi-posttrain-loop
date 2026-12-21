@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import type { PiClient } from "../engine/index.js";
 import { combineSignals, throwIfAborted } from "../shared/cancellation.js";
 import { writeOutputFile } from "../shared/cli-helpers.js";
-import { protectedDatabaseFiles, resolveAndValidateOutputPlan } from "../shared/output-plan.js";
+import { protectedSftFiles, resolveAndValidateOutputPlan } from "../shared/output-plan.js";
 import { publishOutputFiles } from "../shared/output-publication.js";
 import { DEFAULT_MAIN_DB } from "../shared/paths.js";
 import {
@@ -71,7 +71,7 @@ export async function writeCotReviewFile(
   reviewMdPath: string,
   cotRunId?: number,
 ): Promise<{ reviewMd: string; reviewRunId: number; reviewTraceCount: number }> {
-  resolveAndValidateOutputPlan({ reviewMdPath }, protectedDatabaseFiles(store.databasePath));
+  resolveAndValidateOutputPlan({ reviewMdPath }, protectedSftFiles(store.databasePath));
   const targetRunId = cotRunId ?? store.getLatestCotRunId();
   if (targetRunId === undefined) {
     throw new Error("库中尚无 cot_runs 记录，无法生成审阅稿");
@@ -93,6 +93,7 @@ export async function writeCotExportFiles(
     signal?: AbortSignal;
     queryOptions: CandidateTurnQueryOptions;
     cotRunId?: number;
+    combo?: string;
     outPath: string;
     valOutPath?: string;
     valRatio?: number;
@@ -120,11 +121,12 @@ export async function writeCotExportFiles(
     outPath: input.outPath,
     valOutPath: input.valOutPath,
     manifestPath: input.manifestPath ?? `${resolve(input.outPath)}.manifest.json`,
-  }, protectedDatabaseFiles(store.databasePath, input.dbPath));
+  }, protectedSftFiles(store.databasePath, input.dbPath));
 
   const exportResult = buildCotExportDataset(store, {
     ...input.queryOptions,
     cotRunId: input.cotRunId,
+    combo: input.combo,
     expandTurns: input.expandTurns ?? true,
     format,
     systemPrompt: input.systemPrompt,
@@ -148,6 +150,7 @@ export async function writeCotExportFiles(
     valOutPath,
     valJsonl,
     cotRunId: input.cotRunId,
+    combo: input.combo,
     hasSystemPrompt: input.systemPrompt !== undefined,
     shuffled: Boolean(input.shuffle),
     seed: input.seed,
@@ -216,7 +219,7 @@ export async function runCotExportWorkflow(
     valOutPath: options.valOutPath,
     manifestPath: options.manifestPath ?? (options.outPath !== undefined ? `${resolve(options.outPath)}.manifest.json` : undefined),
     reviewMdPath: options.reviewMdPath,
-  }, protectedDatabaseFiles(dbPath));
+  }, protectedSftFiles(dbPath));
 
   const store = new CotStore(dbPath, { readOnly: true });
   try {
@@ -305,7 +308,7 @@ export async function runCotBackfillWorkflow(
     valOutPath: options.valOutPath,
     manifestPath: options.manifestPath ?? (options.exportOutPath !== undefined ? `${resolve(options.exportOutPath)}.manifest.json` : undefined),
     reviewMdPath: options.reviewMdPath,
-  }, protectedDatabaseFiles(dbPath));
+  }, protectedSftFiles(dbPath));
 
   const checkConfig: CotCheckConfig = {
     maxChars: options.maxChars ?? DEFAULT_COT_CHECK_CONFIG.maxChars,
@@ -348,11 +351,35 @@ export async function runCotBackfillWorkflow(
           : allCandidates.slice(0, options.limit))
       : allCandidates;
 
+    const exportResults = (outPath: string, cotRunId?: number) =>
+      writeCotExportFiles(store, {
+        dbPath,
+        signal: taskSignal,
+        queryOptions,
+        cotRunId,
+        combo: options.onlyMissing && useCombo ? combo : undefined,
+        outPath,
+        valOutPath: options.valOutPath,
+        valRatio: options.valRatio,
+        manifestPath: options.manifestPath,
+        format: options.format,
+        expandTurns: options.expandTurns,
+        systemPrompt: options.systemPrompt,
+        shuffle: options.shuffle,
+        seed: options.seed,
+        generalizeTools: options.generalizeTools,
+        negativeToolsRatio: options.negativeToolsRatio,
+        alwaysDeclareSearch: options.alwaysDeclareSearch,
+      });
+
     if (selectedCandidates.length === 0) {
       return {
         db: dbPath,
         recovered,
         selectedTurns: 0,
+        ...(options.onlyMissing && options.exportOutPath !== undefined
+          ? { export: await exportResults(options.exportOutPath) }
+          : {}),
         message: "没有待补写的通过对话轮次",
       };
     }
@@ -406,25 +433,7 @@ export async function runCotBackfillWorkflow(
     };
 
     if (options.exportOutPath !== undefined) {
-      const exportCotRunId = options.onlyMissing ? undefined : backfill.cotRunId;
-      summary.export = await writeCotExportFiles(store, {
-        dbPath,
-        signal: taskSignal,
-        queryOptions,
-        cotRunId: exportCotRunId,
-        outPath: options.exportOutPath,
-        valOutPath: options.valOutPath,
-        valRatio: options.valRatio,
-        manifestPath: options.manifestPath,
-        format: options.format,
-        expandTurns: options.expandTurns,
-        systemPrompt: options.systemPrompt,
-        shuffle: options.shuffle,
-        seed: options.seed,
-        generalizeTools: options.generalizeTools,
-        negativeToolsRatio: options.negativeToolsRatio,
-        alwaysDeclareSearch: options.alwaysDeclareSearch,
-      });
+      summary.export = await exportResults(options.exportOutPath, options.onlyMissing ? undefined : backfill.cotRunId);
     }
 
     if (options.reviewMdPath !== undefined) {

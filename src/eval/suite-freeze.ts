@@ -118,8 +118,7 @@ function selectWithEasyCap(
 export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<FreezeSuiteReport> {
   const { evalStore } = options;
   const suiteName = nonEmpty(options.name, "--suite");
-  resolveAndValidateOutputPlan({ data: options.exportPath, manifest: options.manifestOutPath },
-    protectedDatabaseFiles(evalStore.path));
+  validateSuiteOutput(options);
   const maxEasyRatio = options.maxEasyRatio ?? DEFAULT_MAX_EASY_RATIO;
   if (!Number.isFinite(maxEasyRatio) || maxEasyRatio < 0 || maxEasyRatio > 1) {
     throw new Error("--max-easy-ratio 必须在 [0, 1] 范围内");
@@ -390,13 +389,17 @@ export async function freezeEvalSuite(options: FreezeSuiteOptions): Promise<Free
 
 type SuiteOutput = Pick<FreezeSuiteOptions, "evalStore" | "exportPath" | "manifestOutPath" | "signal">;
 
+function validateSuiteOutput(options: SuiteOutput) {
+  resolveAndValidateOutputPlan({ data: options.exportPath, manifest: options.manifestOutPath },
+    protectedDatabaseFiles(options.evalStore.path));
+}
+
 async function writeSuite(options: SuiteOutput, manifest: Record<string, unknown>, jsonl: string) {
   const files: Array<{path: string; content: string}> = [];
   if (options.exportPath) files.push({path: options.exportPath, content: jsonl});
   if (options.manifestOutPath) files.push({path: options.manifestOutPath, content: JSON.stringify(manifest, null, 2) + "\n"});
   if (!files.length) return;
-  resolveAndValidateOutputPlan({ data: options.exportPath, manifest: options.manifestOutPath },
-    protectedDatabaseFiles(options.evalStore.path));
+  validateSuiteOutput(options);
   await publishOutputFiles({ files, manifest: { content: {} }, signal: options.signal });
 }
 

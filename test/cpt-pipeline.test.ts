@@ -13,6 +13,7 @@ import {
   cleanSourceForV0,
   createCptClient,
   evaluateTierRules,
+  getCptStatusWorkflow,
   isClusterHeldout,
   planSynthesisTopics,
   runCptExportWorkflow,
@@ -417,13 +418,21 @@ test("E2E CPT pipeline runs tier -> v0/v1/v2 rewrite (with multi-window & judge 
   assert.deepEqual(tierRes.byTier, { A: 2, B: 1, drop: 1 });
 
   // Tier choices also resume independently; switching back restores the original decisions.
-  const altTier = await runCptTierWorkflow({ dbPath, client, tierSkillPath:
+  const altTier = await runCptTierWorkflow({ dbPath, client, limit: 1, tierSkillPath:
     "skills/cpt-tier/SKILL.md,skills/production/style/SKILL.md" });
   assert.notEqual(altTier.combo, tierRes.combo);
-  assert.equal(altTier.llmTiered, 3);
+  assert.equal(altTier.ruleDropped, 1);
+  // Only the first (dropped) material has been classified under B.
+  const source = { dbPath, view: "v0_source" as const, force: true };
+  assert.equal((await runCptRewriteWorkflow(source)).selectedMaterials, 0);
+  assert.equal(getCptStatusWorkflow({ dbPath }).summary?.tieredMaterials, 1);
+  await assert.rejects(runCptRewriteWorkflow({ ...source, tierCombo: "unknown" }), /tier-combo/);
+  const explicit = await runCptRewriteWorkflow({ ...source, tierCombo: tierRes.combo });
+  assert.equal(explicit.passed, 3);
+  assert.equal((await runCptRewriteWorkflow(source)).selectedMaterials, 0);
   const originalTier = await runCptTierWorkflow({ dbPath, client });
   assert.equal(originalTier.selectedMaterials, 0);
-  assert.equal(tierCalls, 6);
+  assert.equal(tierCalls, 3);
   const activeTiers = new DatabaseSync(dbPath, {readOnly:true});
   try {
     assert.equal(activeTiers.prepare("SELECT count(*) AS n FROM material_tiers WHERE run_id=?").get(tierRes.runId)?.n, 4);
@@ -435,8 +444,8 @@ test("E2E CPT pipeline runs tier -> v0/v1/v2 rewrite (with multi-window & judge 
     view: "v0_source",
     tiers: ["A", "B"],
   });
-  assert.equal(v0Res.selectedMaterials, 3);
-  assert.equal(v0Res.passed, 3);
+  assert.equal(v0Res.selectedMaterials, 0);
+  assert.equal(v0Res.tierCombo, tierRes.combo);
   assert.equal(v0Res.dropped, 0);
 
   // 3. v1_essay with low longThreshold to exercise multi-window continuation on mLongId
@@ -457,6 +466,12 @@ test("E2E CPT pipeline runs tier -> v0/v1/v2 rewrite (with multi-window & judge 
   // Changing the ordered rules should not require --force or replace the first variant.
   const variant = { dbPath, view: "v1_essay" as const, tiers: ["A" as const, "B" as const],
     longThreshold: 900, windowChars: 550, concurrency: 2, callRetryDelayMs: 0, client };
+  // The previous release stored the skill combo but no tierCombo.
+  const oldRewrite = new DatabaseSync(dbPath);
+  try {
+    oldRewrite.prepare("UPDATE cpt_runs SET config_json=json_remove(config_json,'$.tierCombo') WHERE id=?")
+      .run(v1Res.runId);
+  } finally { oldRewrite.close(); }
   assert.equal((await runCptRewriteWorkflow(variant)).selectedMaterials, 0);
   const alt = await runCptRewriteWorkflow({ ...variant,
     rewriteSkillPath: "skills/cpt-rewrite-essay/SKILL.md,skills/production/style/SKILL.md" });
@@ -490,7 +505,7 @@ test("E2E CPT pipeline runs tier -> v0/v1/v2 rewrite (with multi-window & judge 
   const reviewContent = await readFile(v2ReviewMd, "utf8");
   assert.match(reviewContent, /CPT Pilot 人工盲审稿/);
 
-  // 5. Add two syntheses: one pure-train, one touching heldoutCluster (must be cascade-excluded!)
+  // 5. Both legacy syntheses must be excluded: one has a B source, the other touches holdout.
   const synStore = new CptStore(dbPath);
   try {
     const synRunId = synStore.createRun({ kind: "synthesize" });
@@ -533,14 +548,15 @@ test("E2E CPT pipeline runs tier -> v0/v1/v2 rewrite (with multi-window & judge 
   assert.equal(exportRes.trainClusters, 2);
   assert.equal(exportRes.excludedSynthesesByHoldout, 1);
   assert.equal(exportRes.heldoutRecords, 1);
-  // Train should have: mLongId (v0 + v1 + v2 = 3) + mMediumId (v0 + v1 = 2) + pureTrainSyn (1) = 6
-  assert.equal(exportRes.trainRecords, 6);
+  // mLongId (v0 + v1 + v2) and mMediumId (v0 + v1).
+  assert.equal(exportRes.trainRecords, 5);
 
   const trainLines = (await readFile(trainOut, "utf8"))
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line) as Record<string, unknown>);
-  assert.equal(trainLines.length, 6);
+  assert.equal(trainLines.length, 5);
+  assert.ok(trainLines.every(row => row.view !== "v3_synthesis"));
   for (const row of trainLines) {
     assert.equal(typeof row.text, "string");
     assert.ok((row.text as string).length > 0);
@@ -565,6 +581,23 @@ test("E2E CPT pipeline runs tier -> v0/v1/v2 rewrite (with multi-window & judge 
   assert.match(manifest.datasetFormat.commandHint, /swift pt/);
   assert.equal(manifest.stats.heldoutOverlap, 0);
   assert.equal(manifest.stats.excludedSynthesesByHoldout, 1);
+
+  // Another scope needs its own v0 even when this material already passed under A.
+  const partial = await runCptTierWorkflow({ dbPath, client, limit: 1,
+    tierSkillPath: "skills/cpt-tier/SKILL.md,skills/production/style/SKILL.md" });
+  assert.equal(partial.llmTiered, 1);
+  const v0B = await runCptRewriteWorkflow({ dbPath, view: "v0_source" });
+  assert.equal(v0B.passed, 1);
+  assert.equal((await runCptRewriteWorkflow({ dbPath, view: "v0_source" })).selectedMaterials, 0);
+  const exportB = await runCptExportWorkflow({ dbPath, combo: v0B.combo,
+    outPath: join(dir, "b.jsonl"), heldoutOutPath: join(dir, "b-heldout.jsonl") });
+  assert.equal(exportB.trainRecords, 1);
+  assert.equal(exportB.heldoutRecords, 0);
+  const oldExport = await runCptExportWorkflow({ dbPath, tierCombo: tierRes.combo, combo: v1Res.combo,
+    outPath: join(dir, "old.jsonl"), heldoutOutPath: join(dir, "old-heldout.jsonl") });
+  assert.equal(oldExport.trainRecords, 2);
+  assert.equal((await runCptRewriteWorkflow({ ...variant, tierCombo: tierRes.combo })).selectedMaterials, 0);
+  assert.equal((await runCptTierWorkflow({ dbPath, client })).selectedMaterials, 0);
 
   // 7. Standalone review workflow & CLI validation checks
   const standaloneReview = await runCptReviewWorkflow({
@@ -610,8 +643,8 @@ test("v3_synthesis workflow clusters Tier-A v2_notes, excludes heldout upfront, 
         content: `# ${it.title}\n\n` + "辩证法与实践唯物主义核心论证内容。".repeat(25),
       })),
     );
-    const tierRun = seedStore.createRun({ kind: "tier" });
-    const rwRun = seedStore.createRun({ kind: "rewrite" });
+    const tierRun = seedStore.createRun({ kind: "tier", config: { combo: "tier-a" } });
+    const rwRun = seedStore.createRun({ kind: "rewrite", config: { combo: "old-notes", view: "v2_notes" } });
     for (const mat of seedStore.listMaterials()) {
       seedStore.upsertMaterialTier({
         materialId: mat.id,
@@ -664,6 +697,7 @@ test("v3_synthesis workflow clusters Tier-A v2_notes, excludes heldout upfront, 
 
   let judgeCalls = 0;
   let sawRevise = false;
+  let firstSkill: string | undefined;
   const extractText = (content: unknown): string => {
     if (typeof content === "string") return content;
     if (Array.isArray(content)) {
@@ -682,10 +716,11 @@ test("v3_synthesis workflow clusters Tier-A v2_notes, excludes heldout upfront, 
     assert.equal(sys.includes("# CPT 跨篇主题综述规范（v3_synthesis）"), false);
 
     if (sys.includes("CPT 跨篇主题综述 Agent")) {
+      firstSkill ??= String(payload.skill);
       if (typeof payload.feedback === "string" && payload.feedback.length > 0) sawRevise = true;
       sendSseCompletion(
         res,
-        `# ${String(payload.topicTitle)}专题综述\n\n## 问题域与概念谱系\n从早期导论到逻辑学译读再到辩证法的历险，辩证法始终被界定为矛盾展开的内在运动。\n\n## 视角推进与批判边界\n不同阶段分别针对庸俗折中主义与机械决定论展开批判，强调实践活动的历史中介性。`,
+        `# ${payload.skill === firstSkill ? "组合甲" : "组合乙"}${String(payload.topicTitle)}专题综述\n\n## 问题域与概念谱系\n从早期导论到逻辑学译读再到辩证法的历险，辩证法始终被界定为矛盾展开的内在运动。\n\n## 视角推进与批判边界\n不同阶段分别针对庸俗折中主义与机械决定论展开批判，强调实践活动的历史中介性。`,
       );
       return;
     }
@@ -713,24 +748,130 @@ test("v3_synthesis workflow clusters Tier-A v2_notes, excludes heldout upfront, 
   const client = createCptClient({ writer: cfg, judge: cfg });
 
   const reviewMd = join(dir, "synth-review.md");
-  const synthRes = await runCptSynthesizeWorkflow({
-    dbPath,
-    limit: 1,
-    concurrency: 1,
-    callRetryDelayMs: 0,
-    reviewMdPath: reviewMd,
-    client,
-  });
-  assert.equal(synthRes.passed, 1);
-  const previous = await runCptSynthesizeWorkflow({dbPath,dryRun:true,client});
-  const other = await runCptSynthesizeWorkflow({dbPath,dryRun:true,client,
-    synthesizeSkillPath:"skills/cpt-synthesize/SKILL.md,skills/production/style/SKILL.md"});
-  assert.equal(previous.combo, synthRes.combo);
-  assert.notEqual(previous.combo, other.combo);
-  assert.ok(other.candidateTopics > previous.candidateTopics);
+  const options = { dbPath, concurrency: 1, callRetryDelayMs: 0, client };
+  const synthRes = await runCptSynthesizeWorkflow({ ...options, reviewMdPath: reviewMd });
+  assert.equal(synthRes.passed, 2);
   assert.equal(synthRes.errors, 0);
+
+  // Simulate 39beb58: tier, rewrite and synthesis all have combo but no tierCombo.
+  const old = new DatabaseSync(dbPath);
+  try {
+    old.prepare("UPDATE cpt_runs SET config_json=json_remove(config_json,'$.tierCombo') WHERE id=?")
+      .run(synthRes.runId!);
+  } finally { old.close(); }
+  const interrupted = new CptStore(dbPath);
+  try {
+    const run = interrupted.createRun({ kind: "tier", config: { combo: "empty" } });
+    interrupted.finishRun(run, "interrupted");
+  } finally { interrupted.close(); }
+  assert.equal((await runCptSynthesizeWorkflow({ ...options, force: true, dryRun: true })).candidateTopics, 0);
+  assert.equal((await runCptSynthesizeWorkflow({ ...options, tierCombo: "tier-a" })).selectedTopics, 0);
+  const back = new CptStore(dbPath);
+  try {
+    back.finishRun(back.createRun({ kind: "tier", config: { combo: "tier-a" } }), "completed");
+  } finally { back.close(); }
+
+  const other = await runCptSynthesizeWorkflow({ ...options,
+    synthesizeSkillPath: "skills/cpt-synthesize/SKILL.md,skills/production/style/SKILL.md" });
+  assert.notEqual(other.combo, synthRes.combo);
+  assert.equal(other.passed, 2);
+  const previous = await runCptSynthesizeWorkflow(options);
+  assert.equal(previous.combo, synthRes.combo);
+  assert.equal(previous.selectedTopics, 0);
+  assert.equal(judgeCalls, 5);
+
+  for (const [variant, marker] of [[synthRes, "组合甲"], [other, "组合乙"]] as const) {
+    const outPath = join(dir, marker + ".jsonl");
+    const heldoutOutPath = join(dir, marker + "-heldout.jsonl");
+    const result = await runCptExportWorkflow({ dbPath, combo: variant.combo, outPath, heldoutOutPath });
+    assert.equal(result.trainRecords, 2);
+    assert.equal(result.trainClusters, 3);
+    assert.equal(result.heldoutRecords, 0);
+    assert.equal(result.excludedSynthesesByHoldout, 0);
+    assert.equal(await readFile(heldoutOutPath, "utf8"), "");
+    const lines = (await readFile(outPath, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(lines.length, 2);
+    assert.ok(lines.every(row => row.view === "v3_synthesis" && row.text.includes(marker)));
+    for (const topic of ["辩证法", "实践唯物主义"]) {
+      assert.ok(lines.some(row => row.text.includes(marker + topic)));
+    }
+    const manifest = JSON.parse(await readFile(result.manifestOut, "utf8"));
+    assert.equal(manifest.filterPolicy.tierCombo, "tier-a");
+    assert.equal(manifest.filterPolicy.combo, variant.combo);
+    assert.equal(manifest.stats.heldoutOverlap, 0);
+  }
   assert.equal(sawRevise, true);
   assert.match(await readFile(reviewMd, "utf8"), /CPT 跨篇主题综述盲审稿/);
+
+  const changed = new CptStore(dbPath);
+  try {
+    const runId = changed.createRun({ kind: "tier", config: { combo: "tier-a" } });
+    const source = changed.listMaterials().find(m => m.cluster_id === trainClusters[0])!;
+    changed.upsertMaterialTier({ runId, materialId: source.id, tier: "B", reason: "降级" });
+    changed.finishRun(runId, "completed");
+    assert.equal(changed.listPassedSynthesisTopicKeys(synthRes.combo).size, 0);
+  } finally { changed.close(); }
+  await assert.rejects(runCptExportWorkflow({ dbPath, combo: synthRes.combo,
+    outPath: join(dir, "组合甲.jsonl"), heldoutOutPath: null }), /没有可导出/);
+});
+
+test("CPT status can inspect a material-only seed without creating run tables", async t => {
+  const dbPath = join(await tempDir(t, "cpt-seed-"), "test.sqlite");
+  const seed = new DatabaseSync(dbPath);
+  try {
+    seed.exec("CREATE TABLE materials(video_key, cluster_id, char_count); INSERT INTO materials VALUES ('v','c',10)");
+  } finally { seed.close(); }
+  const before = await readFile(dbPath);
+  const status = getCptStatusWorkflow({ dbPath });
+  assert.equal(status.tierCombo, "legacy");
+  assert.deepEqual(status.combinations, []);
+  assert.equal(status.summary?.totalMaterials, 1);
+  assert.deepEqual(await readFile(dbPath), before);
+});
+
+test("unversioned CPT decisions remain exportable after switching to a named tier combo", async t => {
+  const dir = await tempDir(t, "cpt-legacy-");
+  const dbPath = join(dir, "test.sqlite");
+  const store = new CptStore(dbPath);
+  try {
+    store.insertMaterials([{ videoId: "old", videoKey: "old", clusterId: findClusterIdByHoldout(false),
+      sourceGroup: "mock", title: "旧材料", uploadDate: "2024-01-01", content: "旧材料正文。".repeat(100) }]);
+    const materialId = store.listMaterials()[0]!.id;
+    const runId = store.createRun({ kind: "tier" });
+    store.upsertMaterialTier({ materialId, runId, tier: "A", reason: "old" });
+    store.finishRun(runId, "completed");
+    const rewrite = store.createRun({ kind: "rewrite" });
+    store.createRewrite({ materialId, runId: rewrite, view: "v0_source", status: "pass", content: "旧稿" });
+    store.finishRun(rewrite, "completed");
+  } finally { store.close(); }
+
+  const old = new DatabaseSync(dbPath);
+  try { old.exec("DROP TABLE tier_choices"); } finally { old.close(); }
+  assert.equal(getCptStatusWorkflow({ dbPath }).summary?.byTier.A, 1);
+  const next = new CptStore(dbPath);
+  try {
+    const materialId = next.listMaterials()[0]!.id;
+    const runId = next.createRun({ kind: "tier", config: { combo: "new" } });
+    next.upsertMaterialTier({ materialId, runId, tier: "drop", reason: "new" });
+    next.finishRun(runId, "completed");
+    assert.equal(next.listPassedRewrites().length, 0);
+  } finally { next.close(); }
+  const output = { dbPath, outPath: join(dir, "legacy.jsonl"), heldoutOutPath: join(dir, "heldout.jsonl") };
+  await runCptExportWorkflow({ ...output, tierCombo: "legacy" });
+  await assert.rejects(runCptExportWorkflow(output), /没有可导出/);
+  assert.equal(JSON.parse(await readFile(output.outPath, "utf8")).tier, "A");
+  const files = [output.outPath, output.heldoutOutPath, output.outPath + ".manifest.json"];
+  const bytes = () => Promise.all(files.map(path => readFile(path)));
+  const before = await bytes();
+  const rerun = new CptStore(dbPath);
+  try {
+    const materialId = rerun.listMaterials()[0]!.id;
+    const runId = rerun.createRun({ kind: "tier" });
+    rerun.upsertMaterialTier({ materialId, runId, tier: "drop", reason: "重新淘汰" });
+    rerun.finishRun(runId, "completed");
+  } finally { rerun.close(); }
+  await assert.rejects(runCptExportWorkflow({ ...output, tierCombo: "legacy" }), /没有可导出/);
+  assert.deepEqual(await bytes(), before);
 });
 
 test("CPT retries parse errors independently of the revision budget and records every attempt", async t => {

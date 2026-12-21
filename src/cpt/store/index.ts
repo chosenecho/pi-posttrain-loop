@@ -146,6 +146,19 @@ export interface CptRewriteReviewRow {
 }
 
 const COMBO_RUNS = "SELECT id FROM cpt_runs WHERE json_extract(config_json,'$.combo')=?";
+// Before tierCombo was recorded, the last tier run selected the rules in effect.
+const RUN_TIER_COMBO = `COALESCE(json_extract(r.config_json,'$.tierCombo'), (
+  SELECT json_extract(t.config_json,'$.combo') FROM cpt_runs t
+  WHERE t.kind='tier' AND t.id<r.id AND json_extract(t.config_json,'$.combo') IS NOT NULL
+  ORDER BY t.id DESC LIMIT 1
+), 'legacy')`;
+const PASSED_SYNTHESES = `FROM syntheses s WHERE s.status='pass'
+  AND s.run_id IN (SELECT id FROM scoped_runs)
+  AND (? IS NULL OR s.run_id IN (${COMBO_RUNS}))
+  AND NOT EXISTS (
+    SELECT 1 FROM synthesis_sources ss LEFT JOIN scoped_tiers t ON t.material_id=ss.material_id
+    WHERE ss.synthesis_id=s.id AND t.tier IS NOT 'A'
+  )`;
 const REWRITE_QUERY = `
   SELECT
     r.id AS r_id, r.material_id AS r_material_id, r.run_id AS r_run_id, r.view AS r_view,
@@ -159,8 +172,9 @@ const REWRITE_QUERY = `
     m.char_count AS m_char_count, m.source_path AS m_source_path, m.created_at AS m_created_at,
     t.tier AS t_tier, t.series AS t_series, t.topics_json AS t_topics_json
   FROM rewrites r
+  INNER JOIN scoped_runs sr ON sr.id = r.run_id
   INNER JOIN materials m ON m.id = r.material_id
-  LEFT JOIN material_tiers t ON t.material_id = m.id`;
+  INNER JOIN scoped_tiers t ON t.material_id = m.id`;
 
 function readRewrite(row: Record<string, unknown>): CptRewriteReviewRow {
   return {
@@ -341,10 +355,51 @@ export class CptStore {
     return row ?? null;
   }
 
+  // A run selects a scope even if interrupted or empty. Rules-only scans have no combo.
+  resolveTierCombo(requested?: string): string {
+    if (!this.hasTable("cpt_runs")) {
+      if (requested === undefined || requested === "legacy") return "legacy";
+      throw new Error("未知的 --tier-combo，请用 status 核对分层组合");
+    }
+    if (requested !== undefined) {
+      if (requested === "legacy" || this.db.prepare(`
+        SELECT 1 FROM cpt_runs WHERE kind='tier' AND json_extract(config_json,'$.combo')=? LIMIT 1
+      `).get(requested)) return requested;
+      throw new Error("未知的 --tier-combo，请用 status 核对分层组合");
+    }
+    const latest = this.db.prepare(`
+      SELECT json_extract(config_json,'$.combo') AS combo FROM cpt_runs
+      WHERE kind='tier' AND combo IS NOT NULL ORDER BY id DESC LIMIT 1`).get();
+    return String(latest?.combo ?? "legacy");
+  }
+
+  private tierScope() {
+    // Old read-only databases may predate tier_choices.
+    const choices = this.hasTable("tier_choices") ? `
+      SELECT material_id, json_extract(decision_json,'$.tier') AS tier,
+        json_extract(decision_json,'$.series') AS series, json_extract(decision_json,'$.topics') AS topics_json,
+        json_extract(decision_json,'$.reason') AS reason
+      FROM tier_choices c WHERE combo=(SELECT scope FROM selection)
+        AND (combo!='legacy' OR NOT EXISTS (
+          SELECT 1 FROM material_tiers t JOIN cpt_runs r ON t.run_id=r.id
+          WHERE t.material_id=c.material_id AND json_extract(r.config_json,'$.combo') IS NULL))
+      UNION ALL` : "";
+    return `WITH selection(scope) AS (VALUES (?)), scoped_tiers AS (
+      ${choices}
+      SELECT t.material_id, t.tier, t.series, t.topics_json, t.reason
+      FROM material_tiers t JOIN cpt_runs r ON t.run_id=r.id
+      WHERE (SELECT scope FROM selection)='legacy' AND json_extract(r.config_json,'$.combo') IS NULL
+    ), scoped_runs AS (
+      SELECT r.id FROM cpt_runs r WHERE r.kind IN ('rewrite','synthesize')
+        AND ${RUN_TIER_COMBO}=(SELECT scope FROM selection)
+    )`;
+  }
+
   listMaterials(options: {
     limit?: number;
     offset?: number;
     untieredOnly?: boolean;
+    tierCombo?: string;
     tiers?: readonly CptTier[];
   } = {}): CptMaterialRecord[] {
     const where: string[] = [];
@@ -358,10 +413,9 @@ export class CptStore {
       params.push(...options.tiers);
     }
 
-    const joinSql =
-      options.untieredOnly || (options.tiers && options.tiers.length > 0)
-        ? "LEFT JOIN material_tiers t ON t.material_id = m.id"
-        : "";
+    const scoped = options.untieredOnly || options.tiers?.length;
+    const joinSql = scoped ? "LEFT JOIN scoped_tiers t ON t.material_id = m.id" : "";
+    if (scoped) params.unshift(this.resolveTierCombo(options.tierCombo));
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
     let limitSql = "";
     if (options.limit !== undefined) {
@@ -374,7 +428,8 @@ export class CptStore {
     }
 
     return this.db
-      .prepare(`SELECT m.* FROM materials m ${joinSql} ${whereSql} ORDER BY m.id ASC${limitSql}`)
+      .prepare(`${scoped ? this.tierScope() : ""}
+        SELECT m.* FROM materials m ${joinSql} ${whereSql} ORDER BY m.id ASC${limitSql}`)
       .all(...params) as unknown as CptMaterialRecord[];
   }
 
@@ -433,6 +488,7 @@ export class CptStore {
   }
 
   listTieredMaterials(options: {
+    tierCombo?: string;
     tiers?: readonly CptTier[];
     limit?: number;
   } = {}): CptMaterialWithTier[] {
@@ -442,6 +498,7 @@ export class CptStore {
   listMaterialsPendingRewrite(options: {
     combo?: string;
     view: CptRewriteView;
+    tierCombo?: string;
     tiers?: readonly CptTier[];
     limit?: number;
   }): CptMaterialWithTier[] {
@@ -451,6 +508,7 @@ export class CptStore {
   private queryTieredMaterials(options: {
     pendingView?: CptRewriteView;
     combo?: string;
+    tierCombo?: string;
     tiers?: readonly CptTier[];
     limit?: number;
   } = {}): CptMaterialWithTier[] {
@@ -459,7 +517,7 @@ export class CptStore {
     if (options.pendingView !== undefined) {
       const filter = options.combo === undefined ? "" : `AND r.run_id IN (${COMBO_RUNS})`;
       where.push(`NOT EXISTS (SELECT 1 FROM rewrites r WHERE r.material_id = m.id
-        AND r.view = ? AND r.status = 'pass' ${filter})`);
+        AND r.run_id IN (SELECT id FROM scoped_runs) AND r.view = ? AND r.status = 'pass' ${filter})`);
       params.push(options.pendingView);
       if (options.combo !== undefined) params.push(options.combo);
     }
@@ -473,16 +531,17 @@ export class CptStore {
 
     const rows = this.db
       .prepare(`
+        ${this.tierScope()}
         SELECT
           m.id, m.video_id, m.video_key, m.cluster_id, m.source_group, m.title,
           m.upload_date, m.part_count, m.content, m.sha256, m.char_count, m.source_path, m.created_at,
           t.tier AS tier_value, t.series AS tier_series, t.topics_json AS tier_topics_json, t.reason AS tier_reason
         FROM materials m
-        INNER JOIN material_tiers t ON t.material_id = m.id
+        INNER JOIN scoped_tiers t ON t.material_id = m.id
         ${whereSql}
         ORDER BY m.id ASC${limitSql}
       `)
-      .all(...params) as unknown as Array<
+      .all(this.resolveTierCombo(options.tierCombo), ...params) as unknown as Array<
       CptMaterialRecord & {
         tier_value: CptTier;
         tier_series: string | null;
@@ -523,26 +582,27 @@ export class CptStore {
         ${this.hasTable("tier_choices") ? "UNION ALL SELECT run_id, material_id FROM tier_choices" : ""}
       )
       SELECT json_extract(config_json,'$.combo') AS combo,
+        CASE WHEN kind='tier' THEN json_extract(config_json,'$.combo') ELSE ${RUN_TIER_COMBO} END AS tierCombo,
         COALESCE(json_extract(config_json,'$.view'),CASE WHEN kind='tier' THEN 'tier' ELSE 'v3_synthesis' END) AS view,
         skills_json AS skills, count(DISTINCT r.id) AS runs, max(r.id) AS latestRun,
         count(DISTINCT progress.subject) AS completed
       FROM cpt_runs r LEFT JOIN progress ON progress.run_id=r.id
       WHERE json_extract(config_json,'$.combo') IS NOT NULL
-      GROUP BY combo ORDER BY latestRun DESC`).all();
+      GROUP BY combo, tierCombo ORDER BY latestRun DESC`).all();
   }
 
-  listPassedSynthesisTopicKeys(combo?: string): Set<string> {
+  listPassedSynthesisTopicKeys(combo?: string, tierCombo?: string): Set<string> {
     if (!this.hasTable("syntheses")) return new Set();
     const rows = this.db
-      .prepare(`SELECT DISTINCT topic_key FROM syntheses WHERE status = 'pass'
-          AND (? IS NULL OR run_id IN (${COMBO_RUNS}))`)
-      .all(combo ?? null, combo ?? null) as Array<{ topic_key: string }>;
+      .prepare(`${this.tierScope()} SELECT DISTINCT topic_key ${PASSED_SYNTHESES}`)
+      .all(this.resolveTierCombo(tierCombo), combo ?? null, combo ?? null) as Array<{ topic_key: string }>;
     return new Set(rows.map((r) => r.topic_key));
   }
 
   listPassedRewrites(options: {
     combo?: string;
     views?: readonly CptRewriteView[];
+    tierCombo?: string;
     tiers?: readonly CptTier[];
   } = {}): CptPassedRewriteWithMaterial[] {
     if (!this.hasTable("rewrites")) return [];
@@ -563,11 +623,12 @@ export class CptStore {
 
     const rows = this.db
       .prepare(`
+        ${this.tierScope()}
         ${REWRITE_QUERY}
         WHERE ${where.join(" AND ")}
         ORDER BY r.material_id ASC, r.view ASC, r.attempt_no DESC, r.id DESC
       `)
-      .all(...params) as Array<Record<string, unknown>>;
+      .all(this.resolveTierCombo(options.tierCombo), ...params) as Array<Record<string, unknown>>;
 
     const seen = new Set<string>();
     const out: CptPassedRewriteWithMaterial[] = [];
@@ -580,13 +641,12 @@ export class CptStore {
     return out;
   }
 
-  listPassedSynthesesWithSources(combo?: string): CptPassedSynthesisWithSources[] {
+  listPassedSynthesesWithSources(combo?: string, tierCombo?: string): CptPassedSynthesisWithSources[] {
     if (!this.hasTable("syntheses") || !this.hasTable("synthesis_sources")) return [];
     const synRows = this.db
-      .prepare(`SELECT * FROM syntheses WHERE status = 'pass'
-          AND (? IS NULL OR run_id IN (${COMBO_RUNS}))
+      .prepare(`${this.tierScope()} SELECT * ${PASSED_SYNTHESES}
           ORDER BY topic_key ASC, attempt_no DESC, id DESC`)
-      .all(combo ?? null, combo ?? null) as unknown as CptSynthesisRecord[];
+      .all(this.resolveTierCombo(tierCombo), combo ?? null, combo ?? null) as unknown as CptSynthesisRecord[];
 
     const seenTopics = new Set<string>();
     const out: CptPassedSynthesisWithSources[] = [];
@@ -618,6 +678,7 @@ export class CptStore {
   }
 
   listRewritesForReview(options: {
+    tierCombo?: string;
     combo?: string;
     views?: readonly CptRewriteView[];
     statuses?: readonly CptArtifactStatus[];
@@ -649,11 +710,12 @@ export class CptStore {
 
     const rows = this.db
       .prepare(`
+        ${this.tierScope()}
         ${REWRITE_QUERY}
         ${whereSql}
         ORDER BY r.id DESC${limitSql}
       `)
-      .all(...params) as Array<Record<string, unknown>>;
+      .all(this.resolveTierCombo(options.tierCombo), ...params) as Array<Record<string, unknown>>;
 
     return rows.map(readRewrite);
   }
@@ -674,6 +736,14 @@ export class CptStore {
   upsertMaterialTier(input: UpsertMaterialTierInput): number {
     return this.transaction(() => {
       const now = nowIso();
+      // Preserve an unversioned decision before replacing the per-material cache.
+      this.db.prepare(`
+        INSERT OR REPLACE INTO tier_choices(material_id,combo,run_id,decision_json)
+        SELECT t.material_id,'legacy',t.run_id,json_object('materialId',t.material_id,'runId',t.run_id,
+          'tier',t.tier,'series',t.series,'topics',json(t.topics_json),'reason',t.reason,'ruleFlags',json(t.rule_flags_json))
+        FROM material_tiers t JOIN cpt_runs r ON t.run_id=r.id
+        WHERE t.material_id=? AND json_extract(r.config_json,'$.combo') IS NULL
+      `).run(input.materialId);
       this.db
         .prepare(`
           INSERT INTO material_tiers (
@@ -874,8 +944,8 @@ export class CptStore {
     const byTier: Record<CptTier, number> = { A: 0, B: 0, drop: 0 };
     if (this.hasTable("material_tiers")) {
       const tierRows = this.db
-        .prepare("SELECT tier, COUNT(*) AS cnt FROM material_tiers GROUP BY tier")
-        .all() as Array<{ tier: CptTier; cnt: number }>;
+        .prepare(`${this.tierScope()} SELECT tier, COUNT(*) AS cnt FROM scoped_tiers GROUP BY tier`)
+        .all(this.resolveTierCombo()) as Array<{ tier: CptTier; cnt: number }>;
       for (const row of tierRows) {
         if (row.tier in byTier) byTier[row.tier] = Number(row.cnt);
       }

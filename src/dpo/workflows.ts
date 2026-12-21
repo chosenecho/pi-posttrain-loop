@@ -341,29 +341,44 @@ export async function runDpoJudgeWorkflow(
     const prompts = store.listPrompts({ profile: options.profile, limit: options.limit })
       .filter(p => sampled.has(p.id));
     // Resume only a matching screening snapshot. A changed threshold also invalidates eligibility.
-    const screeningKey = () => sha256Hex(JSON.stringify([
+    const screeningKey = sha256Hex(JSON.stringify([
       identity, assets.prompts.screen, assets.skills.screen.body, minChosenScore,
       prompts.map(p => sha256Hex(JSON.stringify(p))),
       allSamples.map(s => sha256Hex(JSON.stringify([s.id, s.promptId, s.status, s.answerText, s.rules]))),
     ]));
+    const judgePrompts = { screen: assets.prompts.screen, pairwise: assets.prompts.pairwise };
+    const skills = [assets.skills.screen, assets.skills.pairwise].map(({ name, sha256 }) => ({ name, sha256 }));
+    const policy = { minScoreGap, allowSlightWin };
+    const pairwiseBodyHash = sha256Hex(assets.skills.pairwise.body);
+    const config = { minChosenScore, ...policy, screeningKey, pairwiseBodyHash };
     if (existing) {
-      if ((options.sampleRunId ?? sampleRunId) !== sampleRunId ||
-          JSON.parse(existing.configJson).screeningKey !== screeningKey()) {
-        throw new Error("筛选条件或输入不匹配，请新建 judge run [screening_mismatch]");
+      const restart = `请用 --sample-run ${sampleRunId} 新建裁判批次，去掉 --judge-run 和 --reuse-pairs`;
+      let saved;
+      try {
+        saved = JSON.parse(existing.configJson);
+      } catch {
+        throw new Error(`无法核对裁判配置，${restart} [screening_mismatch]`);
+      }
+      if ((options.sampleRunId ?? sampleRunId) !== sampleRunId || existing.judgeModel !== judgeModel ||
+          saved?.screeningKey !== screeningKey) {
+        throw new Error(`筛选条件或输入不匹配，${restart} [screening_mismatch]`);
+      }
+      // Older runs stored both prompts and ordered Skill digests, but no separate pairwise body hash.
+      if (existing.promptsJson !== JSON.stringify(judgePrompts) || existing.skillsJson !== JSON.stringify(skills) ||
+          (saved.pairwiseBodyHash !== undefined && saved.pairwiseBodyHash !== pairwiseBodyHash)) {
+        throw new Error(`裁判提示词或 Skill 不匹配，${restart} [judge_assets_mismatch]`);
       }
       judgeRunId = existing.id;
-      judgeModel = existing.judgeModel;
-      store.resumeJudgeRun(judgeRunId);
+      const requirePairPolicy = saved.requirePairPolicy === true ||
+        saved.minScoreGap !== minScoreGap || saved.allowSlightWin !== allowSlightWin;
+      store.resumeJudgeRun(judgeRunId, { ...saved, ...config, requirePairPolicy });
     } else {
       judgeRunId = store.createJudgeRun({
         sampleRunId,
         judgeModel,
-        config: { minChosenScore, minScoreGap, allowSlightWin, screeningKey: screeningKey() },
-        prompts: { screen: assets.prompts.screen, pairwise: assets.prompts.pairwise },
-        skills: [
-          { name: assets.skills.screen.name, sha256: assets.skills.screen.sha256 },
-          { name: assets.skills.pairwise.name, sha256: assets.skills.pairwise.sha256 },
-        ],
+        config: { ...config, requirePairPolicy: true },
+        prompts: judgePrompts,
+        skills,
       });
     }
     runStarted = true;
@@ -482,7 +497,7 @@ export async function runDpoJudgeWorkflow(
             margin: "skipped",
             decision: "reject",
             reason: "未找到同时满足准入条件且具明显区分度的候选对（全不达标或无显著差异）",
-            rawJson: "{}",
+            rawJson: JSON.stringify({ policy }),
           });
           skippedPrompts++;
           rejectedPairs++;
@@ -520,7 +535,7 @@ export async function runDpoJudgeWorkflow(
           forwardWinner: fwd.winner,
           reverseWinner: rev.winner,
           reason: `正序: ${fwd.reason} | 反序: ${rev.reason}`,
-          rawJson: JSON.stringify({ forward: fwd, reverse: rev, inputHash }),
+          rawJson: JSON.stringify({ forward: fwd, reverse: rev, inputHash, policy }),
         });
 
         if (verdict.decision === "accept") acceptedPairs++;

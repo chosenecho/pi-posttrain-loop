@@ -1,6 +1,6 @@
 import { loadEvalBuildAssets } from "../src/eval/assets.js";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, readFile, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -231,10 +231,22 @@ test("atomic eval workflows (build -> calibrate -> freeze) decouple skills, reus
     const reopened = new EvalStore(evalDb);
     try {
       reopened.insertSourceMaterial({ videoId: "new-material", content: "新材料" });
-      assert.equal(Object.keys(reopened.getSuite("eval-v1")!.manifest.personas as object).length, 5);
+      const suite = reopened.getSuite("eval-v1")!;
+      const { personas, ...legacy } = suite.manifest;
+      assert.equal(Object.keys(personas as object).length, 5);
+      const items = reopened.listSuiteItems(suite.id);
+      reopened.freezeSuite({ name: "legacy", sha256: suite.sha256, items, manifest: { ...legacy, suiteName: "legacy" } });
+      const invalidHash = "0".repeat(64);
+      reopened.freezeSuite({ name: "invalid", sha256: invalidHash, items,
+        manifest: { ...legacy, suiteName: "invalid", sha256: invalidHash } });
     } finally { reopened.close(); }
     const replay = { evalDbPath: evalDb, suiteName: "eval-v1", exportPath: join(dir, "copy.jsonl"),
       manifestOutPath: join(dir,"copy.json") };
+    // Interrupt publication between the two renames, then recover using the frozen version.
+    await mkdir(replay.manifestOutPath);
+    await assert.rejects(exportEvalSuite(replay), { syscall: "rename" });
+    assert.deepEqual(await readFile(replay.exportPath), await readFile(join(dir, "eval-v1.jsonl")));
+    await rmdir(replay.manifestOutPath);
     await exportEvalSuite(replay);
     assert.deepEqual(await readFile(replay.exportPath), await readFile(join(dir,"eval-v1.jsonl")));
     assert.deepEqual(await readFile(replay.manifestOutPath), await readFile(join(dir,"eval-v1.manifest.json")));
@@ -262,6 +274,21 @@ test("atomic eval workflows (build -> calibrate -> freeze) decouple skills, reus
     } finally {
       store.close();
     }
+
+    const added = await buildEvalProbesWorkflow({
+      evalDbPath: evalDb, maxProbesPerVideo: 6, concurrency: 1, callMaxAttempts: 1,
+      modelId: "build-model", client: fakeClient,
+    });
+    assert.ok(!("skipped" in added.build) && added.build.probesCreated === 6);
+    const callsAfterBuild = roleCalls.length;
+    for (const suiteName of ["legacy", "eval-v1"]) {
+      await exportEvalSuite({ ...replay, suiteName });
+      assert.deepEqual(await readFile(replay.exportPath), await readFile(join(dir, "eval-v1.jsonl")));
+    }
+    await assert.rejects(exportEvalSuite({ ...replay, suiteName: "invalid" }), /摘要不匹配/);
+    assert.deepEqual(await readFile(replay.exportPath), await readFile(join(dir, "eval-v1.jsonl")));
+    assert.deepEqual(await readFile(replay.manifestOutPath), await readFile(join(dir, "eval-v1.manifest.json")));
+    assert.equal(roleCalls.length, callsAfterBuild);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

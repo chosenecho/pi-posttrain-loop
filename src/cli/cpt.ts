@@ -35,6 +35,8 @@ weimingzi 动作：
   review       导出人工盲审 Markdown（默认 output/cpt/reviews/pilot-review.md）
   export       按 cluster_id 确定性留出 heldout 并导出 ms-swift PT JSONL + manifest
 
+分层范围：rewrite、synthesize、review、export 可传 --tier-combo HASH|legacy，默认使用最近一次带组合的分层。
+
 常用示例：
   npm run cpt -- weimingzi status
   npm run cpt -- weimingzi tier --stratified --limit 50 --concurrency 10
@@ -177,6 +179,7 @@ async function runWeimingziCptCli(args: string[]): Promise<void> {
         db: { type: "string" },
         "cpt-db": { type: "string" },
         view: { type: "string" },
+        "tier-combo": { type: "string" },
         tier: { type: "string" },
         "material-ids": { type: "string" },
         limit: { type: "string" },
@@ -202,7 +205,7 @@ async function runWeimingziCptCli(args: string[]): Promise<void> {
     });
     if (values.help) {
       console.log(
-        "用法：npm run cpt -- weimingzi rewrite --view <v0_source|v1_essay|v2_notes> [--tier A,B] [--limit N] [--stratified] [--seed 42] [--max-revisions 2] [--concurrency 6] [--review-md FILE]",
+        "用法：npm run cpt -- weimingzi rewrite [--tier-combo HASH|legacy] --view <v0_source|v1_essay|v2_notes> [--tier A,B] [--limit N] [--stratified] [--seed 42] [--max-revisions 2] [--concurrency 6] [--review-md FILE]",
       );
       return;
     }
@@ -230,6 +233,7 @@ async function runWeimingziCptCli(args: string[]): Promise<void> {
     const report = await runCptRewriteWorkflow({
       dbPath: values["cpt-db"] ?? values.db,
       view: parsedViews[0]!,
+      tierCombo: values["tier-combo"],
       tiers: parseCptTiers(values.tier),
       materialIds,
       limit: parsePositiveInt(values.limit, "--limit"),
@@ -260,6 +264,7 @@ async function runWeimingziCptCli(args: string[]): Promise<void> {
         db: { type: "string" },
         "cpt-db": { type: "string" },
         view: { type: "string" },
+        "tier-combo": { type: "string" },
         combo: { type: "string" },
         status: { type: "string" },
         limit: { type: "string" },
@@ -271,13 +276,14 @@ async function runWeimingziCptCli(args: string[]): Promise<void> {
     });
     if (values.help) {
       console.log(
-        "用法：npm run cpt -- weimingzi review [--combo HASH] [--view v1_essay,v2_notes] [--status pass,drop] [--limit 20] [--out output/cpt/reviews/pilot-review.md]",
+        "用法：npm run cpt -- weimingzi review [--tier-combo HASH|legacy] [--combo HASH] [--view v1_essay,v2_notes] [--status pass,drop] [--limit 20] [--out output/cpt/reviews/pilot-review.md]",
       );
       return;
     }
     if (values.db && values["cpt-db"]) throw new Error("--db 与 --cpt-db 不能同时指定");
     const report = await runCptReviewWorkflow({
       dbPath: values["cpt-db"] ?? values.db,
+      tierCombo: values["tier-combo"],
       combo: values.combo,
       views: parseCptViews(values.view),
       statuses: parseCptStatuses(values.status),
@@ -299,6 +305,7 @@ async function runWeimingziCptCli(args: string[]): Promise<void> {
         "no-heldout": { type: "boolean", default: false },
         manifest: { type: "string" },
         views: { type: "string" },
+        "tier-combo": { type: "string" },
         combo: { type: "string" },
         "no-syntheses": { type: "boolean", default: false },
         "heldout-ratio": { type: "string" },
@@ -313,7 +320,7 @@ async function runWeimingziCptCli(args: string[]): Promise<void> {
     });
     if (values.help) {
       console.log(
-        "用法：npm run cpt -- weimingzi export [--out output/cpt/exports/weimingzi-domain.train.jsonl] [--heldout-out output/cpt/exports/weimingzi-heldout.jsonl] [--heldout-ratio 0.05] [--combo HASH] [--views v0_source,v1_essay,v2_notes] [--shuffle] [--seed 42]",
+        "用法：npm run cpt -- weimingzi export [--tier-combo HASH|legacy] [--out output/cpt/exports/weimingzi-domain.train.jsonl] [--heldout-out output/cpt/exports/weimingzi-heldout.jsonl] [--heldout-ratio 0.05] [--combo HASH] [--views v0_source,v1_essay,v2_notes] [--shuffle] [--seed 42]",
       );
       return;
     }
@@ -327,6 +334,7 @@ async function runWeimingziCptCli(args: string[]): Promise<void> {
       heldoutOutPath: values["no-heldout"] ? null : values["heldout-out"],
       manifestPath: values.manifest,
       views: parseCptViews(values.views),
+      tierCombo: values["tier-combo"],
       combo: values.combo,
       includeSyntheses: !values["no-syntheses"],
       heldoutRatio: parseFloatOpt(values["heldout-ratio"], "--heldout-ratio"),
@@ -362,6 +370,7 @@ async function runWeimingziCptCli(args: string[]): Promise<void> {
         "call-retry-delay-ms": { type: "string" },
         prompts: { type: "string" },
         skills: { type: "string" },
+        "tier-combo": { type: "string" },
         "notes-combo": { type: "string" },
         "synthesize-skill": { type: "string" },
         "judge-skill": { type: "string" },
@@ -373,7 +382,7 @@ async function runWeimingziCptCli(args: string[]): Promise<void> {
     });
     if (values.help) {
       console.log(
-        "用法：npm run cpt -- weimingzi synthesize [--notes-combo HASH] [--dry-run] [--limit N] [--min-sources 3] [--max-sources 6] [--concurrency 4] [--review-md FILE]",
+        "用法：npm run cpt -- weimingzi synthesize [--tier-combo HASH|legacy] [--notes-combo HASH] [--dry-run] [--limit N] [--min-sources 3] [--max-sources 6] [--concurrency 4] [--review-md FILE]",
       );
       return;
     }
@@ -407,6 +416,7 @@ async function runWeimingziCptCli(args: string[]): Promise<void> {
       callRetryDelayMs: parseNonNegativeInt(values["call-retry-delay-ms"], "--call-retry-delay-ms"),
       promptsDir: values.prompts,
       skillsDir: values.skills,
+      tierCombo: values["tier-combo"],
       notesCombo: values["notes-combo"],
       synthesizeSkillPath: values["synthesize-skill"],
       judgeSkillPath: values["judge-skill"],
